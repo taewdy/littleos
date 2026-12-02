@@ -1,0 +1,2 @@
+# WhatsApp feasibility (research only)
+Proprietary service; native support requires cooperation or supported interfaces. Explore linked-device web compatibility without general browsing, but registration, background notifications, calling, security and terms require validation. Do not ship unofficial clients or proprietary APKs without appropriate rights. No Android compatibility runtime in core OS. Native open messaging is an alternative. WhatsApp is not an MVP dependency.

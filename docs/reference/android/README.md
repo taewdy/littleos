@@ -1,0 +1,2 @@
+# Android as reference
+Study responsibilities and state machines, not line-by-line translation. Record upstream URL, revision, component, observed behaviour, relevant edge cases and independent design decision. Preserve notices and licence obligations for reused code. References: https://source.android.com/docs/core/architecture and https://android.googlesource.com/platform/frameworks/base/. Candidate topics: Binder, service registry, telephony/RIL, lifecycle, power, permissions, display and updates. No source audit completed yet.

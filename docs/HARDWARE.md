@@ -1,0 +1,2 @@
+# Hardware research
+Initial target: QEMU; ARM64 physical device TBD. Evaluate bootloader access, Linux driver support, modem firmware, VoLTE, call audio, suspend, battery, GNSS and affordable keypad hardware. Australian deployment requires carrier compatibility and validated emergency calling; do not place test calls to emergency services without an authorised test procedure. Record exact device and firmware, carrier, test results and limitations. Study postmarketOS, PINE64 and ModemManager.

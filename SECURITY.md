@@ -1,0 +1,2 @@
+# Security
+Early design only; no production release. Threats include malicious apps, IPC peers, stolen devices, compromised updates and unauthorised location access. Prefer least privilege, authenticated IPC, encryption, signed updates and explicit location consent. Do not use prototypes as primary emergency devices. Report vulnerabilities privately to the repository maintainer via GitHub private vulnerability reporting if enabled; otherwise request a private channel without publishing exploit details. No response SLA yet.

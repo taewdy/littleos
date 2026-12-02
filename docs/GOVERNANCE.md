@@ -1,0 +1,2 @@
+# Governance (initial proposal)
+Community-first, transparent decisions and sustainable scope. Maintainers review proposals against the manifesto and explain outcomes publicly. Contributions are welcome regardless of employer; no special corporate control is promised. Avoid advertising and mandatory hosted services. Apache-2.0 for original project code; upstream licences remain. Formal voting, ownership and funding policies remain open for community review. See [workflow](WORKFLOW.md).

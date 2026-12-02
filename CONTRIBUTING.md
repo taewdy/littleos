@@ -1,0 +1,2 @@
+# Contributing
+Read the [manifesto](docs/MANIFESTO.md) and [workflow](docs/WORKFLOW.md). Discuss ideas, use RFCs for significant changes, open actionable issues, and submit small reviewable PRs linked to requirements and tests. Document upstream provenance and licences. Be respectful and welcoming. Early design: build/test instructions will follow implementation. Report security concerns privately; see SECURITY.md.
