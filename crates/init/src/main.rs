@@ -30,3 +30,6 @@ fn run(system: &mut impl BootSystem) -> ExitCode {
     system.idle(announcement);
     ExitCode::SUCCESS // STUB: only the preview returns after idling.
 }
+
+#[cfg(test)]
+mod tests;
