@@ -7,7 +7,8 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import qemu
-from scenarios.boot import given_machines, then_check_console
+from cases import given_machines
+from scenarios.boot import then_check_console
 
 
 class BootContract(unittest.TestCase):
@@ -27,21 +28,40 @@ class BootContract(unittest.TestCase):
         cases = given_machines(Path(__file__).parent / "datasets/boot.json")
         self.assertCountEqual(
             [(c.cpu, c.memory_mib) for c in cases],
-            [("cortex-a53", 128), ("cortex-a57", 128),
-             ("cortex-a53", 256), ("cortex-a57", 256)],
+            [
+                ("cortex-a53", 128),
+                ("cortex-a57", 128),
+                ("cortex-a53", 256),
+                ("cortex-a57", 256),
+            ],
         )
 
     def test_alternate_dataset_controls_expectations(self):
-        self.dataset.write_text(json.dumps(dict(cpus=["cortex-a53"], memory_mib=[192],
-                                                expected_serial="ok\n")))
-        case, = given_machines(self.dataset)
-        self.assertEqual((case.cpu, case.memory_mib, case.expected), ("cortex-a53", 192, b"ok\n"))
+        self.dataset.write_text(
+            json.dumps(
+                {"cpus": ["cortex-a53"], "memory_mib": [192], "expected_serial": "ok\n"}
+            )
+        )
+        (case,) = given_machines(self.dataset)
+        self.assertEqual(
+            (case.cpu, case.memory_mib, case.expected), ("cortex-a53", 192, b"ok\n")
+        )
 
     def test_invalid_datasets_fail_closed(self):
-        for override in [dict(cpus=[]), dict(memory_mib=[]), dict(memory_mib=[True]),
-                         dict(cpus=["../escape"]), dict(expected_serial=""), dict(typo=1)]:
+        for override in [
+            {"cpus": []},
+            {"memory_mib": []},
+            {"memory_mib": [True]},
+            {"cpus": ["../escape"]},
+            {"expected_serial": ""},
+            {"typo": 1},
+        ]:
             with self.subTest(override=override), self.assertRaises(ValueError):
-                data = dict(cpus=["cortex-a57"], memory_mib=[128], expected_serial="ok\n")
+                data = {
+                    "cpus": ["cortex-a57"],
+                    "memory_mib": [128],
+                    "expected_serial": "ok\n",
+                }
                 self.dataset.write_text(json.dumps({**data, **override}))
                 given_machines(self.dataset)
 
@@ -65,11 +85,19 @@ class BootContract(unittest.TestCase):
     def test_silence_or_incomplete_line_times_out(self):
         for output in [b"", b"ok"]:
             self.serial.write_bytes(output)
-            with self.subTest(output=output), patch("time.monotonic", side_effect=[0, 1, 11]), \
-                    patch("time.sleep"), self.assertRaisesRegex(AssertionError, "Timed out"):
+            with (
+                self.subTest(output=output),
+                patch("time.monotonic", side_effect=[0, 1, 11]),
+                patch("time.sleep"),
+                self.assertRaisesRegex(AssertionError, "Timed out"),
+            ):
                 self.observe()
 
     def test_delayed_duplicate_is_rejected(self):
-        with patch("time.sleep", side_effect=lambda _: self.serial.write_bytes(b"ok\nok\n")), \
-                self.assertRaisesRegex(AssertionError, "serial"):
+        with (
+            patch(
+                "time.sleep", side_effect=lambda _: self.serial.write_bytes(b"ok\nok\n")
+            ),
+            self.assertRaisesRegex(AssertionError, "serial"),
+        ):
             self.observe()

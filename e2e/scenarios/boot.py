@@ -1,28 +1,23 @@
 """RFC-0001: A cold boot announces the kernel once and stays up."""
 
-from dataclasses import dataclass
 from pathlib import Path
 
-from qemu import boot
-
-
-@dataclass(frozen=True)
-class Case:
-    cpu: str
-    memory_mib: int
-    expected: bytes
-
-
-def given_machines(dataset: Path) -> list[Case]:
-    """Expand every machine in the supplied dataset."""
-    return [Case("cortex-a57", 128, b"Hello, LittleOS kernel!\n")]  # STUB
-
-
-def then_check_console(output: bytes, expected: bytes) -> None:
-    """Allow only a prefix of the exact expected output while booting."""
-    # STUB: reject extra, repeated and different bytes.
+from cases import Case
+from qemu import boot, observe
 
 
 def scenario(image: Path, case: Case, logs: Path) -> None:
-    """When the image boots, then check serial output, faults and liveness."""
-    boot(image, case.cpu, case.memory_mib, logs, case.expected, then_check_console)  # STUB
+    """Given a fresh machine with the selected CPU and RAM
+    When QEMU boots the supplied ELF directly
+    Then the exact serial line appears once and the guest stays up without faults.
+    """
+    with boot(image, case.cpu, case.memory_mib, logs) as guest:
+        observe(guest, logs, case.expected, then_check_console)
+
+
+def then_check_console(output: bytes, expected: bytes) -> None:
+    """Then each observed prefix must match, with no extra bytes."""
+    if not expected.startswith(output):
+        raise AssertionError(
+            f"Unexpected serial output {output!r}, expected {expected!r}"
+        )

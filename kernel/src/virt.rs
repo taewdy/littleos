@@ -4,7 +4,6 @@ use core::ptr::{read_volatile, write_volatile};
 
 const UART0: usize = 0x0900_0000;
 const FLAGS: usize = UART0 + 0x18;
-const TX_FULL: u32 = 1 << 5;
 
 /// Enable transmit at 115200 baud, eight data bits, no parity, one stop bit.
 pub(super) fn init_console() {
@@ -30,26 +29,20 @@ pub(super) fn init_console() {
 
 /// Send a byte sequence in order to UART0.
 pub(super) fn write(message: &[u8]) {
-    for &byte in message {
-        write_byte(byte);
-    }
+    littleos_kernel::uart::transmit(message, read_flags, write_byte);
 }
 
-/// Wait for space before writing one byte.
+/// Write one byte after the caller has checked FIFO space.
 fn write_byte(byte: u8) {
-    while tx_full() {
-        core::hint::spin_loop();
-    }
     // SAFETY: UART0 is the aligned PL011 data register on this board, outside
     // Rust memory. Only this CPU writes it, with interrupts masked.
     unsafe { write_volatile(UART0 as *mut u32, u32::from(byte)) };
 }
 
-/// Check whether UART0's transmit FIFO is full.
-fn tx_full() -> bool {
+/// Read the current PL011 status.
+fn read_flags() -> u32 {
     // SAFETY: The aligned PL011 flags register permits 32-bit MMIO reads.
-    let flags = unsafe { read_volatile(FLAGS as *const u32) };
-    flags & TX_FULL != 0
+    unsafe { read_volatile(FLAGS as *const u32) }
 }
 
 /// Wait for interrupts, returning to sleep on any spurious wakeup.

@@ -1,9 +1,14 @@
 //! PL011 transmit sequencing. The board supplies register access.
 
 /// Poll for space before transmitting each byte in order.
-pub fn transmit(_message: &[u8], mut flags: impl FnMut() -> u32, mut send: impl FnMut(u8)) {
-    let _ = flags(); // STUB: poll until the FIFO can accept each byte.
-    send(b'H');
+pub fn transmit(message: &[u8], mut flags: impl FnMut() -> u32, mut send: impl FnMut(u8)) {
+    const TX_FULL: u32 = 1 << 5;
+    for &byte in message {
+        while flags() & TX_FULL != 0 {
+            core::hint::spin_loop();
+        }
+        send(byte);
+    }
 }
 
 #[cfg(test)]

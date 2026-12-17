@@ -4,12 +4,13 @@ This is the first experiment in [RFC-0001](../docs/rfcs/0001-ground-up-kernel.md
 
 ## Reproduce the boot
 
-From the repository root, use Rust with rustup, Python 3.9+ and QEMU with the `virt-11.1` machine. Tested with Rust 1.94.0, Python 3.13.3 and QEMU 11.1.4 on Apple Silicon.
+From the repository root, use Rust with rustup, Python 3.10+ and QEMU with the `virt-11.1` machine. Tested with Rust 1.94.0, Python 3.13.3 and QEMU 11.1.4 on Apple Silicon.
 
 ```sh
 rustup target add aarch64-unknown-none-softfloat
+cargo test --manifest-path kernel/Cargo.toml --locked --lib
 python3 tests/kernel_boot.py
-cat kernel/target/serial.log
+cat e2e/results/cortex-a57-128MiB/serial.log
 ```
 
 Expected serial output is one complete line.
@@ -18,7 +19,9 @@ Expected serial output is one complete line.
 Hello, LittleOS kernel!
 ```
 
-The [test](../tests/kernel_boot.py) allows ten seconds for startup and observation. It checks for exactly the expected bytes, a running emulator for two seconds after the greeting and an empty QEMU interrupt and guest-error log. It then terminates QEMU. A signal 15 notice at teardown is expected. Inspect `kernel/target/exceptions.log` if a guest fault is reported. The test cannot prove long-term stability or power efficiency.
+Rust unit tests live beside the [UART transmit loop](src/uart.rs) in a `#[cfg(test)]` module. Host tests inject register operations and check 256 bytes × 512 initial flag patterns, including a full FIFO that clears on the next poll. Separate tests cover an empty message and repeated waits. These checks do not emulate the physical UART.
+
+The [build wrapper](../tests/kernel_boot.py) builds once and hands the ELF to the [standalone black-box tester](../e2e/README.md). It runs every CPU and memory combination in the boot dataset. The tester terminates QEMU after observation. A signal 15 notice at teardown is expected. Logs now live under `e2e/results/`, grouped by machine.
 
 For an interactive boot after the build, run the following and use Ctrl-A then X to exit.
 

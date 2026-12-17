@@ -11,6 +11,10 @@ Our own freestanding Rust kernel boots directly on an emulated ARM64 CPU and wri
 
 Follow the [kernel quick start](kernel/README.md) to try it. [RFC-0001](docs/rfcs/0001-ground-up-kernel.md) records the proposed architecture change. The earlier [Linux PID 1 prototype](crates/init/README.md) remains a separate experiment.
 
+## Testing
+
+Run [kernel unit tests and the build wrapper](kernel/README.md) from the repository root. The [independent end-to-end tester](e2e/README.md) accepts a prebuilt ELF and separate scenario data. The root Cargo workspace still covers the earlier Linux experiment.
+
 ## Start here
 - [Manifesto](docs/MANIFESTO.md)
 - [Vision](docs/VISION.md)
