@@ -7,7 +7,9 @@ Typed IPC and permission boundaries
 Telephony / Messaging / Location / Power / Audio
 Network / Display / Policy / Update services
 Hardware abstraction interfaces
-Linux kernel (proposed)
+LittleOS Rust kernel
 QEMU / ARM64
 ```
-Own the userspace; reuse appropriate libraries and drivers. Prefer explicit state machines, mockable hardware and isolated services where useful; not one daemon per responsibility by default. Candidate stack: Cargo, Tokio, Unix sockets or D-Bus, Serde/Protobuf, SQLite, Slint, DRM/KMS or Wayland, ModemManager, GNSS/NMEA, ALSA/PipeWire. Choose through experiments and ADRs. Authenticate IPC peers, minimise privileges, design signed updates and recovery. See [IPC](ipc.md), [service lifecycle](service-lifecycle.md), [hardware](../HARDWARE.md).
+[RFC-0001](../rfcs/0001-ground-up-kernel.md) and [ADR 0004](../adr/0004-ground-up-kernel.md) propose building the kernel and userspace ourselves. The [current kernel](../../kernel/README.md) boots and drives an emulated serial port. All higher layers remain design goals. The diagram leaves the placement of drivers and services open.
+
+Prefer explicit state machines and testable hardware interfaces. Authenticate IPC peers and minimise privileges. The earlier [IPC candidates](ipc.md) assume hosted services and need reevaluation before selecting a native interface. See [service lifecycle](service-lifecycle.md) and [hardware research](../HARDWARE.md).

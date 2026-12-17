@@ -7,9 +7,9 @@
 An independent, Rust-first mobile operating system for ordinary people. Built to connect us to people without capturing our attention. Not an Android fork, not another technology empire.
 
 ## Status
-The first ARM64 QEMU experiment boots a Rust PID 1 that prints `Hello, LittleOS` to the serial console. There is no supported handset or bootable release yet.
+Our own freestanding Rust kernel boots directly on an emulated ARM64 CPU and writes `Hello, LittleOS kernel!` to the serial console. This is an early kernel, with no supported handset or phone features yet.
 
-See the [boot test instructions](crates/init/README.md) for prerequisites and verification.
+Follow the [kernel quick start](kernel/README.md) to try it. [RFC-0001](docs/rfcs/0001-ground-up-kernel.md) records the proposed architecture change. The earlier [Linux PID 1 prototype](crates/init/README.md) remains a separate experiment.
 
 ## Start here
 - [Manifesto](docs/MANIFESTO.md)

@@ -14,17 +14,21 @@ core::arch::global_asm!(
     "ldr x0, =__stack_top",
     "mov sp, x0",
     "b {entry}",
+    ".section .stack, \"aw\", %nobits",
+    ".balign 16",
+    ".space 65536",
     entry = sym kernel_main,
 );
 
 /// First Rust code after stack setup.
 extern "C" fn kernel_main() -> ! {
-    virt::write(b"Hello, LittleOS kernel!\n"); // STUB: preview console.
+    virt::init_console();
+    virt::write(b"Hello, LittleOS kernel!\n");
     virt::halt()
 }
 
 #[panic_handler]
 fn panic(_: &PanicInfo) -> ! {
-    virt::write(b"Kernel panic\n"); // STUB: preview console.
+    virt::write(b"Kernel panic\n");
     virt::halt()
 }
