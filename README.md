@@ -7,7 +7,9 @@
 An independent, Rust-first mobile operating system for ordinary people. Built to connect us to people without capturing our attention. Not an Android fork, not another technology empire.
 
 ## Status
-Early design; no bootable release or supported handset yet.
+The first ARM64 QEMU experiment boots a Rust PID 1 that prints `Hello, LittleOS` to the serial console. There is no supported handset or bootable release yet.
+
+See the [boot test instructions](crates/init/README.md) for prerequisites and verification.
 
 ## Start here
 - [Manifesto](docs/MANIFESTO.md)

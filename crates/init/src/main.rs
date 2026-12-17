@@ -1,4 +1,4 @@
-//! POC-001 early userspace entry point. All system interactions are stubbed.
+//! POC-001 early userspace entry point.
 #![forbid(unsafe_code)]
 
 mod system;
@@ -20,15 +20,17 @@ trait BootSystem {
 
 /// Wire the boot sequence to the process environment.
 fn main() -> ExitCode {
-    run(&mut system::Process) // STUB: swap in real system calls after review.
+    run(&mut system::Process)
 }
 
 /// Announce startup only as PID 1. Other processes should return failure.
 fn run(system: &mut impl BootSystem) -> ExitCode {
-    let _pid = system.process_id(); // STUB: reject non-init invocations.
+    if system.process_id() != 1 {
+        return ExitCode::FAILURE;
+    }
     let announcement = system.write_line("Hello, LittleOS");
     system.idle(announcement);
-    ExitCode::SUCCESS // STUB: only the preview returns after idling.
+    ExitCode::SUCCESS
 }
 
 #[cfg(test)]

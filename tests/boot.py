@@ -22,7 +22,10 @@ def prepare_kernel():
     """Extract the gzip payload from the pinned Alpine EFI zboot header."""
     iso = OUT / ISO
     if not iso.exists():
-        subprocess.run(["curl", "-fsSL", URL, "-o", iso.name + ".part"], cwd=OUT, check=True)
+        subprocess.run(
+            ["curl", "-fsSL", "--max-time", "300", URL, "-o", iso.name + ".part"],
+            cwd=OUT, check=True,
+        )
         (OUT / (ISO + ".part")).replace(iso)
     if hashlib.sha256(iso.read_bytes()).hexdigest() != SHA256:
         raise SystemExit(f"Checksum mismatch, inspect and remove {iso} before retrying")
@@ -35,11 +38,16 @@ def prepare_kernel():
 
 def prepare_initramfs():
     """Build a static init and package it as the sole userspace executable."""
-    subprocess.run(["cargo", "build", "--locked", "--release", "--target", TARGET,
-                    "--target-dir", ROOT / "target", "-p", "littleos-init"], cwd=ROOT, check=True)
+    subprocess.run(
+        ["cargo", "build", "--locked", "--release", "--target", TARGET,
+         "--target-dir", ROOT / "target", "-p", "littleos-init"],
+        cwd=ROOT, check=True,
+    )
     shutil.copy(ROOT / "target" / TARGET / "release/littleos-init", OUT / "init")
-    subprocess.run(["bsdtar", "--format=newc", "-cf", "initramfs.cpio", "init"],
-                   cwd=OUT, check=True)
+    subprocess.run(
+        ["bsdtar", "--format=newc", "-cf", "initramfs.cpio", "init"],
+        cwd=OUT, check=True,
+    )
 
 
 def check_boot(vm):
@@ -47,12 +55,17 @@ def check_boot(vm):
     deadline = time.monotonic() + 30
     announced = None
     while time.monotonic() < deadline:
-        lines = LOG.read_text(errors="replace").splitlines()
-        if vm.poll() is not None or any("Kernel panic" in line for line in lines):
+        serial = LOG.read_text(errors="replace")
+        if vm.poll() is not None or "Kernel panic" in serial:
             raise SystemExit(f"Guest failed, see {LOG}")
+        # Ignore a partial last line while the guest is still writing.
+        lines = serial.split("\n")[:-1]
         if GREETING in lines:
             if lines.count(GREETING) != 1:
                 raise SystemExit(f"Repeated greeting, see {LOG}")
+            before = lines[:lines.index(GREETING)]
+            if not any(line.endswith("Run /init as init process") for line in before):
+                raise SystemExit(f"Missing kernel launch evidence, see {LOG}")
             if announced is None:
                 announced = time.monotonic()
             elif time.monotonic() - announced >= 2:
@@ -70,8 +83,9 @@ def main():
            "-m", "512M", "-display", "none", "-monitor", "none", "-serial", "stdio",
            "-nic", "none", "-no-reboot", "-kernel", "Image", "-initrd", "initramfs.cpio",
            "-append", "console=ttyAMA0 rdinit=/init panic=1"]
-    with LOG.open("wb") as log, subprocess.Popen(cmd, cwd=OUT, stdout=log,
-                                                stdin=subprocess.DEVNULL) as vm:
+    with LOG.open("wb") as log, subprocess.Popen(
+        cmd, cwd=OUT, stdout=log, stdin=subprocess.DEVNULL
+    ) as vm:
         try:
             check_boot(vm)
         finally:
