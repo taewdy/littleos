@@ -1,0 +1,18 @@
+[package]
+name = "littleos-kernel"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+# Keep bare-metal builds separate from hosted userspace builds.
+[workspace]
+
+[[bin]]
+name = "littleos-kernel"
+path = "src/main.rs"
+test = false
+bench = false
+
+[profile.release]
+panic = "abort"
