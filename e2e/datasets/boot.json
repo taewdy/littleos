@@ -1,0 +1,5 @@
+{
+  "cpus": ["cortex-a53", "cortex-a57"],
+  "memory_mib": [128, 256],
+  "expected_serial": "Hello, LittleOS kernel!\n"
+}
