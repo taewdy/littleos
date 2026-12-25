@@ -81,19 +81,40 @@ const FAULTS: [Fault; 9] = [
 fn settings() -> Vec<Settings> {
     let mut all = vec![];
     for language in [Language::English, Language::Korean] {
-        for bits in 0..8 {
-            for utc_offset_minutes in [-720, -1, 0, 840] {
-                all.push(Settings {
-                    language,
-                    large_text: bits & 1 != 0,
-                    dark: bits & 2 != 0,
-                    clock_24h: bits & 4 != 0,
-                    utc_offset_minutes,
-                });
+        for theme in [Theme::Light, Theme::Dark, Theme::Terminal] {
+            for bits in 0..4 {
+                for utc_offset_minutes in [-720, -1, 0, 840] {
+                    all.push(Settings {
+                        language,
+                        large_text: bits & 1 != 0,
+                        theme,
+                        clock_24h: bits & 2 != 0,
+                        utc_offset_minutes,
+                    });
+                }
             }
         }
     }
     all
+}
+
+/// Programs built when this byte was a dark flag agree on 0 and 1.
+#[test]
+fn theme_replaces_the_dark_flag() {
+    for (byte, theme) in [(0, Theme::Light), (1, Theme::Dark), (2, Theme::Terminal)] {
+        let settings = Settings {
+            theme,
+            ..settings()[0]
+        };
+        assert_eq!(
+            settings.encode().unwrap(),
+            [VERSION, 11, 0, 0, byte, 0, 48, 253]
+        );
+    }
+    for byte in 3..=255 {
+        let bytes = [VERSION, 11, 0, 0, byte, 0, 48, 253];
+        assert_eq!(Settings::decode(&bytes), Err(Fault::Malformed));
+    }
 }
 
 fn data_requests() -> Vec<DataRequest> {

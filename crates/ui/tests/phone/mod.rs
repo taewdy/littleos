@@ -58,7 +58,7 @@ impl Services {
             settings: Settings {
                 language: Language::English,
                 large_text: true,
-                dark: false,
+                theme: Theme::Light,
                 clock_24h: true,
                 utc_offset_minutes: 0,
             },

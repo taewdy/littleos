@@ -546,3 +546,43 @@ fn golden_bytes() {
         "030200000003303030020100000000000005020048".to_owned() + "69"
     );
 }
+
+/// A disk whose only change is this record, built without the code under test.
+fn with_record(record: &[u8]) -> Sim {
+    let sim = Sim::new(SMALL);
+    open(&sim).unwrap();
+    let mut image = sim.image();
+    let mut frame = b"\xFFLJ1\x02\0\0\0\x01\0\0\0\0\0\0\0\0\0\0\0".to_vec();
+    frame.extend((record.len() as u32).to_le_bytes());
+    let mut crc = !0_u32;
+    for byte in frame.iter().chain(record) {
+        crc ^= *byte as u32;
+        for _ in 0..8 {
+            crc = crc >> 1 ^ if crc & 1 == 1 { 0xEDB8_8320 } else { 0 };
+        }
+    }
+    frame.extend((!crc).to_le_bytes());
+    frame.extend(record);
+    image[1024..][..frame.len()].copy_from_slice(&frame);
+    Sim::from(image)
+}
+
+/// The theme byte was a dark flag at first. Such disks still open.
+#[test]
+fn settings_written_with_the_dark_flag() {
+    for (byte, theme) in [(0, Theme::Light), (1, Theme::Dark), (2, Theme::Terminal)] {
+        let sim = with_record(&[9, 1, 0, byte, 1, 88, 2]);
+        let read = Settings {
+            language: Language::Korean,
+            large_text: false,
+            theme,
+            clock_24h: true,
+            utc_offset_minutes: 600,
+        };
+        assert_eq!(view(&mut open(&sim).unwrap()).settings, read);
+    }
+    for byte in 3..=255 {
+        let sim = with_record(&[9, 1, 0, byte, 1, 88, 2]);
+        assert_eq!(open(&sim).unwrap_err(), OpenError::Corrupt);
+    }
+}

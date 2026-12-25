@@ -93,7 +93,7 @@ pub fn build(app: &App, focus: Option<&Act>, scroll: i32) -> View {
     let bounds = Rect::new(0, 0, app.width, app.height);
     let mut ui = Ui {
         app,
-        t: theme(settings.dark),
+        t: theme(settings.theme),
         m: metrics(settings.large_text),
         lang: settings.language,
         focus,
@@ -1862,11 +1862,11 @@ impl<'a> Ui<'a> {
                 pick(s.large_text, S::Large, S::Normal),
             );
             self.row(
-                Act::SetDark,
+                Act::SetTheme,
                 Some((Icon::Moon, false)),
                 S::Appearance.get(lang),
                 "",
-                pick(s.dark, S::Dark, S::Light),
+                pick(s.theme == littleos_proto::Theme::Dark, S::Dark, S::Light),
             );
             self.row(
                 Act::Set24,

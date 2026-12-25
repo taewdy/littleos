@@ -86,7 +86,7 @@ fn every_utc_offset() {
         let settings = Settings {
             language: Language::Korean,
             large_text: false,
-            dark: false,
+            theme: Theme::Light,
             clock_24h: true,
             utc_offset_minutes,
         };

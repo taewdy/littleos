@@ -1,6 +1,8 @@
 //! Colour carries meaning only: green for calling, red for ending, deleting
 //! and failure. Everything else is ink on paper, and focus is paper on ink.
 
+use littleos_proto::Theme as Choice;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Color(pub u32);
 
@@ -76,8 +78,12 @@ pub const TOUCH: i32 = 64;
 pub const STATUS: i32 = 44;
 pub const SOFT: i32 = 72;
 
-pub fn theme(dark: bool) -> &'static Theme {
-    if dark { &DARK } else { &LIGHT }
+/// Anything that is not dark is drawn light for now.
+pub fn theme(choice: Choice) -> &'static Theme {
+    match choice {
+        Choice::Dark => &DARK,
+        Choice::Light | Choice::Terminal => &LIGHT,
+    }
 }
 
 pub fn metrics(large: bool) -> &'static Metrics {
@@ -125,8 +131,8 @@ mod tests {
     #[test]
     fn all_text_reaches_seven_to_one() {
         assert!((contrast(Color(0), Color(0xffffff)) - 21.0).abs() < 0.01);
-        for dark in [false, true] {
-            let t = theme(dark);
+        for choice in [Choice::Light, Choice::Dark, Choice::Terminal] {
+            let t = theme(choice);
             for (name, text, ground) in [
                 ("ink on paper", t.ink, t.paper),
                 ("ink on card", t.ink, t.card),
@@ -141,7 +147,7 @@ mod tests {
                 ("alarm on focus", t.alarm_on_focus, t.focus),
             ] {
                 let ratio = contrast(text, ground);
-                assert!(ratio >= 7.0, "{name}, dark {dark}: {ratio:.2}");
+                assert!(ratio >= 7.0, "{name}, {choice:?}: {ratio:.2}");
             }
             // The focused shape itself must stand out from what is around it.
             assert!(contrast(t.focus, t.paper) >= 7.0);

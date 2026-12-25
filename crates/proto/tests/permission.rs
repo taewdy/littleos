@@ -91,7 +91,7 @@ fn data() {
     let settings = littleos_proto::Settings {
         language: Language::English,
         large_text: false,
-        dark: false,
+        theme: Theme::Light,
         clock_24h: false,
         utc_offset_minutes: 0,
     };

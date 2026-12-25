@@ -4,7 +4,8 @@ use crate::journal::OpenError;
 use alloc::vec::Vec;
 use littleos_proto::{
     CallKind, CallRecord, Contact, Fault, Id, Language, MAX_CONTACTS, MAX_NAME_CHARS,
-    MAX_NUMBER_CHARS, MAX_TEXT_CHARS, Message, MessageState, Reader, Settings, Sharing, Writer,
+    MAX_NUMBER_CHARS, MAX_TEXT_CHARS, Message, MessageState, Reader, Settings, Sharing, Theme,
+    Writer,
 };
 
 /// Creates or replaces, unless named otherwise.
@@ -55,6 +56,8 @@ const KINDS: [CallKind; 4] = [
     CallKind::Missed,
     CallKind::Rejected,
 ];
+/// The first two were once a dark flag.
+const THEMES: [Theme; 3] = [Theme::Light, Theme::Dark, Theme::Terminal];
 const LANGUAGES: [Language; 2] = [Language::English, Language::Korean];
 
 fn code<T: PartialEq>(table: &[T], value: &T) -> u8 {
@@ -146,7 +149,7 @@ impl Record {
                     9,
                     code(&LANGUAGES, &settings.language),
                     settings.large_text as u8,
-                    settings.dark as u8,
+                    code(&THEMES, &settings.theme),
                     settings.clock_24h as u8,
                 ]);
                 w.raw(&settings.utc_offset_minutes.to_le_bytes());
@@ -208,7 +211,7 @@ impl Record {
             9 => Self::Settings(Settings {
                 language: pick(&LANGUAGES, byte(r)?)?,
                 large_text: flag(r)?,
-                dark: flag(r)?,
+                theme: pick(&THEMES, byte(r)?)?,
                 clock_24h: flag(r)?,
                 utc_offset_minutes: i16::from_le_bytes(r.array()?),
             }),

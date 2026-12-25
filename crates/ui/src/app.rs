@@ -6,7 +6,7 @@ use littleos_abi::{InputEvent, notify};
 use littleos_proto::{
     CallRecord, CallState, Contact, DataReply, DataRequest, Fault, Id, Language, LocationReply,
     LocationRequest, MAX_CONTACTS, MAX_NAME_CHARS, MAX_NUMBER_CHARS, MAX_TEXT_CHARS, Message,
-    MessageState, Network, PhoneReply, PhoneRequest, Settings, Sharing, Thread, check,
+    MessageState, Network, PhoneReply, PhoneRequest, Settings, Sharing, Theme, Thread, check,
 };
 
 use crate::canvas::Canvas;
@@ -96,7 +96,7 @@ pub enum Act {
     Tick(Id),
     SetLanguage,
     SetSize,
-    SetDark,
+    SetTheme,
     Set24,
     Zone(i16),
     SaveZone,
@@ -604,7 +604,7 @@ impl App {
         self.settings.unwrap_or(Settings {
             language: Language::English,
             large_text: true,
-            dark: false,
+            theme: Theme::Light,
             clock_24h: true,
             utc_offset_minutes: 0,
         })
@@ -1985,7 +1985,13 @@ impl App {
                 }
             }),
             Act::SetSize => self.change_settings(|s| s.large_text = !s.large_text),
-            Act::SetDark => self.change_settings(|s| s.dark = !s.dark),
+            Act::SetTheme => self.change_settings(|s| {
+                s.theme = if s.theme == Theme::Dark {
+                    Theme::Light
+                } else {
+                    Theme::Dark
+                }
+            }),
             Act::Set24 => self.change_settings(|s| s.clock_24h = !s.clock_24h),
             Act::Zone(step) => {
                 if let Screen::TimeZone(minutes) = &mut self.top_mut().screen {

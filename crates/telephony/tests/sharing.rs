@@ -70,7 +70,7 @@ impl Rig {
             settings: Settings {
                 language: Language::English,
                 large_text: false,
-                dark: false,
+                theme: Theme::Light,
                 clock_24h: true,
                 utc_offset_minutes: 660,
             },

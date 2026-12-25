@@ -255,8 +255,8 @@ impl Default for Model {
             calls: vec![],
             settings: Settings {
                 language: Language::English,
-                large_text: false,
-                dark: false,
+                large_text: true,
+                theme: Theme::Light,
                 clock_24h: true,
                 utc_offset_minutes: 0,
             },
@@ -593,7 +593,7 @@ pub fn change(rng: &mut Rng, model: &Model, long: usize) -> DataRequest {
             settings: Settings {
                 language: rng.pick(&[Language::English, Language::Korean]),
                 large_text: rng.below(2) == 0,
-                dark: rng.below(2) == 0,
+                theme: rng.pick(&[Theme::Light, Theme::Dark, Theme::Terminal]),
                 clock_24h: rng.below(2) == 0,
                 utc_offset_minutes: rng.pick(&[-721, -720, 600, 840]),
             },

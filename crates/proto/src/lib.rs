@@ -110,10 +110,17 @@ pub enum Language {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Theme {
+    Light,
+    Dark,
+    Terminal,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub language: Language,
     pub large_text: bool,
-    pub dark: bool,
+    pub theme: Theme,
     pub clock_24h: bool,
     /// Offset from UTC in minutes, -720..=840.
     pub utc_offset_minutes: i16,

@@ -1043,7 +1043,7 @@ fn every_setting_is_saved() {
         Settings {
             language: Language::Korean,
             large_text: false,
-            dark: true,
+            theme: Theme::Dark,
             clock_24h: false,
             utc_offset_minutes: 135,
         }
@@ -1360,7 +1360,7 @@ fn check(p: &mut Phone, what: &str) {
     p.draw();
     assert!(partial == p.pixels, "{what}: stale pixels on {}", d.screen);
     // The focus is painted in its own colour.
-    let ink = if p.services.settings.dark {
+    let ink = if p.services.settings.theme == Theme::Dark {
         0xe3e8e3
     } else {
         0x1c2b30
@@ -1395,7 +1395,7 @@ fn every_screen_takes_every_key() {
 fn every_screen_fits_in_every_look() {
     for language in [Language::English, Language::Korean] {
         for large_text in [true, false] {
-            for dark in [true, false] {
+            for theme in [Theme::Dark, Theme::Light, Theme::Terminal] {
                 for (name, go) in journeys() {
                     // Journeys look for English words, so change after them.
                     let mut p = lived_in();
@@ -1403,7 +1403,7 @@ fn every_screen_fits_in_every_look() {
                     p.services.settings = Settings {
                         language,
                         large_text,
-                        dark,
+                        theme,
                         clock_24h: false,
                         utc_offset_minutes: 0,
                     };
@@ -1412,7 +1412,7 @@ fn every_screen_fits_in_every_look() {
                     for key in [UP, DOWN, DOWN] {
                         check(
                             &mut p,
-                            &format!("{name} {language:?} large {large_text} dark {dark}"),
+                            &format!("{name} {language:?} large {large_text} {theme:?}"),
                         );
                         p.key(key);
                     }

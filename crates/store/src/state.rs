@@ -4,7 +4,7 @@ use crate::record::{self, Entry, Record};
 use alloc::string::String;
 use alloc::vec::Vec;
 use littleos_proto::{
-    CallRecord, Contact, Id, Language, MAX_CONTACTS, Message, Reader, Settings, Sharing,
+    CallRecord, Contact, Id, Language, MAX_CONTACTS, Message, Reader, Settings, Sharing, Theme,
 };
 
 pub const MAX_MESSAGES: usize = 10_000;
@@ -34,8 +34,8 @@ impl Default for State {
             calls: Vec::new(),
             settings: Settings {
                 language: Language::English,
-                large_text: false,
-                dark: false,
+                large_text: true,
+                theme: Theme::Light,
                 clock_24h: true,
                 utc_offset_minutes: 0,
             },

@@ -147,7 +147,7 @@ mod tests {
     const S: Settings = Settings {
         language: Language::English,
         large_text: true,
-        dark: false,
+        theme: littleos_proto::Theme::Light,
         clock_24h: true,
         utc_offset_minutes: 0,
     };

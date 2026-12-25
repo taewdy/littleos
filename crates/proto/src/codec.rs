@@ -6,7 +6,7 @@ use crate::{
     CallKind, CallRecord, CallState, Contact, DataReply, DataRequest, EndReason, Fault, Fix,
     Language, LocationReply, LocationRequest, MAX_CONTACTS, MAX_NAME_CHARS, MAX_NUMBER_CHARS,
     MAX_PAGE, MAX_TEXT_CHARS, Message, MessageState, Network, PhoneReply, PhoneRequest,
-    Registration, Settings, Sharing, Thread, VERSION, check,
+    Registration, Settings, Sharing, Theme, Thread, VERSION, check,
 };
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -343,7 +343,7 @@ structs! {
         id: Plain, number: Number, kind: Plain, time: Plain, seconds: Plain, unseen: Plain
     }
     Settings {
-        language: Plain, large_text: Plain, dark: Plain, clock_24h: Plain,
+        language: Plain, large_text: Plain, theme: Plain, clock_24h: Plain,
         utc_offset_minutes: Plain
     }
     Sharing { enabled: Plain, recipients: Recipients, interval_minutes: Plain, last_sent: Plain }
@@ -361,6 +361,7 @@ enums! {
     }
     CallKind { 0 Outgoing, 1 Incoming, 2 Missed, 3 Rejected }
     Language { 0 English, 1 Korean }
+    Theme { 0 Light, 1 Dark, 2 Terminal }
     EndReason {
         0 Local, 1 Remote, 2 Busy, 3 NoAnswer, 4 NetworkLost, 5 Rejected, 6 Failed,
     }

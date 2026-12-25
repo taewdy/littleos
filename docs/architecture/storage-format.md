@@ -58,12 +58,12 @@ A record is a tag byte and its fields. "Short text" has a u8 byte length, "long 
 | 6 | Call | id u32, number short text, kind u8, time u64, seconds u32, unseen flag |
 | 7 | Delete calls | ascending ID list |
 | 8 | Calls seen | none |
-| 9 | Settings | language u8, large text, dark and 24-hour flags, UTC offset in minutes i16 |
+| 9 | Settings | language u8, large text flag, theme u8, 24-hour flag, UTC offset in minutes i16 |
 | 10 | Sharing | enabled flag, interval in minutes u16, sent-before flag, last sent u64 (0 if never), ID list of recipients |
 | 11 | Next ID | id u32 |
 
 - Message state: 0 received unread, 1 received read, 2 sending, 3 sent, 4 delivered, 5 failed.
-- Call kind: 0 outgoing, 1 incoming, 2 missed, 3 rejected. Language: 0 English, 1 Korean.
+- Call kind: 0 outgoing, 1 incoming, 2 missed, 3 rejected. Language: 0 English, 1 Korean. Theme: 0 light, 1 dark, 2 terminal.
 - Contact, Message and Call replace any item with the same ID. Naming an absent item has no effect.
 - One counter numbers contacts, messages and calls. Next ID keeps it after the items are gone, so no ID is ever reused.
 - Text limits are 40 characters for a name, 20 for a number and 600 for a message.
@@ -123,5 +123,6 @@ Country codes come from the ITU-T [List of Recommendation ITU-T E.164 assigned c
 - The disk header's magic and version field keep their place in every future version.
 - Version 1 never changes meaning. A new tag, state, field or larger limit needs a new version, because existing software must refuse what it would misread.
 - Newer software reads version 1 or upgrades it. An upgrade must be crash-safe and must leave the version 1 data intact until it has finished.
+- Exception, made before any release: the theme byte began as a dark flag, and value 2 was added without a new version. Records with 0 or 1 keep their meaning. Development builds from before then refuse a disk set to the terminal theme.
 - Older software refuses newer disks and leaves them untouched.
 - Tag numbers are never reused.

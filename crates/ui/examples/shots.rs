@@ -284,12 +284,12 @@ const SCENES: &[Scene] = &[
     }),
 ];
 
-fn setup(language: Language, dark: bool, large: bool) -> Phone {
+fn setup(language: Language, theme: Theme, large: bool) -> Phone {
     let mut services = Services::lived_in();
     services.settings = Settings {
         language,
         large_text: large,
-        dark,
+        theme,
         clock_24h: language == Language::English,
         utc_offset_minutes: if language == Language::Korean { 540 } else { 0 },
     };
@@ -310,16 +310,20 @@ fn main() {
         return cost();
     }
     for (language, code) in [(Language::English, "en"), (Language::Korean, "ko")] {
-        for dark in [false, true] {
+        for theme in [Theme::Light, Theme::Dark] {
             for large in [true, false] {
                 let look = format!(
                     "{code}-{}-{}",
-                    if dark { "dark" } else { "light" },
+                    if theme == Theme::Dark {
+                        "dark"
+                    } else {
+                        "light"
+                    },
                     if large { "large" } else { "normal" }
                 );
                 let mut shots = Vec::new();
                 for (name, act) in SCENES.iter().filter(|s| s.0.contains(wanted)) {
-                    let mut p = setup(language, dark, large);
+                    let mut p = setup(language, theme, large);
                     act(&mut p);
                     p.draw();
                     for cut in p.see().cut {
@@ -360,7 +364,7 @@ fn cost() {
         "scene", "cold us", "warm us", "one key us", "key px %"
     );
     for (name, act) in SCENES {
-        let mut p = setup(Language::Korean, false, true);
+        let mut p = setup(Language::Korean, Theme::Light, true);
         act(&mut p);
         let time = |p: &mut Phone| {
             let from = Instant::now();
