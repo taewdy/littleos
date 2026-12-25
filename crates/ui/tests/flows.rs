@@ -567,6 +567,178 @@ fn dialling_goes_on_until_it_is_cancelled() {
     assert!(!p.shows("Still trying"));
 }
 
+// Health of the stored data
+
+fn acknowledged(p: &Phone) -> usize {
+    p.services
+        .asked(|r| *r == Request::Data(DataRequest::AcknowledgeRecovery))
+}
+
+#[test]
+fn damaged_data_is_said_once_and_plainly() {
+    let mut services = Services::lived_in();
+    services.recovered = true;
+    let ways: [fn(&mut Phone); 5] = [
+        |p| p.key(SELECT),
+        |p| p.tap("OK"),
+        |p| p.key(BACK),
+        |p| p.key(END),
+        |p| p.tap("Back"),
+    ];
+    for leave in ways {
+        let mut services = Services::lived_in();
+        services.recovered = true;
+        let mut p = Phone::new(services);
+        p.on("confirm");
+        p.sees("Some information was damaged");
+        p.sees("may be missing");
+        p.sees("Location sharing was turned off");
+        assert_eq!(acknowledged(&p), 0, "not before it was seen");
+        leave(&mut p);
+        p.on("home");
+        assert_eq!(acknowledged(&p), 1);
+        p.wait(120 * SECOND);
+        p.key(SELECT);
+        p.hold(SELECT, 700 * MS);
+        p.on("home");
+        assert_eq!(acknowledged(&p), 1);
+    }
+    // If it cannot be acknowledged now, it does not come back again and again.
+    let mut p = Phone::new(services);
+    p.services.down.data = true;
+    p.key(SELECT);
+    p.on("home");
+    p.services.down.data = false;
+    p.app.notified(notify::HEALTH_CHANGED);
+    p.wait(30 * SECOND);
+    p.on("home");
+}
+
+#[test]
+fn news_of_damage_never_stands_in_the_way_of_a_call() {
+    let damaged = || {
+        let mut services = Services::lived_in();
+        services.recovered = true;
+        Phone::new(services)
+    };
+    // Digits go to the dialler, from the first one on.
+    let mut p = damaged();
+    p.on("confirm");
+    p.type_keys("112");
+    p.on("dialler");
+    p.key(CALL);
+    p.on("dialing");
+    assert_eq!(dials(&p), ["112"]);
+    p.wait(SECOND);
+    p.key(END);
+    p.wait(SECOND);
+    p.key(SELECT);
+    p.on("dialler");
+    // Nobody has read it yet.
+    assert_eq!(acknowledged(&p), 0);
+    p.wait(SECOND);
+    p.key(END);
+    p.on("confirm");
+    p.sees("Some information was damaged");
+    let mut p = damaged();
+    p.key(CALL);
+    p.on("phone");
+    let mut p = damaged();
+    ring(&mut p, MINA);
+    p.on("incoming");
+    p.key(CALL);
+    p.on("active");
+    // It waits for a quiet moment instead of covering what someone is doing.
+    let mut p = lived_in();
+    p.keys(&[DOWN, SELECT, DOWN, DOWN, SELECT]);
+    p.type_keys("44 444");
+    p.services.recovered = true;
+    p.services.notes |= notify::HEALTH_CHANGED;
+    p.wait(SECOND);
+    p.on("conversation");
+    // A press meant for home does not close it unread.
+    p.events(&[(1, END, 1), (1, END, 0), (0, 0, 0)]);
+    p.on("confirm");
+    p.key(SELECT);
+    p.on("confirm");
+    p.wait(SECOND);
+    p.key(SELECT);
+    p.on("home");
+    // On a locked phone it waits for the unlocking.
+    let mut p = lived_in();
+    p.keys(&[END, UP]);
+    p.services.recovered = true;
+    p.services.notes |= notify::HEALTH_CHANGED;
+    p.wait(SECOND);
+    p.on("lock");
+    p.hold(CALL, 700 * MS);
+    p.on("dialler");
+}
+
+#[test]
+fn full_messages_are_said_on_home_and_in_messages() {
+    let mut p = lived_in();
+    assert!(!p.shows("No room for new texts"));
+    p.services.messages_full = true;
+    p.services.notes |= notify::HEALTH_CHANGED;
+    p.wait(SECOND);
+    p.sees("No room for new texts");
+    p.keys(&[DOWN, SELECT]);
+    p.sees("New texts can't be received until you delete some messages.");
+    p.services.messages_full = false;
+    p.services.notes |= notify::HEALTH_CHANGED;
+    p.wait(SECOND);
+    assert!(!p.shows("New texts can't be received"));
+    p.key(BACK);
+    assert!(!p.shows("No room for new texts"));
+}
+
+#[test]
+fn news_and_warnings_fit_in_every_look() {
+    for theme in [Theme::Light, Theme::Dark, Theme::Terminal] {
+        for language in [Language::English, Language::Korean] {
+            for large_text in [true, false] {
+                let mut services = Services::lived_in();
+                services.settings.theme = theme;
+                services.settings.language = language;
+                services.settings.large_text = large_text;
+                services.messages_full = true;
+                services.recovered = true;
+                let mut p = Phone::new(services);
+                p.on("confirm");
+                check(&mut p, "damaged");
+                p.key(SELECT);
+                check(&mut p, "home, full");
+                let last = p.target(if language == Language::English {
+                    "Settings"
+                } else {
+                    "설정"
+                });
+                assert!(last.h >= 64 && last.bottom() <= 728, "all of home shows");
+                p.keys(&[DOWN, SELECT]);
+                p.on("messages");
+                check(&mut p, "messages, full");
+            }
+        }
+    }
+}
+
+/// 0105550... and +82105550... are one line only for a Korean SIM.
+#[test]
+fn names_follow_the_country_of_the_sim() {
+    let mut p = lived_in();
+    ring(&mut p, "+821055501234");
+    assert!(!p.shows("Mina Park"));
+    p.services.home_country = Some(82);
+    p.services.notes |= notify::HEALTH_CHANGED;
+    p.wait(SECOND);
+    p.sees("Mina Park");
+    p.services.home_country = Some(61);
+    p.services.notes |= notify::HEALTH_CHANGED;
+    p.wait(SECOND);
+    assert!(!p.shows("Mina Park"));
+}
+
 // Lock
 
 #[test]
@@ -1925,7 +2097,10 @@ fn random_use_never_breaks_it() {
                         location: r.below(4) == 0,
                     };
                     p.services.refuse = (r.below(4) == 0).then_some(Fault::Storage);
-                    p.app.notified(r.below(1 << 22));
+                    p.services.recovered = r.below(4) == 0;
+                    p.services.messages_full = r.below(4) == 0;
+                    p.services.slow_to_end = r.below(4) == 0;
+                    p.app.notified(r.below(1 << 23));
                 }
                 18 => {
                     let number = [MINA, DAD, "", SHOP][r.below(4) as usize].to_string();

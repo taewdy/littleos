@@ -78,6 +78,9 @@ strings! {
     CallAction: "That didn't work. Try again.", "처리하지 못했습니다. 다시 시도하세요.";
     CallLost: "The phone service isn't answering. The call may have ended.", "전화 서비스가 응답하지 않습니다. 통화가 끊겼을 수 있습니다.";
 
+    NoRoom: "No room for new texts", "새 메시지를 받을 수 없음";
+    MessagesFull: "New texts can't be received until you delete some messages.", "메시지를 일부 삭제해야 새 메시지를 받을 수 있습니다.";
+
     NewMessage: "New message", "새 메시지";
     NoMessages: "No messages yet.", "메시지가 없습니다.";
     NoTexts: "Nothing here yet.", "아직 주고받은 메시지가 없습니다.";
@@ -177,6 +180,9 @@ strings! {
     NoCodes: "Codes with * or # don't work on this phone.", "이 전화에서는 *나 #이 들어간 코드를 쓸 수 없습니다.";
     OlderHidden: "Older messages are kept but not shown here.", "이전 메시지는 보관되어 있지만 여기에 표시되지 않습니다.";
     OlderCalls: "Older entries are not shown.", "이전 항목은 표시되지 않습니다.";
+    DamageTitle: "Some information was damaged", "일부 정보가 손상되었습니다";
+    DamageBody: "The phone kept what it could read. Some contacts, messages, calls or settings may be missing. Location sharing was turned off.", "읽을 수 있는 정보는 그대로 두었습니다. 연락처, 메시지, 통화 기록, 설정 일부가 없을 수 있습니다. 위치 공유는 꺼졌습니다.";
+    Ok: "OK", "확인";
     Working: "One moment…", "잠시만요…";
 }
 

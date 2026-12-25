@@ -41,6 +41,9 @@ pub struct Services {
     pub call: CallState,
     pub network: Network,
     pub down: Down,
+    pub recovered: bool,
+    pub messages_full: bool,
+    pub home_country: Option<u16>,
     /// The modem does not confirm that a call has ended.
     pub slow_to_end: bool,
     /// Fault for the next requests that change something.
@@ -84,6 +87,9 @@ impl Services {
                 bars: 3,
             },
             down: Down::default(),
+            recovered: false,
+            messages_full: false,
+            home_country: None,
             slow_to_end: false,
             refuse: None,
             log: Vec::new(),
@@ -315,6 +321,16 @@ impl Services {
             DataRequest::GetSettings => DataReply::Settings(self.settings),
             DataRequest::SetSettings { settings } => {
                 self.settings = *settings;
+                DataReply::Done
+            }
+            DataRequest::GetHealth => DataReply::Health {
+                recovered: self.recovered,
+                messages_full: self.messages_full,
+                home_country: self.home_country,
+            },
+            DataRequest::AcknowledgeRecovery => {
+                self.recovered = false;
+                self.notes |= notify::HEALTH_CHANGED;
                 DataReply::Done
             }
             DataRequest::GetSharing => DataReply::Sharing(self.sharing.clone()),

@@ -23,6 +23,9 @@ A screen is a flat list of drawing steps. Comparing the new list with the last o
 - Sharing shows as on until the service confirms that it stopped.
 - If the location service is down, the data service is asked whether sharing is on. If neither answers three times in a row, the status bar says "Sharing unknown".
 
+- If the data service found damaged data, home says once that some information may be missing and that location sharing was turned off. It waits until home is showing. Digits and the green key work through it, and calls cover it. Closing it sends `AcknowledgeRecovery`. If that fails it stays closed until the interface restarts.
+- If no more texts can be received, home and Messages say so until some are deleted.
+
 **Dialling is never blocked by what the phone believes about its network, SIM or modem.** Any valid number is sent to the phone service, and the result is shown. This keeps emergency numbers reachable when that belief is wrong. Tests cover every `Registration` with every signal level.
 
 ## Keys
@@ -80,6 +83,8 @@ Names as returned by `App::describe`, which tests can use together with the word
 | `location`, `recipients` | Explanation, people, interval, start, send now, stop |
 | `dialing`, `ringing`, `incoming`, `active`, `ending`, `ended`, `call-failed` | Call screens |
 | `lock`, `off` | Clock, counts and the two hold buttons; black |
+
+Contacts are matched to numbers by `littleos_proto::number::same`. Until the SIM's country is known, a national and an international number are not taken to be the same person.
 
 A sender or caller that `check::number` refuses is shown by its own name, or "Unknown" if empty. It offers no reply, call or saving, and says why.
 

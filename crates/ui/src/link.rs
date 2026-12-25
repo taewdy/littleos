@@ -55,10 +55,11 @@ pub enum Topic {
     Threads,
     Calls,
     Messages,
+    Health,
 }
 
 impl Topic {
-    pub const ALL: [Topic; 8] = [
+    pub const ALL: [Topic; 9] = [
         // Calls first: a ringing phone must not wait behind lists.
         Topic::Phone,
         Topic::Settings,
@@ -68,6 +69,7 @@ impl Topic {
         Topic::Threads,
         Topic::Calls,
         Topic::Contacts,
+        Topic::Health,
     ];
 }
 
@@ -81,6 +83,7 @@ pub enum Purpose {
     DeleteThread(String),
     MarkRead,
     MarkSeen,
+    Acknowledge,
     Dial,
     Answer,
     HangUp,

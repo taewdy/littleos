@@ -7,6 +7,7 @@ use littleos_proto::{
     CallRecord, CallState, Contact, DataReply, DataRequest, Fault, Id, Language, LocationReply,
     LocationRequest, MAX_CONTACTS, MAX_NAME_CHARS, MAX_NUMBER_CHARS, MAX_TEXT_CHARS, Message,
     MessageState, Network, PhoneReply, PhoneRequest, Settings, Sharing, Theme, Thread, check,
+    number::same as same_line,
 };
 
 use crate::canvas::Canvas;
@@ -156,8 +157,12 @@ pub struct Choice {
 pub enum Ask {
     DeleteContact(Id, String),
     DeleteThread(String),
-    Discard { home: bool },
+    Discard {
+        home: bool,
+    },
     Share(Choice),
+    /// Not a question: news that stored data was damaged.
+    Recovered,
 }
 
 #[derive(Clone, Debug)]
@@ -214,6 +219,14 @@ pub struct Attempt {
     /// The reason, or `Some(None)` if nobody answered the request.
     pub failed: Option<Option<Fault>>,
     accepted: bool,
+}
+
+/// What the data service says about the stored data.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Health {
+    recovered: bool,
+    pub messages_full: bool,
+    home_country: Option<u16>,
 }
 
 #[derive(Debug)]
@@ -282,12 +295,17 @@ pub struct App {
     pub(crate) wall: u64,
 
     link: Link,
-    feeds: [Feed; 8],
+    feeds: [Feed; 9],
     settings: Option<Settings>,
     pub(crate) saved_settings: Option<Settings>,
     sent_settings: Option<Settings>,
     pub(crate) counts: Option<(u32, u32)>,
     pub(crate) network: Option<Network>,
+    pub(crate) health: Health,
+    /// The news of damaged data has been closed, whether or not the data
+    /// service could be told.
+    recovery_seen: bool,
+    recovery_shown: u64,
     pub(crate) sharing: Option<Sharing>,
     pub(crate) sharing_fault: Option<Fault>,
     pub(crate) contacts: Paged<Contact>,
@@ -354,12 +372,15 @@ impl App {
             now: 0,
             wall: 0,
             link: Link::default(),
-            feeds: [Feed::default(); 8],
+            feeds: [Feed::default(); 9],
             settings: None,
             saved_settings: None,
             sent_settings: None,
             counts: None,
             network: None,
+            health: Health::default(),
+            recovery_seen: false,
+            recovery_shown: 0,
             sharing: None,
             sharing_fault: None,
             contacts: Paged::default(),
@@ -404,6 +425,7 @@ impl App {
             Topic::Counts,
             Topic::Sharing,
             Topic::Contacts,
+            Topic::Health,
         ] {
             app.feeds[topic as usize].refresh();
         }
@@ -501,6 +523,7 @@ impl App {
             (notify::CONTACTS_CHANGED, &[Topic::Contacts, Topic::Sharing]),
             (notify::SETTINGS_CHANGED, &[Topic::Settings]),
             (notify::SHARING_CHANGED, &[Topic::Sharing]),
+            (notify::HEALTH_CHANGED, &[Topic::Health]),
         ] {
             if bits & bit != 0 {
                 topics.iter().for_each(|t| self.refresh(*t));
@@ -659,10 +682,10 @@ impl App {
         if check::number(number).is_err() {
             return None;
         }
-        let all = &self.contacts.items;
+        let (all, home) = (&self.contacts.items, self.health.home_country);
         all.iter()
             .find(|c| c.number == number)
-            .or_else(|| all.iter().find(|c| number::same(&c.number, number)))
+            .or_else(|| all.iter().find(|c| same_line(&c.number, number, home)))
     }
 
     pub(crate) fn contact_of(&self, who: &Who) -> Option<&Contact> {
@@ -951,6 +974,7 @@ impl App {
                 Topic::Phone => Request::Phone(PhoneRequest::Status),
                 Topic::Settings => Request::Data(DataRequest::GetSettings),
                 Topic::Counts => Request::Data(DataRequest::Counts),
+                Topic::Health => Request::Data(DataRequest::GetHealth),
                 // The data service also knows whether sharing is on, so a dead
                 // location service cannot hide it.
                 Topic::Sharing if feed.failed && self.sharing.is_none() => {
@@ -1080,6 +1104,7 @@ impl App {
                     self.tell(S::CallAction, true);
                 }
             }
+            Purpose::Acknowledge => self.refresh(Topic::Health),
             Purpose::Dismiss => {}
             Purpose::Send { number, text } => self.sent(number, text, outcome),
             Purpose::Retry(_) => {
@@ -1238,6 +1263,21 @@ impl App {
             }
             (Topic::Counts, Ok(Reply::Data(DataReply::Counts { unread, missed }))) => {
                 self.counts = Some((unread, missed));
+            }
+            (
+                Topic::Health,
+                Ok(Reply::Data(DataReply::Health {
+                    recovered,
+                    messages_full,
+                    home_country,
+                })),
+            ) => {
+                self.recovery_seen &= recovered;
+                self.health = Health {
+                    recovered,
+                    messages_full,
+                    home_country,
+                };
             }
             (Topic::Phone, Ok(Reply::Phone(PhoneReply::Status { call, network }))) => {
                 self.network = Some(network);
@@ -1428,7 +1468,32 @@ impl App {
         }
     }
 
+    /// Tells that stored data was damaged, once home is all there is to see.
+    fn offer_news(&mut self) {
+        let quiet = self.screen_on && !self.locked && !self.in_call_screen();
+        if self.health.recovered && !self.recovery_seen && quiet && self.stack.len() == 1 {
+            self.push(Screen::Confirm(Ask::Recovered));
+            self.recovery_shown = self.now;
+        }
+    }
+
+    fn reading_news(&self) -> bool {
+        matches!(self.top().screen, Screen::Confirm(Ask::Recovered))
+    }
+
+    /// Closes the news, unless the press was meant for the screen before it.
+    fn close_news(&mut self) {
+        if self.recovery_shown + GUARD <= self.now {
+            self.recovery_seen = true;
+            self.pop();
+            self.data(DataRequest::AcknowledgeRecovery, Purpose::Acknowledge);
+        }
+    }
+
     fn back(&mut self) {
+        if self.reading_news() {
+            return self.close_news();
+        }
         if let Screen::EditContact(edit) = &self.top().screen
             && edit.changed()
         {
@@ -1441,6 +1506,9 @@ impl App {
     fn go_home(&mut self) {
         if self.stack.len() == 1 {
             return self.lock();
+        }
+        if self.reading_news() {
+            return self.close_news();
         }
         let unsaved = self.has(|s| matches!(s, Screen::EditContact(e) if e.changed()));
         if unsaved {
@@ -1718,7 +1786,9 @@ impl App {
         }
         let digit = keys::digit(code).is_some();
         match self.top().screen {
-            Screen::Home | Screen::Phone if digit || matches!(code, keys::STAR | keys::HASH) => {
+            Screen::Home | Screen::Phone | Screen::Confirm(Ask::Recovered)
+                if digit || matches!(code, keys::STAR | keys::HASH) =>
+            {
                 self.open_dialler(Some(code));
             }
             Screen::Contacts { .. } | Screen::Recipients if digit => self.jump(code),
@@ -1772,6 +1842,7 @@ impl App {
             (_, Some(Act::Thread(n) | Act::Write(n))) => Some(n.clone()),
             (_, Some(Act::Person(Who::Contact(id)))) => self.contact(*id).map(|c| c.number.clone()),
             (Screen::Phone, _) => return self.open_dialler(None),
+            (Screen::Confirm(Ask::Recovered), _) => return self.act(Act::OpenPhone),
             (Screen::EditContact(_) | Screen::Confirm(_), _) => return,
             _ => return self.act(Act::OpenPhone),
         };
@@ -2145,6 +2216,7 @@ impl App {
             return;
         };
         match ask.clone() {
+            Ask::Recovered => self.close_news(),
             Ask::DeleteContact(id, _) => {
                 if !self.waiting(|p| *p == Purpose::DeleteContact) {
                     self.data(DataRequest::DeleteContact { id }, Purpose::DeleteContact);
@@ -2301,6 +2373,7 @@ impl App {
     }
 
     fn settle(&mut self) {
+        self.offer_news();
         self.pump();
         self.settle_view();
         self.load_more();

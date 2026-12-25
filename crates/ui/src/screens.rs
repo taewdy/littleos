@@ -585,6 +585,16 @@ impl<'a> Ui<'a> {
         self.row_with(act, icon, title, under, (right, self.t.soft));
     }
 
+    /// Height of an entry with one line or two.
+    fn row_height(&self, two: bool) -> i32 {
+        let text = self.t.bold.line_height(self.m.body) + self.t.regular.line_height(self.m.small);
+        if two {
+            self.m.row.max(text + 24)
+        } else {
+            self.m.row
+        }
+    }
+
     fn row_with(
         &mut self,
         act: Act,
@@ -596,13 +606,7 @@ impl<'a> Ui<'a> {
         let (title_font, small) = ((self.t.bold, self.m.body), (self.t.regular, self.m.small));
         let two = !under.is_empty();
         let tall = self.t.bold.line_height(self.m.body);
-        let height = if two {
-            self.m
-                .row
-                .max(tall + self.t.regular.line_height(self.m.small) + 24)
-        } else {
-            self.m.row
-        };
+        let height = self.row_height(two);
         let rect = Rect::new(INSET, self.y, self.app.width - 2 * INSET, height);
         self.y += height;
         let on = self.focused(&act);
@@ -1062,6 +1066,9 @@ impl<'a> Ui<'a> {
                     "",
                     "",
                 );
+                if app.health.messages_full {
+                    self.say(true, self.t.alarm, S::MessagesFull.get(self.lang));
+                }
                 if self.list_state(Topic::Threads, app.threads.items.len(), S::NoMessages) {
                     for thread in &app.threads.items {
                         self.thread_row(thread);
@@ -1271,14 +1278,17 @@ impl<'a> Ui<'a> {
             (Act::OpenContacts, Icon::Person, S::Contacts, None),
             (Act::OpenSettings, Icon::Settings, S::Settings, None),
         ];
-        let top = app.height - SOFT - 4 * self.m.row - 12;
+        let rows_high = 3 * self.m.row + self.row_height(app.health.messages_full);
+        let top = app.height - SOFT - rows_high - 12;
         self.begin(top.max(STATUS), app.height - SOFT);
         for (act, icon, title, count) in rows {
+            let full = title == S::Messages && app.health.messages_full;
+            let under = if full { self.s(S::NoRoom) } else { "" };
             self.row_with(
                 act,
                 Some((icon, false)),
                 title.get(self.lang),
-                "",
+                under,
                 (count.as_deref().unwrap_or(""), self.t.attention),
             );
         }
@@ -2127,6 +2137,12 @@ impl<'a> Ui<'a> {
         let app = self.app;
         let lang = self.lang;
         let (title, body, yes, no): (Cow<str>, Cow<str>, S, S) = match ask {
+            Ask::Recovered => (
+                self.s(S::DamageTitle).into(),
+                self.s(S::DamageBody).into(),
+                S::Ok,
+                S::Back,
+            ),
             Ask::DeleteContact(_, name) => (
                 strings::delete_contact(name, lang).into(),
                 self.s(S::CannotUndo).into(),
@@ -2179,17 +2195,20 @@ impl<'a> Ui<'a> {
         );
         self.say(false, self.t.ink, &body);
         self.y += 16;
-        let style = if matches!(ask, Ask::Share(_)) {
+        let news = matches!(ask, Ask::Recovered);
+        let style = if news || matches!(ask, Ask::Share(_)) {
             Style::Plain
         } else {
             Style::Red
         };
         let text = self.s(if busy { S::Working } else { yes });
         self.wide_button(Act::Yes, None, text, style);
-        let text = self.s(no);
-        self.wide_button(Act::Back, None, text, Style::Plain);
+        if !news {
+            let text = self.s(no);
+            self.wide_button(Act::Back, None, text, Style::Plain);
+            self.view.start = Some(Act::Back);
+        }
         self.end();
-        self.view.start = Some(Act::Back);
     }
 
     fn settings(&mut self) {

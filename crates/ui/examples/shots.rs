@@ -56,6 +56,21 @@ fn talk(to: &mut Phone, down: usize) {
 const SCENES: &[Scene] = &[
     ("home", |_| {}),
     ("home-sharing", share),
+    ("home-full", |p| {
+        p.services.messages_full = true;
+        p.app.notified(notify::HEALTH_CHANGED);
+        p.wait(SECOND);
+    }),
+    ("messages-full", |p| {
+        p.services.messages_full = true;
+        p.app.notified(notify::HEALTH_CHANGED);
+        open(p, 1);
+    }),
+    ("damaged", |p| {
+        p.services.recovered = true;
+        p.app.notified(notify::HEALTH_CHANGED);
+        p.wait(SECOND);
+    }),
     ("phone", |p| {
         open(p, 0);
         p.key(DOWN);
