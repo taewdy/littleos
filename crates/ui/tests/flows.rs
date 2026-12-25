@@ -1655,6 +1655,59 @@ fn unknown_settings_are_never_overwritten() {
 
 // Location
 
+/// Someone who shared by mistake can take it back at once, whatever is said.
+#[test]
+fn stopping_can_be_touched_as_soon_as_sharing_is_on() {
+    let faults = [None, Some(Fault::Unavailable)];
+    for theme in [Theme::Light, Theme::Dark, Theme::Terminal] {
+        for (language, large_text) in [
+            (Language::English, true),
+            (Language::English, false),
+            (Language::Korean, true),
+            (Language::Korean, false),
+        ] {
+            for (fault, refuse) in faults.into_iter().flat_map(|f| faults.map(|r| (f, r))) {
+                let mut services = Services::lived_in();
+                services.settings.theme = theme;
+                services.settings.language = language;
+                services.settings.large_text = large_text;
+                services.location_fault = fault;
+                let mut p = Phone::new(services);
+                let say = |english, korean| match language {
+                    Language::English => english,
+                    Language::Korean => korean,
+                };
+                let stop = say("Stop sharing", "공유 중지");
+                p.keys(&[DOWN, DOWN, DOWN, SELECT]);
+                p.pick(say("Location sharing", "위치 공유"));
+                p.focus(say("People", "받는 사람"), UP);
+                p.key(SELECT);
+                p.pick("Mina Park");
+                p.key(LEFT_SOFT);
+                p.pick(say("Start sharing", "공유 시작"));
+                agree(&mut p, say("Start sharing", "공유 시작"));
+                p.on("location");
+                let looks = format!("{theme:?} {language:?} {large_text} {fault:?} {refuse:?}");
+                let whole = |p: &Phone, when: &str| {
+                    let r = p.target(stop);
+                    assert!(r.h >= 60, "{when} {r:?} {looks}");
+                };
+                whole(&p, "started");
+                p.services.refuse = refuse;
+                p.tap(say("Send now", "지금 보내기"));
+                whole(&p, "sent now");
+                p.services.refuse = Some(Fault::Unavailable);
+                p.tap(stop);
+                assert!(p.services.sharing.enabled);
+                whole(&p, "could not stop");
+                p.services.refuse = None;
+                p.tap(stop);
+                assert!(!p.services.sharing.enabled, "{looks}");
+            }
+        }
+    }
+}
+
 #[test]
 fn sharing_is_chosen_shown_everywhere_and_stopped() {
     let mut p = lived_in();
@@ -1697,7 +1750,8 @@ fn sharing_is_chosen_shown_everywhere_and_stopped() {
         }
     }
 
-    p.pick("Stop sharing");
+    p.focus("Stop sharing", UP);
+    p.key(SELECT);
     p.sees("Sharing stopped.");
     assert!(!p.services.sharing.enabled && p.services.sharing.recipients.is_empty());
     assert!(!p.see().texts.iter().any(|t| t == "Sharing location"));

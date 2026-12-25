@@ -44,6 +44,8 @@ pub struct Services {
     pub down: Down,
     pub recovered: bool,
     pub messages_full: bool,
+    /// What went wrong with the last scheduled location.
+    pub location_fault: Option<Fault>,
     pub home_country: Option<u16>,
     /// The modem does not confirm that a call has ended.
     pub slow_to_end: bool,
@@ -90,6 +92,7 @@ impl Services {
             down: Down::default(),
             recovered: false,
             messages_full: false,
+            location_fault: None,
             home_country: None,
             slow_to_end: false,
             refuse: None,
@@ -442,7 +445,7 @@ impl Services {
         match request {
             LocationRequest::Status => LocationReply::Status {
                 sharing: self.sharing.clone(),
-                last_fault: None,
+                last_fault: self.location_fault,
             },
             LocationRequest::Configure {
                 enabled,

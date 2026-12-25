@@ -2380,6 +2380,15 @@ impl<'a> Ui<'a> {
                 "",
             );
             self.y += 10;
+        }
+        // Stopping is offered whenever sharing is not known to be off. It comes
+        // first, where no notice covers it.
+        if on || app.sharing.is_none() || app.sharing_unsure() {
+            let busy = app.waiting(|p| *p == Purpose::Revoke);
+            let text = if busy { S::Stopping } else { S::StopSharing };
+            self.wide_button(Act::StopSharing, None, text.get(lang), Style::Red);
+        }
+        if app.sharing.is_some() {
             let working = app.waiting(|p| *p == Purpose::Configure);
             if !on || choice.changed {
                 let text = if working {
@@ -2394,12 +2403,6 @@ impl<'a> Ui<'a> {
             if on {
                 self.wide_button(Act::ShareNow, None, S::ShareNow.get(lang), Style::Plain);
             }
-        }
-        // Stopping is offered whenever sharing is not known to be off.
-        if on || app.sharing.is_none() || app.sharing_unsure() {
-            let busy = app.waiting(|p| *p == Purpose::Revoke);
-            let text = if busy { S::Stopping } else { S::StopSharing };
-            self.wide_button(Act::StopSharing, None, text.get(lang), Style::Red);
         }
         self.end();
     }

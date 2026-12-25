@@ -20,6 +20,7 @@ A screen is a flat list of drawing steps. Comparing the new list with the last o
 - Each request says how long to wait: 1.5 seconds for reads, 8 for actions and 12 for stopping location sharing. Actions (dial, send, save, delete, sharing) are never repeated by themselves. If the action may have happened, the message says to check first.
 - A text stays in its field until the phone service has accepted it. Drafts survive calls, locking and leaving the conversation, but not a restart of the interface.
 - Settings cannot be changed until they have been read, because one change saves all of them.
+- Stop sharing comes before the other buttons, so that no notice covers it, not even one saying that stopping failed.
 - Sharing shows as on until the service confirms that it stopped. The confirmation also says that a text already on its way may still arrive, because the service does not report whether there was one.
 - Saving a new number for someone who receives the location ends sharing with them. The form says so before saving. Once the service confirms it, the phone offers to choose them again, which still goes through the usual question.
 - If the location service is down, the data service is asked whether sharing is on. If neither answers three times in a row, the status bar says "Sharing unknown".
