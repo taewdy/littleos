@@ -27,19 +27,24 @@ class BootContract(unittest.TestCase):
     def test_cartesian_product(self):
         cases = given_machines(Path(__file__).parent / "datasets/boot.json")
         self.assertCountEqual(
-            [(c.cpu, c.memory_mib) for c in cases],
+            [(c.cpu, c.memory_mib, c.phone_devices) for c in cases],
             [
-                ("cortex-a53", 128),
-                ("cortex-a57", 128),
-                ("cortex-a53", 256),
-                ("cortex-a57", 256),
+                (cpu, memory, phone)
+                for cpu in ("cortex-a53", "cortex-a57")
+                for memory in (128, 256)
+                for phone in (False, True)
             ],
         )
 
     def test_alternate_dataset_controls_expectations(self):
         self.dataset.write_text(
             json.dumps(
-                {"cpus": ["cortex-a53"], "memory_mib": [192], "expected_serial": "ok\n"}
+                {
+                    "cpus": ["cortex-a53"],
+                    "memory_mib": [192],
+                    "phone_devices": [False],
+                    "expected_serial": "ok\n",
+                }
             )
         )
         (case,) = given_machines(self.dataset)
@@ -54,12 +59,16 @@ class BootContract(unittest.TestCase):
             {"memory_mib": [True]},
             {"cpus": ["../escape"]},
             {"expected_serial": ""},
+            {"phone_devices": []},
+            {"phone_devices": [0]},
+            {"phone_devices": [True, True]},
             {"typo": 1},
         ]:
             with self.subTest(override=override), self.assertRaises(ValueError):
                 data = {
                     "cpus": ["cortex-a57"],
                     "memory_mib": [128],
+                    "phone_devices": [False],
                     "expected_serial": "ok\n",
                 }
                 self.dataset.write_text(json.dumps({**data, **override}))
@@ -78,7 +87,7 @@ class BootContract(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "exited"):
             self.observe()
         self.vm.poll.return_value = None
-        self.faults.write_bytes(b"guest fault")
+        self.faults.write_bytes(b"guest fault\n")
         with self.assertRaisesRegex(AssertionError, "fault"):
             self.observe()
 

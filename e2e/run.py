@@ -27,6 +27,7 @@ def main() -> int:
     failed = 0
     for case in cases:
         name = f"{case.cpu}-{case.memory_mib}MiB"
+        name += "-phone" if case.phone_devices else ""
         logs = args.results / name
         try:
             scenario(args.image, case, logs)

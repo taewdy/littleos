@@ -1,12 +1,19 @@
 """Black-box QEMU driver. Only the supplied image and external outputs are used."""
 
 import subprocess
+import sys
 import time
 from contextlib import contextmanager
+from pathlib import Path
+
+from exceptions import ExceptionLog
+
+# The simulator supplies the phone's devices and the other end of its modem.
+sys.path.append(str(Path(__file__).resolve().parent.parent / "sim"))
 
 
 @contextmanager
-def boot(image, cpu, memory_mib, logs):
+def boot(image, cpu, memory_mib, logs, extra=()):
     """Launch a fresh board and always release it after observation."""
     logs.mkdir(parents=True, exist_ok=True)
     # QEMU uses commas as option separators, even in an argv element.
@@ -39,6 +46,7 @@ def boot(image, cpu, memory_mib, logs):
         "exceptions.log",
         "-device",
         f"loader,file={filename},cpu-num=0",
+        *extra,
     ]
     (logs / "exceptions.log").write_bytes(b"")
     with (
@@ -62,11 +70,11 @@ def observe(vm, logs, expected, check):
     """Require complete output and two seconds of continued liveness within ten seconds."""
     deadline = time.monotonic() + 10
     received = None
+    exceptions = ExceptionLog(logs / "exceptions.log")
     while time.monotonic() < deadline:
         if vm.poll() is not None:
             raise AssertionError(f"QEMU exited early with status {vm.returncode}")
-        if (logs / "exceptions.log").stat().st_size:
-            raise AssertionError("Guest fault or invalid access")
+        exceptions.check()
         with (logs / "serial.log").open("rb") as stream:
             output = stream.read(len(expected) + 1)
         check(output, expected)
