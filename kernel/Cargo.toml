@@ -8,6 +8,13 @@ publish = false
 # Keep bare-metal builds separate from hosted userspace builds.
 [workspace]
 
+[features]
+# Debug text from the Log system call and user fault reports on serial.
+trace = []
+
+[dependencies]
+littleos-abi = { path = "../crates/abi" }
+
 [[bin]]
 name = "littleos-kernel"
 path = "src/main.rs"

@@ -2,4 +2,15 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+#[cfg(test)]
+extern crate std;
+
+pub mod elf;
+pub mod fdt;
+pub mod frames;
+pub mod hardware;
+pub mod paging;
 pub mod uart;
+
+#[cfg(test)]
+mod fake;

@@ -1,0 +1,85 @@
+use super::*;
+use crate::fake::{RAM, Random, frames};
+use std::vec::Vec;
+
+#[test]
+fn hands_out_every_frame_once_then_none() {
+    for count in 1..200 {
+        let mut f = frames(count);
+        assert_eq!(f.free_count(), count);
+        let mut got: Vec<u64> = core::iter::from_fn(|| f.alloc()).collect();
+        got.sort();
+        let all: Vec<u64> = (0..count as u64).map(|i| RAM + i * FRAME).collect();
+        assert_eq!(got, all);
+        assert_eq!(f.free_count(), 0);
+        f.free(RAM);
+        assert_eq!(f.alloc(), Some(RAM));
+    }
+}
+
+#[test]
+fn reserve_covers_partial_frames_and_clips_to_the_bank() {
+    let mut f = frames(8);
+    f.reserve(RAM + FRAME - 1, RAM + 2 * FRAME + 1);
+    f.reserve(0, RAM);
+    f.reserve(RAM + 8 * FRAME, u64::MAX);
+    // Overlapping and empty reservations count once.
+    f.reserve(RAM, RAM + 10);
+    f.reserve(RAM + 5 * FRAME, RAM + 5 * FRAME);
+    let got: Vec<u64> = core::iter::from_fn(|| f.alloc()).collect();
+    assert_eq!(got, (3..8).map(|i| RAM + i * FRAME).collect::<Vec<_>>());
+}
+
+#[test]
+fn contiguous_run_needs_adjacent_free_frames() {
+    let mut f = frames(130);
+    f.reserve(RAM + 63 * FRAME, RAM + 64 * FRAME);
+    assert_eq!(f.alloc_contiguous(67), None);
+    assert_eq!(f.alloc_contiguous(66), Some(RAM + 64 * FRAME));
+    assert_eq!(f.alloc_contiguous(0), None);
+    assert_eq!(f.alloc_contiguous(63), Some(RAM));
+    assert_eq!(f.free_count(), 0);
+}
+
+#[test]
+#[should_panic(expected = "frame not allocated")]
+fn double_free_is_caught() {
+    let mut f = frames(4);
+    let a = f.alloc().unwrap();
+    f.free(a);
+    f.free(a);
+}
+
+#[test]
+#[should_panic(expected = "frame not allocated")]
+fn foreign_address_is_caught() {
+    frames(4).free(RAM + 4 * FRAME);
+}
+
+#[test]
+fn random_use_never_overlaps_or_leaks() {
+    let mut rng = Random(7);
+    let mut f = frames(300);
+    let mut held: Vec<u64> = Vec::new();
+    for _ in 0..20_000 {
+        match rng.below(5) {
+            0 | 1 => held.extend(f.alloc()),
+            2 => {
+                let n = 1 + rng.below(9);
+                if let Some(a) = f.alloc_contiguous(n as usize) {
+                    held.extend((0..n).map(|i| a + i * FRAME));
+                }
+            }
+            _ if !held.is_empty() => {
+                let i = rng.below(held.len() as u64) as usize;
+                f.free(held.swap_remove(i));
+            }
+            _ => {}
+        }
+        assert_eq!(f.free_count(), 300 - held.len());
+    }
+    held.sort();
+    let n = held.len();
+    held.dedup();
+    assert_eq!(held.len(), n);
+}
