@@ -473,6 +473,7 @@ impl Phone {
     pub fn tick(&mut self) {
         self.app
             .advance(self.now, self.wall_offset + self.now / SECOND);
+        self.app.input(&[]);
         self.serve();
     }
 

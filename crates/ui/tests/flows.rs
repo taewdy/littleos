@@ -2,7 +2,7 @@
 //! Each is done by keypad alone and by touch alone. Simulation only.
 mod phone;
 
-use littleos_abi::notify;
+use littleos_abi::{InputEvent, notify};
 use littleos_proto::*;
 use littleos_ui::keys::*;
 use littleos_ui::{Reply, Request};
@@ -527,6 +527,41 @@ fn the_dialler_is_reachable_from_the_lock_screen() {
 }
 
 /// Short presses of anything, in any order, as in a pocket.
+/// While a service or drawing keeps the program busy, a release waits unread.
+/// The time until it is read must not count as holding.
+#[test]
+fn a_short_press_during_a_stall_is_not_a_hold() {
+    let key = |code, value| InputEvent {
+        kind: 1,
+        code,
+        value,
+    };
+    // One step down, not four.
+    let mut p = lived_in();
+    p.app.input(&[key(DOWN, 1)]);
+    p.now += 900 * MS;
+    p.app.advance(p.now, NOW);
+    p.app.input(&[key(DOWN, 0)]);
+    p.key(SELECT);
+    p.on("messages");
+    // Nor does it unlock.
+    let mut p = lived_in();
+    p.keys(&[END, UP]);
+    p.on("lock");
+    p.app.input(&[key(SELECT, 1)]);
+    p.now += 900 * MS;
+    p.app.advance(p.now, NOW);
+    p.app.input(&[key(SELECT, 0)]);
+    p.wait(SECOND);
+    p.on("lock");
+    // A key that is still down has been held.
+    p.app.input(&[key(SELECT, 1)]);
+    p.now += 900 * MS;
+    p.app.advance(p.now, NOW);
+    p.app.input(&[]);
+    p.on("home");
+}
+
 #[test]
 fn a_pocket_cannot_unlock_dial_or_answer() {
     let mut seed = 99u64;
@@ -998,6 +1033,51 @@ fn long_histories_load_as_they_are_read() {
     }
     p.key(UP);
     assert!(p.see().targets.iter().any(|t| t.0 == "Message 0"));
+}
+
+/// Text and bubble must be measured with the same line breaks.
+#[test]
+fn long_texts_stay_inside_their_bubble() {
+    let numbered =
+        |n: u32, word: &str| -> String { (1..=n).map(|i| format!("{word} {i:03} ")).collect() };
+    let (paper, card) = (0xf3f4f1, 0xe4e7e3);
+    for text in [
+        numbered(25, "잔액"),
+        numbered(20, "abcde"),
+        numbered(9, "AVAVA Wo. To"),
+        "가".repeat(100),
+        "W".repeat(90),
+    ] {
+        for large_text in [true, false] {
+            let mut services = Services::empty();
+            services.settings.large_text = large_text;
+            services.receive("Bank 24", &text, NOW);
+            let mut p = Phone::new(services);
+            p.keys(&[DOWN, SELECT, DOWN, SELECT, UP]);
+            p.on("conversation");
+            // Out of the way of the scroll bar, whose colour is another.
+            p.draw();
+            let rows: Vec<&[u32]> = p.pixels.chunks(WIDTH).map(|r| &r[..470]).collect();
+            // Rows of the bubble, without its rounded corners.
+            let bubble: Vec<usize> = (124..640)
+                .filter(|y| rows[*y][20..200].iter().filter(|x| **x == card).count() > 60)
+                .collect();
+            let (first, last) = (bubble[0], bubble[bubble.len() - 1]);
+            assert!(last - first > 80, "{text}");
+            for (y, row) in rows.iter().enumerate().take(last - 20).skip(first + 20) {
+                let edge = row.iter().rposition(|x| *x != paper).unwrap();
+                assert_eq!(row[edge], card, "row {y} of {text:?}, large {large_text}");
+            }
+            // The last line of text comes close to the bottom edge.
+            let ink = |y: &usize| rows[*y][30..].contains(&0x141b1d);
+            let lowest = (first..last).rfind(ink).unwrap();
+            assert!(
+                last - lowest < 30,
+                "{} empty rows under {text:?}",
+                last - lowest
+            );
+        }
+    }
 }
 
 /// Memory is limited, so a very long history is cut and says so.

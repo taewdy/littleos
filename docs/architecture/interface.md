@@ -7,7 +7,7 @@ Covers UI-001 and APP-001 for the [virtual phone](virtual-phone.md). `crates/ui`
 `App` never blocks and calls nobody. The program around it repeats these steps:
 
 1. `advance(monotonic, unix)` tells it the time.
-2. `input(events)`, `notified(bits)` and `reply(ticket, result)` tell it what happened.
+2. `input(events)` gives it all waiting input, even if there is none. Holding and key repeat are judged only here, so a release that waited while the program was busy is never mistaken for a hold. `notified(bits)` and `reply(ticket, result)` tell it what else happened.
 3. `next_request()` gives requests to carry. Each has a ticket, and its answer goes back through `reply`. `Err(Unreachable)` means the service was gone or too slow.
 4. `render(pixels, stride)` draws only what changed and returns the rectangles. `stride` is in pixels, while `DisplayInfo::stride` is in bytes.
 5. `deadline()` is when to call `advance` next.

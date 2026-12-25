@@ -409,7 +409,7 @@ impl App {
     // What the program around the interface calls
 
     /// Tells the time: monotonic nanoseconds and Unix seconds. Call this
-    /// before anything else after each wake-up.
+    /// before anything else after each wake-up, and `input` next.
     pub fn advance(&mut self, monotonic: u64, wall: u64) {
         // Three centuries is enough, and leaves room to add any delay.
         self.now = self.now.max(monotonic.min(u64::MAX / 2));
@@ -451,6 +451,7 @@ impl App {
     }
 
     /// Handles events in the order they came from the kernel.
+    /// Call it after every `advance`, with nothing if nothing happened.
     pub fn input(&mut self, events: &[InputEvent]) {
         for event in events {
             match (event.kind, event.code) {
@@ -473,6 +474,7 @@ impl App {
                 _ => {}
             }
         }
+        self.run_press_timers();
         self.settle();
     }
 
@@ -773,6 +775,26 @@ impl App {
         if self.notice.as_ref().is_some_and(|n| n.until <= now) {
             self.notice = None;
         }
+        if self.phone_checked + self.poll_interval() <= now {
+            self.phone_checked = now;
+            self.refresh(Topic::Phone);
+        }
+        if self.screen_on && self.closes_itself() && self.call_since + ENDED <= now {
+            self.close_call();
+        }
+        if self.screen_on
+            && self
+                .sleep_after()
+                .is_some_and(|s| self.active_at + s <= now)
+        {
+            self.sleep();
+        }
+    }
+
+    /// What happens because something is still held down. Only sound once
+    /// every release so far has been handled.
+    fn run_press_timers(&mut self) {
+        let now = self.now;
         if self.zero.is_some_and(|at| at <= now) {
             self.zero = None;
             if let Some(editor) = self.page_field_mut() {
@@ -792,20 +814,6 @@ impl App {
             self.repeat = (at < end).then_some((code, now + REPEAT_EVERY, end));
             self.active_at = now;
             self.press(code);
-        }
-        if self.phone_checked + self.poll_interval() <= now {
-            self.phone_checked = now;
-            self.refresh(Topic::Phone);
-        }
-        if self.screen_on && self.closes_itself() && self.call_since + ENDED <= now {
-            self.close_call();
-        }
-        if self.screen_on
-            && self
-                .sleep_after()
-                .is_some_and(|s| self.active_at + s <= now)
-        {
-            self.sleep();
         }
     }
 

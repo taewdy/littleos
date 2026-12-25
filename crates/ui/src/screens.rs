@@ -2091,7 +2091,7 @@ impl<'a> Ui<'a> {
             self.op(area, self.t.card, self.t.round(RADIUS));
         }
         self.para(
-            (x + self.m.pad, area.y + 11, w),
+            (x + self.m.pad, area.y + 11, widest - 2 * self.m.pad),
             Align::Left,
             (self.t.regular, size),
             ink,

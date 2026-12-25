@@ -8,6 +8,7 @@
 extern crate alloc;
 
 use alloc::vec;
+use alloc::vec::Vec;
 use littleos_ui::{App, Outgoing, Reply, Request, Unreachable};
 use rt::proto::Wire;
 use rt::{Display, Event, FOREVER, InputEvent, Program};
@@ -81,15 +82,19 @@ impl Phone {
         }
     }
 
+    /// Reads everything before handling any of it: a release that is waiting
+    /// must be known before a key counts as held.
     fn read_input(&mut self) {
-        let mut events = [InputEvent::default(); 32];
+        let mut events = Vec::new();
+        let mut some = [InputEvent::default(); 32];
         // Bounded, so that a stuck device cannot keep requests waiting.
         for _ in 0..16 {
-            match rt::input_read(&mut events) {
-                Ok(count) if count > 0 => self.app.input(&events[..count]),
-                _ => return,
+            match rt::input_read(&mut some) {
+                Ok(count) if count > 0 => events.extend_from_slice(&some[..count]),
+                _ => break,
             }
         }
+        self.app.input(&events);
     }
 
     fn draw(&mut self) {
