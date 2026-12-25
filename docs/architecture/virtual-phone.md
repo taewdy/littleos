@@ -60,15 +60,16 @@ Limits, with the longest times measured on the emulated phone:
 | Program | Turn limit | Longest turn, fast | Longest turn, slow | Hold limit | Longest hold, slow |
 | --- | --- | --- | --- | --- | --- |
 | init | 2 s | 0.02 s | 0.06 s | 5 s | takes no calls |
-| data, blank 64 MiB disk | 5 s | 0.34 s | 0.91 s | 8 s | 0.91 s |
-| data, full store | 5 s | 0.12 s | 0.42 s | 8 s | 0.45 s |
+| data | 5 s | 0.13 s | 0.42 s | 8 s | 1.02 s |
 | phone | 2 s | 0.008 s | 0.02 s | 6 s | 0.21 s measured, 3 s by design |
 | location | 2 s | 0.006 s | 0.013 s | 5 s | 0.005 s |
 | ui | 3 s | 0.10 s | 0.28 s | 5 s | takes no calls |
 
-"Fast" is QEMU 11.1.4 on an Apple silicon Mac, "slow" the same with macOS background priority, which was about 3 times slower. Each figure is the longest of two or more runs, and most include the kernel's work on system calls. The full store held 10,000 messages in 5,001 conversations, 500 contacts and 500 calls, with its journal full, so that recovery read all of it and the next change caused a compaction. The rest covers start-up, all four lists, the longest conversation, 12 long texts at once, calls and 15 seconds of dragging without a pause. Phone's design limit is `POSITION_LIMIT`.
+"Fast" is QEMU 11.1.4 on an Apple silicon Mac, "slow" the same with macOS background priority, which was about 3 times slower. Most figures include the kernel's work on system calls. The store held 10,000 messages in 5,001 conversations, up to 500 contacts and 500 calls, with its journal full. The runs cover start-up, all four lists, the longest conversation, 12 long texts at once, calls and 15 seconds of dragging without a pause. Phone's design limit is `POSITION_LIMIT`.
 
-The turn limits of the other programs are at least ten times their longest slow turn. Data's is five times, because it checks a whole blank disk in one turn. **That turn grows with the disk, so on a large enough blank disk, 4 GiB in a review, data is ended after every restart and never starts.** Until that is changed, the limit holds only for disks like the 64 MiB one of the virtual phone. A recovery that is cut short is cut short again after every restart in the same way, so data's limit must stay well above its longest turn. A build with `--features trace` prints each new longest turn and hold, so that the limits can be checked again. They must be measured again on a handset.
+Data was measured by itself with `programs/data/check.py`: blank disks of 64 MiB and 4 GiB, recovery and compaction of the full journal, and damaged disks. It opens a disk in slices of about 1 MiB of work and comes back to `Receive` after each, so a turn does not grow with the disk. This matters because a turn that is too long would be cut short again after every restart, and data would never start. Its longest turns were rare among thousands of similar slices and have not been explained; a pause of the host is likely. Data holds a request for up to 1 second while it opens the disk, then answers `Unavailable`.
+
+Every turn limit is at least ten times the longest slow turn. A build with `--features trace` prints each new longest turn and hold, so that the limits can be checked again. They must be measured again on a handset.
 
 Not covered: a program that keeps coming back to `Receive` but does nothing useful with what it gets, unless it holds a call. A loop made mostly of waiting for the disk or for another program is found late, because only its own CPU time counts.
 

@@ -67,8 +67,8 @@ pub const fn manifest(program: Program) -> Manifest {
         Program::Data => Manifest {
             block: true,
             may_notify: &[Program::Phone, Program::Location, Program::Ui],
-            // Recovering a full disk is one turn. Were it cut short, every
-            // restart would be too, and the phone would never start again.
+            // It opens the disk in slices, one a turn. Were one cut short, it
+            // would be after every restart, and the phone would never start.
             turn_limit: 5 * SECOND,
             hold_limit: 8 * SECOND,
             ..NONE
