@@ -344,6 +344,7 @@ class Handset:
             if time.monotonic() > deadline:
                 raise AssertionError(f"The screen did not change for {name}")
             time.sleep(0.1)
+        misread = ""
         while True:
             screen = self.settled(ignore, still_for=0.8 if first else 0.3)
             wrong = ""
@@ -351,6 +352,7 @@ class Handset:
                 wrong = self.complaint(screen, says, never)
                 if not wrong:
                     break
+                misread = wrong
             if time.monotonic() > deadline:
                 break
             time.sleep(0.2)
@@ -358,7 +360,11 @@ class Handset:
         self._save(name, screen)
         if wrong:
             raise AssertionError(f"{name}: {wrong}")
-        references.check(name, screen, self.results, ignore)
+        try:
+            references.check(name, screen, self.results, ignore)
+        except AssertionError as error:
+            # The right picture may have been there earlier, but with wrong words.
+            raise AssertionError(f"{error}. Before that: {misread}" if misread else error)
         return screen
 
     def says(self, step: str, *says, never=(), timeout=8.0) -> Screen:
@@ -391,7 +397,7 @@ class Handset:
         if not words.available():
             self.words_unchecked += 1
             return ""
-        return words.complaint(words.read(screen), says, never)
+        return words.judge(screen, says, never)
 
     def show(self, step: str, ignore=()) -> Screen:
         """Settle, save a numbered picture for people, and return the screen."""

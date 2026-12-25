@@ -16,15 +16,17 @@ from pathlib import Path
 from screen import Screen
 
 TOOL = "/usr/bin/osascript"
+# With English first it cannot read a Korean screen. With Korean first it reads both,
+# but sometimes takes one Latin letter for another.
+BOTH, ENGLISH_FIRST = "ko-KR,en-US", "en-US,ko-KR"
 # Prints [[text, top, left, middle], ...] in pixels, for the picture and its size.
 SCRIPT = """
 ObjC.import('Vision')
-function run([path, width, height]) {
+function run([path, width, height, languages]) {
   const request = $.VNRecognizeTextRequest.alloc.init
   request.recognitionLevel = 0
   request.usesLanguageCorrection = false
-  // With English first it cannot read a Korean screen. This way it reads both.
-  request.recognitionLanguages = $(['ko-KR', 'en-US'])
+  request.recognitionLanguages = $(languages.split(','))
   const url = $.NSURL.fileURLWithPath(path)
   const handler = $.VNImageRequestHandler.alloc.initWithURLOptions(url, $({}))
   if (!handler.performRequestsError($([request]), null)) throw new Error('not readable')
@@ -54,20 +56,35 @@ def available() -> bool:
     return shutil.which(TOOL) is not None
 
 
-def read(screen: Screen) -> list[Line]:
+def read(screen: Screen, languages=BOTH) -> list[Line]:
     """Every piece of text, from top to bottom."""
     with tempfile.TemporaryDirectory() as folder:
         picture = Path(folder) / "screen.png"
         picture.write_bytes(screen.png())
         done = subprocess.run(
             [TOOL, "-l", "JavaScript", "-e", SCRIPT, picture,
-             str(screen.width), str(screen.height)],
+             str(screen.width), str(screen.height), languages],
             capture_output=True, text=True, timeout=60,
         )  # fmt: skip
     if done.returncode:
         raise RuntimeError(f"Text recognition failed: {done.stderr.strip()}")
     lines = [Line(*found) for found in json.loads(done.stdout)]
     return sorted(lines, key=lambda line: (line.top, line.left))
+
+
+def judge(screen: Screen, says=(), never=()) -> str:
+    """What is wrong with the words of a screen, or nothing.
+
+    Recognition may take one letter for another, such as "Calt ended". A phrase that
+    is missing gets a second reading, but has to be there exactly in one of the two.
+    Words that must not be there are looked for in every reading.
+    """
+    first = read(screen)
+    missing = [phrase for phrase in says if complaint(first, (phrase,))]
+    if missing and not complaint(first, (), never):
+        if not complaint(read(screen, ENGLISH_FIRST), missing, never):
+            return ""
+    return complaint(first, says, never)
 
 
 def plain(text: str) -> str:

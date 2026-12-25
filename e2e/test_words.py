@@ -3,6 +3,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import words
 from scenarios.busy_modem import NOT_SENT, is_state
@@ -41,6 +42,15 @@ class Words(unittest.TestCase):
         self.assertEqual(complaint(found, ("01234567",)), "")
         self.assertIn("does not say", complaint(found, ("76543210",)))
         self.assertEqual(words.read(Screen(480, 800, bytes(480 * 800 * 3))), [])
+
+    def test_a_second_reading_helps_only_what_is_really_there(self):
+        first, second = lines("Calt ended", "Sharing is off"), lines("Call ended", "Sharing is off")
+        screen = Screen(1, 1, bytes(3))
+        with mock.patch.object(words, "read", side_effect=lambda _, *other: second if other else first):
+            self.assertEqual(words.judge(screen, ("Call ended",)), "")
+            self.assertIn("Sharing is on", words.judge(screen, ("Call ended", "Sharing is on")))
+            self.assertIn("says 'Calt'", words.judge(screen, ("Call ended",), ("Calt",)))
+            self.assertTrue(words.judge(screen, ("Call ended",), ("Call ended",)))
 
     @unittest.skipUnless(words.available(), "needs macOS")
     def test_neither_a_candidate_nor_an_approved_picture_hides_wrong_words(self):
