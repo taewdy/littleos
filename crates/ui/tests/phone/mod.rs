@@ -44,6 +44,10 @@ pub struct Services {
     pub down: Down,
     pub recovered: bool,
     pub messages_full: bool,
+    /// How many more hang-ups the phone service does not survive.
+    pub dies_on_hang_up: u32,
+    /// A restarted phone service has not asked the modem for its calls yet.
+    pub knows_calls: bool,
     /// What went wrong with the last scheduled location.
     pub location_fault: Option<Fault>,
     /// What a newly started sharing says about its first round.
@@ -95,6 +99,8 @@ impl Services {
             down: Down::default(),
             recovered: false,
             messages_full: false,
+            dies_on_hang_up: 0,
+            knows_calls: true,
             location_fault: None,
             last_tried: None,
             home_country: None,
@@ -240,6 +246,10 @@ impl Services {
             }
             Request::Phone(r) => {
                 assert!(r.encode().is_ok(), "{r:?}");
+                if *r == PhoneRequest::HangUp && !self.down.phone && self.dies_on_hang_up > 0 {
+                    self.dies_on_hang_up -= 1;
+                    self.down.phone = true;
+                }
                 if self.down.phone {
                     return Err(Unreachable);
                 }
@@ -365,6 +375,15 @@ impl Services {
     fn phone(&mut self, request: &PhoneRequest, now: u64) -> PhoneReply {
         if let (false, Some(fault)) = (matches!(request, PhoneRequest::Status), self.refuse) {
             return PhoneReply::Fault(fault);
+        }
+        if !self.knows_calls {
+            return match request {
+                PhoneRequest::Status => PhoneReply::Status {
+                    call: CallState::Idle,
+                    network: self.network,
+                },
+                _ => PhoneReply::Fault(Fault::WrongState),
+            };
         }
         match request {
             PhoneRequest::Status => PhoneReply::Status {

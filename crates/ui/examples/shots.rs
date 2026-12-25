@@ -273,6 +273,61 @@ const SCENES: &[Scene] = &[
         p.key(END);
         p.wait(9 * SECOND);
     }),
+    ("active-lost", |p| {
+        let since = p.now;
+        ring(
+            p,
+            CallState::Active {
+                number: MINA.into(),
+                since,
+            },
+        );
+        p.wait(5 * SECOND);
+        p.services.down.phone = true;
+        p.wait(8 * SECOND);
+    }),
+    ("active-lost-keypad", |p| {
+        let since = p.now;
+        ring(
+            p,
+            CallState::Active {
+                number: MINA.into(),
+                since,
+            },
+        );
+        p.wait(5 * SECOND);
+        p.services.down.phone = true;
+        p.wait(8 * SECOND);
+        p.keys(&[UP, SELECT]);
+    }),
+    ("ending-lost", |p| {
+        let since = p.now;
+        ring(
+            p,
+            CallState::Active {
+                number: MINA.into(),
+                since,
+            },
+        );
+        p.wait(75 * SECOND);
+        p.services.down.phone = true;
+        p.key(END);
+        p.wait(9 * SECOND);
+    }),
+    ("not-ended", |p| {
+        let since = p.now;
+        ring(
+            p,
+            CallState::Active {
+                number: MINA.into(),
+                since,
+            },
+        );
+        p.wait(75 * SECOND);
+        p.services.down.phone = true;
+        p.key(END);
+        p.wait(62 * SECOND);
+    }),
     ("ringing", |p| {
         ring(
             p,

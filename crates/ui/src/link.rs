@@ -146,7 +146,10 @@ impl Link {
 
     /// What a call needs goes first, in the order it was asked for.
     pub fn take(&mut self, now: u64) -> Option<Outgoing> {
+        let status = |o: &Outgoing| o.request == Request::Phone(PhoneRequest::Status);
         let first = self.queue.iter().position(|o| self.is_urgent(o.ticket));
+        // Then what is known about it.
+        let first = first.or_else(|| self.queue.iter().position(status));
         let out = self.queue.remove(first.unwrap_or(0))?;
         if let Some(w) = self.waiting.iter_mut().find(|w| w.0 == out.ticket)
             && w.1 == Purpose::HangUp
@@ -154,6 +157,38 @@ impl Link {
             w.2 = now.saturating_add(out.timeout + GRACE);
         }
         Some(out)
+    }
+
+    /// Removes a hang-up that waited so long for its turn that it could meet
+    /// another call.
+    pub fn drop_stale(&mut self, now: u64) -> bool {
+        let sent = |w: &(u32, Purpose, u64)| w.2.saturating_sub(ACTION + GRACE);
+        let stale = |o: &Outgoing| {
+            let mut waiting = self.waiting.iter();
+            waiting.any(|w| {
+                w.0 == o.ticket && w.1 == Purpose::HangUp && sent(w).saturating_add(SECOND) < now
+            })
+        };
+        let stale = self.queue.iter().any(stale);
+        if stale {
+            self.withdraw(&Purpose::HangUp);
+        }
+        stale
+    }
+
+    /// Takes back what has not been collected yet.
+    pub fn withdraw(&mut self, purpose: &Purpose) {
+        let queue = &mut self.queue;
+        self.waiting.retain(|w| {
+            let queued = queue.iter().position(|o| o.ticket == w.0);
+            match queued.filter(|_| w.1 == *purpose) {
+                Some(at) => {
+                    queue.remove(at);
+                    false
+                }
+                None => true,
+            }
+        });
     }
 
     fn is_urgent(&self, ticket: u32) -> bool {

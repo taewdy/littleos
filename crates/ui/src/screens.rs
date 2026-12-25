@@ -1385,82 +1385,99 @@ impl<'a> Ui<'a> {
         let mut pair: Vec<(Act, Option<Icon>, S, Style)> = Vec::new();
         let end_or = |waiting| if waiting { S::Ending } else { S::EndCall };
         let ending = app.waiting(|p| *p == Purpose::HangUp);
-        let (number, status): (&String, &str) = match (&app.attempt, &app.call) {
-            (Some(a), _) if a.failed.is_some() => {
-                pair.push((Act::CloseCall, None, S::Close, Style::Plain));
-                pair.push((
-                    Act::Dial(a.number.clone()),
-                    Some(Icon::Phone),
-                    S::CallAgain,
-                    Style::Green,
-                ));
-                (&a.number, S::CallFailed.get(lang))
-            }
-            (Some(a), _) => {
-                pair.push((Act::HangUp, Some(Icon::EndCall), end_or(ending), Style::Red));
-                (&a.number, S::Calling.get(lang))
-            }
-            (None, CallState::Idle) => (&none, ""),
-            (None, CallState::Dialing { number } | CallState::Ringing { number }) => {
-                pair.push((Act::HangUp, Some(Icon::EndCall), end_or(ending), Style::Red));
-                let ringing = matches!(app.call, CallState::Ringing { .. });
-                (
-                    number,
-                    self.s(if ringing { S::Ringing } else { S::Calling }),
-                )
-            }
-            (None, CallState::Ending { number }) => {
-                // Not confirmed, so it can be asked for again.
-                pair.push((Act::HangUp, Some(Icon::EndCall), end_or(ending), Style::Red));
-                timer = app.talked.map(time::length);
-                (number, S::Ending.get(lang))
-            }
-            (None, CallState::Incoming { number }) => {
-                let answering = app.waiting(|p| *p == Purpose::Answer);
-                let answer = if answering { S::Answering } else { S::Answer };
-                pair.push((Act::HangUp, Some(Icon::EndCall), S::Decline, Style::Red));
-                pair.push((Act::Answer, Some(Icon::Phone), answer, Style::Green));
-                (number, S::IncomingCall.get(lang))
-            }
-            (None, CallState::Active { number, since }) => {
-                timer = Some(time::length(app.now.saturating_sub(*since) / SECOND));
-                let pad = if app.tone_pad {
-                    S::HideKeypad
-                } else {
-                    S::Keypad
-                };
-                pair.push((Act::HangUp, Some(Icon::EndCall), end_or(ending), Style::Red));
-                pair.push((Act::TonePad, Some(Icon::Keypad), pad, Style::Plain));
-                (number, S::InCall.get(lang))
-            }
-            (
-                None,
-                CallState::Ended {
-                    number,
-                    reason,
-                    seconds,
-                },
-            ) => {
-                pair.push((Act::CloseCall, None, S::Close, Style::Plain));
-                if check::number(number).is_ok() {
+        let (number, status): (&String, &str) = if let Some(wish) = app.wish_shown() {
+            let status = if wish.given_up {
+                S::NotEnded
+            } else {
+                S::Ending
+            };
+            timer = wish.talked.map(time::length);
+            let text = end_or(!wish.given_up);
+            pair.push((Act::HangUp, Some(Icon::EndCall), text, Style::Red));
+            (&wish.number, status.get(lang))
+        } else {
+            match (&app.attempt, &app.call) {
+                (Some(a), _) if a.failed.is_some() => {
+                    pair.push((Act::CloseCall, None, S::Close, Style::Plain));
                     pair.push((
-                        Act::Dial(number.clone()),
+                        Act::Dial(a.number.clone()),
                         Some(Icon::Phone),
                         S::CallAgain,
                         Style::Green,
                     ));
+                    (&a.number, S::CallFailed.get(lang))
                 }
-                if *seconds > 0 {
-                    timer = Some(time::length((*seconds).into()));
+                (Some(a), _) => {
+                    pair.push((Act::HangUp, Some(Icon::EndCall), end_or(ending), Style::Red));
+                    (&a.number, S::Calling.get(lang))
                 }
-                (number, strings::pick(strings::ended(*reason).0, lang))
+                (None, CallState::Idle) => (&none, ""),
+                (None, CallState::Dialing { number } | CallState::Ringing { number }) => {
+                    pair.push((Act::HangUp, Some(Icon::EndCall), end_or(ending), Style::Red));
+                    let ringing = matches!(app.call, CallState::Ringing { .. });
+                    (
+                        number,
+                        self.s(if ringing { S::Ringing } else { S::Calling }),
+                    )
+                }
+                (None, CallState::Ending { number }) => {
+                    // Not confirmed, so it can be asked for again.
+                    pair.push((Act::HangUp, Some(Icon::EndCall), end_or(ending), Style::Red));
+                    timer = app.talked.map(time::length);
+                    (number, S::Ending.get(lang))
+                }
+                (None, CallState::Incoming { number }) => {
+                    let answering = app.waiting(|p| *p == Purpose::Answer);
+                    let answer = if answering { S::Answering } else { S::Answer };
+                    pair.push((Act::HangUp, Some(Icon::EndCall), S::Decline, Style::Red));
+                    pair.push((Act::Answer, Some(Icon::Phone), answer, Style::Green));
+                    (number, S::IncomingCall.get(lang))
+                }
+                (None, CallState::Active { number, since }) => {
+                    timer = Some(time::length(app.now.saturating_sub(*since) / SECOND));
+                    let pad = if app.tone_pad {
+                        S::HideKeypad
+                    } else {
+                        S::Keypad
+                    };
+                    pair.push((Act::HangUp, Some(Icon::EndCall), end_or(ending), Style::Red));
+                    pair.push((Act::TonePad, Some(Icon::Keypad), pad, Style::Plain));
+                    (number, S::InCall.get(lang))
+                }
+                (
+                    None,
+                    CallState::Ended {
+                        number,
+                        reason,
+                        seconds,
+                    },
+                ) => {
+                    pair.push((Act::CloseCall, None, S::Close, Style::Plain));
+                    if check::number(number).is_ok() {
+                        pair.push((
+                            Act::Dial(number.clone()),
+                            Some(Icon::Phone),
+                            S::CallAgain,
+                            Style::Green,
+                        ));
+                    }
+                    if *seconds > 0 {
+                        timer = Some(time::length((*seconds).into()));
+                    }
+                    (number, strings::pick(strings::ended(*reason).0, lang))
+                }
             }
         };
+        // The keypad needs the room of the large timer and of Close.
+        let pad = app.tone_pad
+            && app.wish_shown().is_none()
+            && matches!(app.call, CallState::Active { .. });
+        if app.can_leave_call() && !pad && !pair.iter().any(|p| p.0 == Act::CloseCall) {
+            pair.push((Act::CloseCall, None, S::Close, Style::Plain));
+        }
         let inner = w - 2 * self.m.margin;
         let mut y = STATUS + 44;
         let status_font = (self.t.regular, self.m.body);
-        // The keypad needs the room of the large timer.
-        let pad = app.tone_pad && matches!(app.call, CallState::Active { .. });
         let status: Cow<str> = match timer.take_if(|_| pad) {
             Some(timer) => format!("{status} · {timer}").into(),
             None => status.into(),
@@ -1520,10 +1537,14 @@ impl<'a> Ui<'a> {
                 strings::pick(strings::why(fault), lang).into()
             });
         }
-        if app.call_unsure() {
+        let ending = app.wish_shown().is_some();
+        if app.wish_failed() {
+            notes.push(self.s(S::MayBeOn).into());
+        } else if app.call_unsure() && !ending {
             notes.push(self.s(S::CallLost).into());
         } else if app.is_slow() {
-            let over = app.attempt.is_none() && matches!(app.call, CallState::Ending { .. });
+            let over =
+                ending || (app.attempt.is_none() && matches!(app.call, CallState::Ending { .. }));
             notes.push(
                 self.s(if over {
                     S::StillEnding
@@ -1540,9 +1561,10 @@ impl<'a> Ui<'a> {
             notes.push(app.tones.as_str().into());
         }
         for note in notes {
-            y += 14
+            let gap = if pad { 4 } else { 14 };
+            y += gap
                 + self.para(
-                    (self.m.margin, y + 14, inner),
+                    (self.m.margin, y + gap, inner),
                     Align::Left,
                     (self.t.bold, self.m.small),
                     self.t.ink,

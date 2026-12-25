@@ -415,6 +415,20 @@ fn journeys() -> Vec<Journey> {
             p.key(END);
             p.wait(9 * SECOND);
         }),
+        ("ending", |p| {
+            ring(p, MINA);
+            p.wait(SECOND);
+            p.services.down.phone = true;
+            p.key(END);
+            p.wait(9 * SECOND);
+        }),
+        ("not-ended", |p| {
+            ring(p, MINA);
+            p.wait(SECOND);
+            p.services.down.phone = true;
+            p.key(END);
+            p.wait(62 * SECOND);
+        }),
         ("call-failed", |p| {
             p.services.refuse = Some(Fault::NoNetwork);
             p.type_keys("1");
@@ -699,6 +713,11 @@ fn ending_goes_before_everything_else_that_waits() {
         p.app.input(&[]);
     }
     p.app.reply(busy.ticket, Err(Unreachable));
+    // After so long it might meet another call, so that is looked at first.
+    let next = p.app.next_request().expect("a look at the call");
+    assert_eq!(next.request, Request::Phone(PhoneRequest::Status));
+    let reply = p.services.answer(&next.request, p.now);
+    p.app.reply(next.ticket, reply);
     let next = p.app.next_request().expect("the ending");
     assert_eq!(next.request, Request::Phone(PhoneRequest::HangUp));
     // Its time starts now, so its answer still counts.
@@ -759,6 +778,559 @@ fn a_dead_phone_service_does_not_trap_the_user_in_a_call() {
     p.wait(20 * SECOND);
     p.on("home");
     assert!(!p.shows("Phone not ready"));
+}
+
+// Ending a call although the phone service stops (TEL-001, REL-001)
+
+fn active(number: &str, since: u64) -> CallState {
+    CallState::Active {
+        number: number.into(),
+        since,
+    }
+}
+
+/// init starts the phone service again. It finds the modem, and only then the
+/// call that the modem has.
+fn phone_returns(p: &mut Phone, call: CallState) {
+    p.services.down.phone = false;
+    p.services.knows_calls = false;
+    let network = p.services.network;
+    p.services.network = Network {
+        registration: Registration::NoModem,
+        bars: 0,
+    };
+    p.services.notes |= notify::NETWORK_CHANGED;
+    p.wait(300 * MS);
+    p.services.network = network;
+    p.services.notes |= notify::NETWORK_CHANGED;
+    p.wait(700 * MS);
+    p.services.knows_calls = true;
+    p.services.set_call(call);
+}
+
+/// Presses End or Decline once, in the way `touch` says.
+fn end_once(p: &mut Phone, touch: bool) {
+    if touch {
+        p.tap_at(END_AT.0, END_AT.1);
+    } else {
+        p.key(END);
+    }
+}
+
+fn in_a_call(call: &CallState) -> Phone {
+    let mut p = lived_in();
+    p.services.set_call(call.clone());
+    p.wait(SECOND);
+    p
+}
+
+fn live_calls() -> [CallState; 4] {
+    let [dialing, ringing, active, ..] = call_states();
+    [dialing, ringing, active, incoming(MINA)]
+}
+
+#[test]
+fn one_press_ends_the_call_although_the_phone_service_dies() {
+    for call in live_calls() {
+        for touch in [false, true] {
+            for deaths in 1..=5 {
+                let mut p = in_a_call(&call);
+                p.services.dies_on_hang_up = deaths;
+                end_once(&mut p, touch);
+                for death in 1..=deaths {
+                    p.wait(2 * SECOND);
+                    assert!(p.services.down.phone, "{call:?}: death {death} of {deaths}");
+                    p.on("ending");
+                    p.sees("Ending…");
+                    p.sees("Mina Park");
+                    assert!(!p.shows("That didn't work"));
+                    let mut back = call.clone();
+                    if let CallState::Active { since, .. } = &mut back {
+                        *since = p.now;
+                    }
+                    phone_returns(&mut p, back);
+                    p.on("ending");
+                    p.wait(2 * SECOND);
+                }
+                p.on("ended");
+                assert_eq!(hang_ups(&p) as u32, deaths + 1);
+                p.wait(120 * SECOND);
+                assert_eq!(hang_ups(&p) as u32, deaths + 1);
+            }
+        }
+    }
+}
+
+/// It accepted the wish and then died with it.
+#[test]
+fn a_hang_up_that_was_accepted_and_forgotten_is_repeated() {
+    let mut p = in_a_call(&active(MINA, 0));
+    p.services.slow_to_end = true;
+    p.key(END);
+    p.wait(3 * SECOND);
+    assert_eq!(hang_ups(&p), 1, "not while the service is ending it");
+    p.services.down.phone = true;
+    p.wait(3 * SECOND);
+    p.on("ending");
+    p.services.slow_to_end = false;
+    let since = p.now;
+    phone_returns(&mut p, active(MINA, since));
+    p.wait(2 * SECOND);
+    assert_eq!(hang_ups(&p), 2);
+    p.on("ended");
+}
+
+#[test]
+fn a_wish_to_end_one_call_never_ends_another() {
+    let other = |number: &str| {
+        [
+            incoming(number),
+            active(number, SECOND),
+            CallState::Dialing {
+                number: number.into(),
+            },
+            CallState::Ringing {
+                number: number.into(),
+            },
+        ]
+    };
+    for call in live_calls() {
+        let mut others = other(DAD).to_vec();
+        others.extend(other(""));
+        // The same person, but it cannot be the same call.
+        match call {
+            CallState::Incoming { .. } => others.extend(other(MINA).into_iter().skip(2)),
+            CallState::Active { .. } => {
+                others.push(incoming(MINA));
+                others.extend(other(MINA).into_iter().skip(2));
+            }
+            _ => others.push(incoming(MINA)),
+        }
+        for new in others {
+            let mut p = in_a_call(&call);
+            p.services.dies_on_hang_up = 1;
+            p.key(END);
+            p.wait(2 * SECOND);
+            phone_returns(&mut p, new.clone());
+            p.wait(90 * SECOND);
+            assert_eq!(hang_ups(&p), 1, "{call:?} then {new:?}");
+            assert_eq!(p.services.call, new);
+            assert!(!p.shows("Ending…"), "{call:?} then {new:?}");
+            // That one can be ended as well.
+            p.key(END);
+            assert_eq!(hang_ups(&p), 2, "{call:?} then {new:?}");
+        }
+    }
+}
+
+#[test]
+fn a_new_call_during_the_wish_takes_over_like_any_other() {
+    let mut p = in_a_call(&active(MINA, 0));
+    p.services.dies_on_hang_up = 1;
+    p.key(END);
+    p.wait(2 * SECOND);
+    p.on("ending");
+    phone_returns(&mut p, incoming(DAD));
+    p.serve();
+    p.on("incoming");
+    p.sees("Dad");
+    // Meant for the call before.
+    p.key(END);
+    p.key(SELECT);
+    p.on("incoming");
+    assert_eq!(hang_ups(&p), 1);
+    p.wait(SECOND);
+    p.key(CALL);
+    p.on("active");
+    p.wait(90 * SECOND);
+    assert!(matches!(&p.services.call, CallState::Active { number, .. } if number == DAD));
+    assert_eq!(hang_ups(&p), 1);
+}
+
+#[test]
+fn a_call_that_ended_meanwhile_drops_the_wish() {
+    for call in live_calls() {
+        // The service restarted and there is no call any more.
+        let mut p = in_a_call(&call);
+        p.services.dies_on_hang_up = 1;
+        p.key(END);
+        p.wait(2 * SECOND);
+        phone_returns(&mut p, CallState::Idle);
+        p.wait(2 * SECOND);
+        p.on("ending");
+        p.wait(5 * SECOND);
+        p.on("home");
+        // The same caller again, later.
+        ring(&mut p, MINA);
+        p.wait(20 * SECOND);
+        p.on("incoming");
+        assert_eq!(hang_ups(&p), 1);
+        // It was only slow, and knows how the call ended.
+        let mut p = in_a_call(&call);
+        p.services.dies_on_hang_up = 1;
+        p.key(END);
+        p.wait(2 * SECOND);
+        p.services.down.phone = false;
+        p.services.set_call(CallState::Ended {
+            number: MINA.into(),
+            reason: EndReason::Remote,
+            seconds: 3,
+        });
+        p.wait(SECOND);
+        p.on("ended");
+        ring(&mut p, MINA);
+        p.wait(20 * SECOND);
+        assert_eq!(hang_ups(&p), 1);
+    }
+}
+
+#[test]
+fn a_wish_is_given_up_after_a_minute_and_says_so() {
+    for call in live_calls() {
+        for touch in [false, true] {
+            let mut p = in_a_call(&call);
+            p.services.down.phone = true;
+            end_once(&mut p, touch);
+            p.wait(58 * SECOND);
+            p.on("ending");
+            p.sees("still trying to end the call");
+            check(&mut p, "ending without a service");
+            p.wait(4 * SECOND);
+            p.on("not-ended");
+            p.sees("Couldn't end the call");
+            p.sees("It may still be on. Try ending it again.");
+            p.sees("Mina Park");
+            assert!(!p.shows("Ending…") && !p.shows("Call ended"));
+            check(&mut p, "not ended");
+            let before = hang_ups(&p);
+            p.wait(20 * SECOND);
+            assert_eq!(hang_ups(&p), before, "given up");
+            // Pressed again, it is wanted again.
+            end_once(&mut p, touch);
+            p.on("ending");
+            phone_returns(&mut p, call.clone());
+            p.wait(2 * SECOND);
+            p.on("ended");
+        }
+    }
+}
+
+/// Given up, and then the service comes back: the call shows as it is.
+#[test]
+fn after_giving_up_nothing_is_ended_without_a_press() {
+    let mut p = in_a_call(&active(MINA, 0));
+    p.services.down.phone = true;
+    p.key(END);
+    p.wait(62 * SECOND);
+    p.on("not-ended");
+    let before = hang_ups(&p);
+    let since = p.now;
+    phone_returns(&mut p, active(MINA, since));
+    p.wait(3 * SECOND);
+    p.on("active");
+    assert_eq!(hang_ups(&p), before);
+    p.key(END);
+    assert_eq!(hang_ups(&p), before + 1);
+}
+
+#[test]
+fn answering_or_dialling_cancels_the_wish() {
+    // The green key on a call that was just declined.
+    let mut p = in_a_call(&incoming(MINA));
+    p.services.dies_on_hang_up = 1;
+    p.key(END);
+    p.wait(SECOND);
+    p.on("ending");
+    p.key(CALL);
+    phone_returns(&mut p, incoming(MINA));
+    p.wait(20 * SECOND);
+    p.on("incoming");
+    assert_eq!(hang_ups(&p), 1);
+    // Left the call and dialled the same number again.
+    let mut p = in_a_call(&active(MINA, 0));
+    p.services.dies_on_hang_up = 1;
+    p.key(END);
+    p.wait(SECOND);
+    p.key(BACK);
+    p.on("home");
+    p.type_keys(MINA);
+    p.key(CALL);
+    phone_returns(
+        &mut p,
+        CallState::Dialing {
+            number: MINA.into(),
+        },
+    );
+    p.wait(20 * SECOND);
+    p.on("dialing");
+    assert_eq!(hang_ups(&p), 1);
+}
+
+#[test]
+fn only_ending_is_repeated_by_itself() {
+    let mut p = lived_in();
+    p.type_keys("112");
+    p.services.down.phone = true;
+    p.key(CALL);
+    p.wait(3 * SECOND);
+    phone_returns(&mut p, CallState::Idle);
+    p.wait(90 * SECOND);
+    assert_eq!((dials(&p).len(), hang_ups(&p)), (1, 0));
+    let mut p = in_a_call(&incoming(MINA));
+    p.services.down.phone = true;
+    p.key(CALL);
+    p.wait(3 * SECOND);
+    phone_returns(&mut p, incoming(MINA));
+    p.wait(90 * SECOND);
+    let answers = |r: &Request| *r == Request::Phone(PhoneRequest::Answer);
+    assert_eq!((p.services.asked(answers), hang_ups(&p)), (1, 0));
+}
+
+/// The modem may have dialled before the service died.
+#[test]
+fn a_call_cancelled_while_it_was_being_dialled_is_ended_once_it_shows_up() {
+    for died_first in [false, true] {
+        let mut p = lived_in();
+        p.type_keys("112");
+        if died_first {
+            p.services.down.phone = true;
+            p.key(CALL);
+            p.on("call-failed");
+        } else {
+            p.services.dies_on_hang_up = 1;
+            p.key(CALL);
+            p.on("dialing");
+        }
+        p.key(END);
+        p.wait(SECOND);
+        phone_returns(
+            &mut p,
+            CallState::Dialing {
+                number: "112".into(),
+            },
+        );
+        p.wait(2 * SECOND);
+        assert!(matches!(p.services.call, CallState::Ended { .. }));
+        assert_eq!(dials(&p).len(), 1);
+    }
+}
+
+/// Without a press the call stays on the screen, and it can still be ended.
+#[test]
+fn a_call_does_not_vanish_while_the_phone_service_restarts() {
+    for call in live_calls() {
+        for press in [false, true] {
+            let mut p = in_a_call(&call);
+            let screen = p.screen();
+            p.services.knows_calls = false;
+            p.services.notes |= notify::CALLS_CHANGED;
+            p.wait(SECOND);
+            p.on(screen);
+            if press {
+                p.key(END);
+                p.on("ending");
+            }
+            p.services.knows_calls = true;
+            p.services.notes |= notify::CALLS_CHANGED;
+            p.wait(2 * SECOND);
+            p.on(if press { "ended" } else { screen });
+            assert_eq!(hang_ups(&p), if press { 2 } else { 0 });
+        }
+        // It really is over.
+        let mut p = in_a_call(&call);
+        p.services.call = CallState::Idle;
+        p.wait(15 * SECOND);
+        p.on("home");
+        assert_eq!(hang_ups(&p), 0);
+    }
+}
+
+#[test]
+fn a_hang_up_that_waited_long_is_checked_first() {
+    for new in [incoming(MINA), incoming(DAD)] {
+        let mut p = in_a_call(&incoming(MINA));
+        p.app.notified(notify::SETTINGS_CHANGED);
+        let busy = p.app.next_request().expect("a request");
+        let press = [(1, END, 1), (0, 0, 0), (1, END, 0)];
+        p.app
+            .input(&press.map(|(kind, code, value)| InputEvent { kind, code, value }));
+        for _ in 0..6 {
+            p.now += SECOND;
+            p.app.advance(p.now, NOW);
+            p.app.input(&[]);
+        }
+        p.services.call = new.clone();
+        p.app.reply(busy.ticket, Err(Unreachable));
+        p.wait(20 * SECOND);
+        let same = new == incoming(MINA);
+        assert_eq!(hang_ups(&p), usize::from(same), "{new:?}");
+        p.on(if same { "home" } else { "incoming" });
+    }
+}
+
+/// The network sends the number a moment after the first ring.
+#[test]
+fn a_caller_whose_number_comes_late_is_declined_all_the_same() {
+    let mut p = in_a_call(&incoming(""));
+    p.app.notified(notify::CALLS_CHANGED);
+    let status = p.app.next_request().expect("a request");
+    let press = [(1, END, 1), (0, 0, 0), (1, END, 0)];
+    p.app
+        .input(&press.map(|(kind, code, value)| InputEvent { kind, code, value }));
+    p.services.call = incoming(MINA);
+    let reply = p.services.answer(&status.request, p.now);
+    p.app.reply(status.ticket, reply);
+    p.wait(2 * SECOND);
+    assert_eq!(hang_ups(&p), 1);
+    assert!(matches!(p.services.call, CallState::Ended { .. }));
+}
+
+/// Somebody else calls, just as the press waits its turn.
+#[test]
+fn a_hang_up_that_was_not_sent_yet_is_taken_back() {
+    let mut p = in_a_call(&active(MINA, 0));
+    p.app.notified(notify::CALLS_CHANGED);
+    let status = p.app.next_request().expect("a request");
+    let press = [(1, END, 1), (0, 0, 0), (1, END, 0)];
+    p.app
+        .input(&press.map(|(kind, code, value)| InputEvent { kind, code, value }));
+    p.services.call = incoming(DAD);
+    let reply = p.services.answer(&status.request, p.now);
+    p.app.reply(status.ticket, reply);
+    p.wait(20 * SECOND);
+    p.on("incoming");
+    assert_eq!(hang_ups(&p), 0);
+}
+
+/// Cancelling a call that never came about leaves nothing behind.
+#[test]
+fn a_cancelled_call_that_was_refused_is_forgotten() {
+    let mut p = lived_in();
+    p.services.network.registration = Registration::NoModem;
+    p.services.refuse = Some(Fault::Invalid);
+    p.type_keys("112");
+    p.wait(SECOND);
+    let press = [
+        (1, CALL, 1),
+        (0, 0, 0),
+        (1, CALL, 0),
+        (0, 0, 0),
+        (1, END, 1),
+        (0, 0, 0),
+        (1, END, 0),
+    ];
+    p.app
+        .input(&press.map(|(kind, code, value)| InputEvent { kind, code, value }));
+    for _ in 0..120 {
+        p.wait(SECOND);
+        assert!(!p.shows("Couldn't end the call"));
+    }
+    assert_eq!(dials(&p).len(), 1);
+}
+
+/// "No call" from a service that keeps being restarted proves nothing.
+#[test]
+fn only_an_unbroken_no_call_counts() {
+    let mut p = in_a_call(&active(MINA, 0));
+    p.services.dies_on_hang_up = 1;
+    p.key(END);
+    p.wait(SECOND);
+    p.services.knows_calls = false;
+    for _ in 0..4 {
+        p.services.down.phone = false;
+        p.services.notes |= notify::NETWORK_CHANGED;
+        p.wait(3 * SECOND);
+        p.on("ending");
+        p.services.down.phone = true;
+        p.wait(6 * SECOND);
+        p.on("ending");
+    }
+    let since = p.now;
+    phone_returns(&mut p, active(MINA, since));
+    p.wait(2 * SECOND);
+    p.on("ended");
+}
+
+/// It may still be on, so the screen going dark does not hide that.
+#[test]
+fn a_call_that_could_not_be_ended_still_shows_after_the_screen_went_dark() {
+    let mut p = in_a_call(&active(MINA, 0));
+    p.services.down.phone = true;
+    p.key(END);
+    p.wait(62 * SECOND);
+    p.on("not-ended");
+    p.wait(300 * SECOND);
+    p.on("off");
+    p.key(DOWN);
+    p.on("not-ended");
+    p.sees("It may still be on.");
+}
+
+/// A restarted service that never finds its modem does not leave an old call
+/// on the screen for ever.
+#[test]
+fn a_lost_call_without_a_modem_is_not_shown_for_ever() {
+    for call in live_calls() {
+        let mut p = in_a_call(&call);
+        p.services.network.registration = Registration::NoModem;
+        p.services.set_call(CallState::Idle);
+        p.wait(50 * SECOND);
+        assert!(p.app.describe().screen != "home");
+        p.wait(30 * SECOND);
+        assert!(!p.shows("Mina Park") || p.screen() == "off", "{call:?}");
+    }
+}
+
+#[test]
+fn nobody_is_trapped_while_the_phone_service_is_gone() {
+    for touch in [false, true] {
+        let mut p = in_a_call(&active(MINA, 0));
+        p.services.down.phone = true;
+        end_once(&mut p, touch);
+        p.wait(2 * SECOND);
+        if touch {
+            p.tap("Close");
+        } else {
+            p.key(BACK);
+        }
+        p.on("home");
+        p.wait(10 * SECOND);
+        p.on("home");
+        // The wish still holds.
+        phone_returns(&mut p, active(MINA, 0));
+        p.wait(2 * SECOND);
+        assert!(matches!(p.services.call, CallState::Ended { .. }));
+        // And if it fails, the person hears of it.
+        let mut p = in_a_call(&active(MINA, 0));
+        p.services.down.phone = true;
+        p.key(END);
+        p.wait(2 * SECOND);
+        p.key(BACK);
+        p.wait(62 * SECOND);
+        p.on("not-ended");
+        if touch {
+            p.tap("Close");
+        } else {
+            p.key(BACK);
+        }
+        p.on("home");
+        p.wait(20 * SECOND);
+        p.on("home");
+    }
+}
+
+/// Two hidden numbers cannot be told apart, but a hidden and a shown one can.
+#[test]
+fn a_hidden_number_is_only_the_same_as_a_hidden_number() {
+    for (before, after, ends) in [("", "", 2), ("", MINA, 1), (MINA, "", 1)] {
+        let mut p = in_a_call(&incoming(before));
+        p.services.dies_on_hang_up = 1;
+        p.key(END);
+        p.wait(SECOND);
+        phone_returns(&mut p, incoming(after));
+        p.wait(3 * SECOND);
+        assert_eq!(hang_ups(&p), ends, "{before:?} then {after:?}");
+    }
 }
 
 /// Hanging up is a request. Until it is confirmed nobody may think it is over.
@@ -2865,10 +3437,16 @@ fn random_use_never_breaks_it() {
                     p.services.recovered = r.below(4) == 0;
                     p.services.messages_full = r.below(4) == 0;
                     p.services.slow_to_end = r.below(4) == 0;
+                    p.services.knows_calls = r.below(4) != 0;
+                    p.services.dies_on_hang_up = r.below(3) as u32;
                     p.app.notified(r.below(1 << 23));
                 }
                 18 => {
                     let number = [MINA, DAD, "", SHOP][r.below(4) as usize].to_string();
+                    // Now and then for longer than a wish to end a call holds.
+                    if r.below(8) == 0 {
+                        p.wait(70 * SECOND);
+                    }
                     let call = match r.below(4) {
                         0 => CallState::Idle,
                         1 => CallState::Incoming { number },
