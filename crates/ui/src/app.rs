@@ -320,8 +320,8 @@ pub struct App {
     pub(crate) calls: Paged<CallRecord>,
     pub(crate) messages: Paged<Message>,
     messages_of: String,
-    /// Earliest time to mark things as seen again.
-    mark_at: u64,
+    /// What was last marked as seen, and the earliest time to repeat it.
+    marked: Option<(DataRequest, u64)>,
 
     stack: Vec<Page>,
     drafts: Vec<(String, String)>,
@@ -396,7 +396,7 @@ impl App {
             calls: Paged::default(),
             messages: Paged::default(),
             messages_of: String::new(),
-            mark_at: 0,
+            marked: None,
             stack: alloc::vec![Page::new(Screen::Home)],
             drafts: Vec::new(),
             notice: None,
@@ -469,9 +469,7 @@ impl App {
         // The hold shows its progress in tenths.
         next.extend(self.hold.as_ref().map(|_| self.now + HOLD / 10));
         next.extend([self.phone_checked + self.poll_interval()]);
-        if self.mark_at > self.now && self.needs_marking() {
-            next.push(self.mark_at);
-        }
+        next.extend(self.to_mark().and_then(|r| self.mark_wait(&r)));
         if self.screen_on {
             next.push(self.now + (60 - self.wall % 60) * SECOND);
             next.extend(self.sleep_after().map(|s| self.active_at + s));
@@ -1006,34 +1004,44 @@ impl App {
             let ticket = self.send(request, Purpose::Load(topic));
             self.feeds[topic as usize].ticket = Some(ticket);
         }
-        if self.needs_marking() && self.mark_at <= self.now {
+        if let Some(request) = self.to_mark()
+            && self.mark_wait(&request).is_none()
+        {
             // Not again at once, even if the service keeps saying otherwise.
-            self.mark_at = self.now + 5 * SECOND;
-            match &self.top().screen {
-                Screen::Conversation { number, .. } => {
-                    let number = number.clone();
-                    self.data(DataRequest::MarkRead { number }, Purpose::MarkRead);
-                }
-                _ => self.data(DataRequest::MarkCallsSeen, Purpose::MarkSeen),
-            }
+            self.marked = Some((request.clone(), self.now + 5 * SECOND));
+            let purpose = match &request {
+                DataRequest::MarkRead { number } => Purpose::MarkRead(number.clone()),
+                _ => Purpose::MarkSeen,
+            };
+            self.data(request, purpose);
         }
     }
 
-    /// Whether the user is looking at something still marked as new.
-    fn needs_marking(&self) -> bool {
+    /// What tells the service that the user is looking at something still
+    /// marked as new.
+    fn to_mark(&self) -> Option<DataRequest> {
         if !self.screen_on || self.locked || self.in_call_screen() {
-            return false;
+            return None;
         }
         match &self.top().screen {
-            Screen::Conversation { .. } => {
+            Screen::Conversation { number, .. } => {
                 let unread = |m: &Message| m.state == MessageState::ReceivedUnread;
-                self.messages.items.iter().any(unread)
+                let any = *number == self.messages_of && self.messages.items.iter().any(unread);
+                any.then(|| DataRequest::MarkRead {
+                    number: number.clone(),
+                })
             }
-            Screen::Phone => {
-                self.feed(Topic::Calls).loaded && self.calls.items.iter().any(|c| c.unseen)
-            }
-            _ => false,
+            Screen::Phone => (self.feed(Topic::Calls).loaded
+                && self.calls.items.iter().any(|c| c.unseen))
+            .then_some(DataRequest::MarkCallsSeen),
+            _ => None,
         }
+    }
+
+    /// When to repeat a request that was just made. Others need not wait.
+    fn mark_wait(&self, request: &DataRequest) -> Option<u64> {
+        let (last, again) = self.marked.as_ref()?;
+        (last == request && *again > self.now).then_some(*again)
     }
 
     fn answer(&mut self, ticket: u32, outcome: Outcome) {
@@ -1043,14 +1051,17 @@ impl App {
         match purpose {
             Purpose::Load(topic) => self.loaded(topic, ticket, outcome),
             Purpose::SetSettings => self.settings_answered(outcome),
-            Purpose::MarkRead => {
+            Purpose::MarkRead(number) => {
                 if outcome.is_ok() {
-                    for m in &mut self.messages.items {
-                        if m.state == MessageState::ReceivedUnread {
-                            m.state = MessageState::ReceivedRead;
+                    // Another conversation may be open by now.
+                    if number == self.messages_of {
+                        for m in &mut self.messages.items {
+                            if m.state == MessageState::ReceivedUnread {
+                                m.state = MessageState::ReceivedRead;
+                            }
                         }
                     }
-                    self.mark_at = self.now;
+                    self.marked = None;
                     self.refresh_messages();
                 }
             }

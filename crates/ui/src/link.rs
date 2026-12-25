@@ -81,7 +81,7 @@ pub enum Purpose {
     SaveContact,
     DeleteContact,
     DeleteThread(String),
-    MarkRead,
+    MarkRead(String),
     MarkSeen,
     Acknowledge,
     Dial,

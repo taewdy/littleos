@@ -1653,6 +1653,50 @@ fn unknown_settings_are_never_overwritten() {
     );
 }
 
+// What counts as seen
+
+#[test]
+fn a_text_opened_right_after_the_call_list_counts_as_read() {
+    let mut p = lived_in();
+    p.tap("Phone");
+    p.key(BACK);
+    p.tap("Messages");
+    p.tap("김민준");
+    p.on("conversation");
+    p.keys(&[BACK, BACK]);
+    p.on("home");
+    p.wait(SECOND);
+    assert!(!p.shows("1 missed") && !p.shows("2 unread"));
+}
+
+#[test]
+fn a_late_answer_about_one_conversation_says_nothing_about_another() {
+    let mut p = lived_in();
+    let time = p.wall_offset;
+    p.services.receive(MINA, "See you", time);
+    p.services.notes |= notify::MESSAGES_CHANGED;
+    p.wait(SECOND);
+    let is_mark = |r: &Request| matches!(r, Request::Data(DataRequest::MarkRead { .. }));
+    p.tap("Messages");
+    // The first answer is held back until the other conversation is open.
+    p.hold_back = Some(is_mark);
+    p.tap("Mina Park");
+    p.key(BACK);
+    p.tap("김민준");
+    p.on("conversation");
+    p.keys(&[BACK, BACK]);
+    p.wait(SECOND);
+    assert_eq!(p.held.len(), 2, "both are to be marked, without waiting");
+    p.hold_back = None;
+    for out in std::mem::take(&mut p.held) {
+        let reply = p.services.answer(&out.request, p.now);
+        p.app.reply(out.ticket, reply);
+    }
+    p.wait(SECOND);
+    p.on("home");
+    assert!(!p.shows("unread"));
+}
+
 // Location
 
 /// "Last sent" is only ever what the network accepted.

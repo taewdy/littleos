@@ -488,6 +488,9 @@ pub struct Phone {
     pub wall_offset: u64,
     /// Requests are kept unanswered while this is set.
     pub silent: bool,
+    /// Requests this picks are put in `held` instead of being answered.
+    pub hold_back: Option<fn(&Request) -> bool>,
+    pub held: Vec<littleos_ui::Outgoing>,
     pub pending: VecDeque<littleos_ui::Outgoing>,
     pub pixels: Vec<u32>,
     pub dirty: Vec<Rect>,
@@ -501,6 +504,8 @@ impl Phone {
             now: 0,
             wall_offset: NOW,
             silent: false,
+            hold_back: None,
+            held: Vec::new(),
             pending: VecDeque::new(),
             pixels: vec![0; WIDTH * HEIGHT],
             dirty: Vec::new(),
@@ -519,6 +524,10 @@ impl Phone {
                 return;
             }
             if let Some(out) = self.pending.pop_front() {
+                if self.hold_back.is_some_and(|picks| picks(&out.request)) {
+                    self.held.push(out);
+                    continue;
+                }
                 let reply = self.services.answer(&out.request, self.now);
                 self.app.reply(out.ticket, reply);
             } else if self.services.notes != 0 {
