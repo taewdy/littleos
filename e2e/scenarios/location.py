@@ -7,6 +7,8 @@ from pathlib import Path
 from person import CLOCK, SHARING, WAYS, Person, home_picture, ready
 
 LAST_SENT = (132, 308, 348, 32)
+# The words before the time.
+LAST_LINE = (24, 300, 106, 40)
 
 
 @dataclass(frozen=True)
@@ -55,8 +57,19 @@ def scenario(phone, case: Sharing, references) -> None:
     if case.refused:
         phone.record.wait("sms_submitted", 15)
         phone.settled(still_for=6, ignore=[CLOCK], timeout=20)
-        # Must not claim a text was sent that the network refused.
-        phone.look(references, "location-refused", [CLOCK, LAST_SENT])
+        refused = phone.look(references, "location-refused", [CLOCK, LAST_SENT])
+        # Once a text really goes, the line about the last one has to change,
+        # or it was already claiming that the refused text had been sent.
+        phone.modem.on_send(report="delivered")
+        mark = phone.record.mark()
+        send_now(phone, person)
+        phone.record.wait("sms_sent", 15, since=mark)
+        phone.settled(still_for=6, ignore=[CLOCK], timeout=20)
+        sent = phone.show("sent after all")
+        if refused.crop(LAST_LINE) == sent.crop(LAST_LINE):
+            raise AssertionError(
+                "The network refused the location, but the screen looks as if it was sent"
+            )
         return
     number = case.contacts[case.chosen][1]
     message = given_position_sent(phone, number, case, 0)
@@ -103,6 +116,11 @@ def start(phone, person, case, references):
     phone.look(references, "location-question", [CLOCK])
     phone.record.never("position_read", 1)
     person.confirm(y=314)
+
+
+def send_now(phone, person):
+    """The button has the focus after starting."""
+    person.tap(240, 580) if person.by_touch else person.press("select")
 
 
 def stop(phone, person):
