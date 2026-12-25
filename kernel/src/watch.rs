@@ -26,12 +26,18 @@ pub enum Cause {
 pub struct Watch {
     turn: u64,
     hold: Option<u64>,
+    /// Tokens it was given and has not used yet, 0 for none. More than its
+    /// callers, because they may give up and call again before it answers.
+    tokens: [u64; TOKENS],
 }
+
+const TOKENS: usize = 8;
 
 impl Watch {
     pub const NEW: Watch = Watch {
         turn: 0,
         hold: None,
+        tokens: [0; TOKENS],
     };
 
     /// It ran for this long.
@@ -51,13 +57,25 @@ impl Watch {
         self.turn = 0;
     }
 
-    pub fn took_call(&mut self) {
+    /// Tokens only ever grow, and none is 0.
+    pub fn took_call(&mut self, token: u64) {
         self.hold.get_or_insert(0);
+        // Forget the oldest if there are too many.
+        if let Some(oldest) = self.tokens.iter_mut().min() {
+            *oldest = token;
+        }
     }
 
-    /// `more` if it still owes another caller an answer.
-    pub fn answered(&mut self, more: bool) {
-        self.hold = more.then_some(0);
+    /// `more` if it still owes another caller an answer. A token it was not
+    /// given, or has used before, is no answer.
+    pub fn answered(&mut self, token: u64, more: bool) {
+        if token == 0 {
+            return;
+        }
+        if let Some(known) = self.tokens.iter_mut().find(|known| **known == token) {
+            *known = 0;
+            self.hold = more.then_some(0);
+        }
     }
 
     pub fn turn(&self) -> u64 {
@@ -114,25 +132,44 @@ mod tests {
         let mut w = Watch::NEW;
         w.free(1000);
         assert_eq!((w.overdue(LIMITS), w.left(LIMITS, false)), (None, None));
-        w.took_call();
+        w.took_call(1);
         w.free(20);
-        w.took_call(); // another one does not hide the first
+        w.took_call(2); // another one does not hide the first
         assert_eq!(w.left(LIMITS, false), Some(5));
-        w.answered(true);
+        w.answered(1, true);
         w.free(24);
         assert_eq!(w.overdue(LIMITS), None);
         w.came_back(); // sleeping is not answering
         w.free(1);
         assert_eq!(w.overdue(LIMITS), Some(Cause::Hold));
-        w.answered(false);
+        for no_answer in [0, 1, 3] {
+            w.answered(no_answer, false);
+            assert_eq!(w.overdue(LIMITS), Some(Cause::Hold));
+        }
+        w.answered(2, false);
         w.free(u64::MAX);
         assert_eq!(w.overdue(LIMITS), None);
     }
 
     #[test]
+    fn a_program_that_owes_many_is_known_by_its_newest_tokens() {
+        let mut w = Watch::NEW;
+        let last = TOKENS as u64 + 1;
+        (1..=last).for_each(|token| w.took_call(token));
+        w.free(25);
+        w.answered(1, false);
+        assert_eq!(w.overdue(LIMITS), Some(Cause::Hold));
+        for token in 2..=last {
+            w.answered(token, true);
+            assert_eq!(w.hold(), Some(0), "{token}");
+            w.free(25);
+        }
+    }
+
+    #[test]
     fn huge_times_do_not_wrap() {
         let mut w = Watch::NEW;
-        w.took_call();
+        w.took_call(1);
         for _ in 0..2 {
             w.ran(u64::MAX);
             w.free(u64::MAX);

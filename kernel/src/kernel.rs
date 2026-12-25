@@ -218,7 +218,12 @@ impl<'a, H: Hardware, D: Devices> Kernel<'a, H, D> {
         let me = self.current.expect("trap without a process");
         self.slots[me].frame = *frame;
         self.count_time();
-        self.running = None;
+        if trap == Trap::SystemCall {
+            // What the kernel now does for it is charged at the next look.
+            self.alarm = Some(self.counted.saturating_add(LAP));
+        } else {
+            self.running = None;
+        }
         match trap {
             Trap::Interrupt => {}
             Trap::Fault { syndrome, address } => {
@@ -509,6 +514,7 @@ impl<'a, H: Hardware, D: Devices> Kernel<'a, H, D> {
                     let token = self.tokens;
                     self.slots[from].state = State::Waiting { call, token };
                     self.finish_receive(to, call.len, from as u64, token);
+                    self.slots[to].watch.took_call(token);
                 }
                 Err(error) => self.finish(from, Err(error)),
             }
@@ -522,9 +528,11 @@ impl<'a, H: Hardware, D: Devices> Kernel<'a, H, D> {
             }
             _ => None,
         });
-        // Trying to answer a caller that has given up is a sign of life too.
-        self.answered(me, caller.map(|(from, _)| from));
-        let (from, call) = caller.ok_or(Error::BadArgument)?;
+        let Some((from, call)) = caller else {
+            // Answering a caller that has given up is a sign of life too.
+            self.answered(me, token);
+            return Err(Error::BadArgument);
+        };
         if len > MAX_MESSAGE as u64 {
             return Err(Error::TooLarge);
         }
@@ -535,6 +543,7 @@ impl<'a, H: Hardware, D: Devices> Kernel<'a, H, D> {
             self.copy_between(me, address, from, call.reply_address, len)
         };
         self.finish(from, result.map(|()| len));
+        self.answered(me, token);
         result.map(|()| Outcome::Return(0))
     }
 
@@ -556,9 +565,6 @@ impl<'a, H: Hardware, D: Devices> Kernel<'a, H, D> {
     fn finish_receive(&mut self, who: usize, len: u64, sender: u64, extra: u64) {
         self.finish(who, Ok(len));
         self.came_back(who);
-        if sender != KERNEL_SENDER {
-            self.slots[who].watch.took_call();
-        }
         self.slots[who].frame.x[1] = sender;
         self.slots[who].frame.x[2] = extra;
     }
@@ -595,8 +601,12 @@ impl<'a, H: Hardware, D: Devices> Kernel<'a, H, D> {
     /// Charge the time since the last look to whoever had it. Returns the time.
     fn count_time(&mut self) -> u64 {
         let now = self.hardware.now();
-        let end = self.alarm.take().map_or(now, |alarm| alarm.min(now));
-        let passed = end.saturating_sub(self.counted);
+        let alarm = self.alarm.take().unwrap_or(now);
+        let mut passed = alarm.min(now).saturating_sub(self.counted);
+        if now.saturating_sub(alarm) > LAP {
+            // The machine was held up, and nothing tells since when.
+            passed = passed.min(LAP);
+        }
         self.counted = now;
         if let Some(running) = self.running {
             self.slots[running].watch.ran(passed);
@@ -615,15 +625,14 @@ impl<'a, H: Hardware, D: Devices> Kernel<'a, H, D> {
         self.slots[me].watch.came_back();
     }
 
-    /// `now` is the caller that is about to get its answer.
-    fn answered(&mut self, me: usize, now: Option<usize>) {
+    /// It has done what it can about this token. Its caller no longer waits.
+    fn answered(&mut self, me: usize, token: u64) {
         #[cfg(feature = "trace")]
         self.note(me, 1, self.slots[me].watch.hold().unwrap_or(0));
-        let more = (0..PROGRAMS).any(|from| {
-            now != Some(from)
-                && matches!(self.slots[from].state, State::Waiting { call, .. } if call.to == me)
-        });
-        self.slots[me].watch.answered(more);
+        let waits =
+            |slot: &Slot| matches!(slot.state, State::Waiting { call, .. } if call.to == me);
+        let more = self.slots.iter().any(waits);
+        self.slots[me].watch.answered(token, more);
     }
 
     #[cfg(feature = "trace")]

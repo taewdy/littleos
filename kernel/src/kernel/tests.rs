@@ -1326,3 +1326,211 @@ fn random_system_calls_never_break_the_kernel() {
     }
     assert!(idle > 0);
 }
+
+impl Rig {
+    /// Phone takes a call that Ui waits for without a limit. Returns the token.
+    fn phone_holds_a_call(&mut self) -> u64 {
+        self.asleep_except(&[Ui, Phone_]);
+        self.issue(Phone_, Syscall::Receive, &[DATA, 8, FOREVER]);
+        self.issue(Ui, Syscall::Call, &[2, DATA, 1, DATA, 8, FOREVER]);
+        assert_eq!(self.result(Phone_), 1);
+        self.f.x[2]
+    }
+    /// Data gets the CPU until this instant uses up its turn.
+    fn data_reaches_its_limit(&mut self) {
+        self.asleep_except(&[Data]);
+        self.pass(turn(Data) - self.k.slots[1].watch.turn() - SLICE);
+        self.on(Data);
+        self.k.hardware.time += SLICE;
+    }
+}
+
+#[test]
+fn a_reply_that_fails_is_no_answer() {
+    for (address, len) in [(0, 1), (DATA, MAX_MESSAGE as u64 + 1)] {
+        let mut r = rig();
+        let token = r.phone_holds_a_call();
+        assert!(r.call(Phone_, Syscall::Reply, &[token, address, len]) < 0);
+        assert!(matches!(r.k.slots[4].state, State::Waiting { .. }));
+        r.issue(Phone_, Syscall::Receive, &[DATA, 8, FOREVER]);
+        r.pass(hold(Phone_));
+        assert!(!r.alive(Phone_), "len {len}");
+        assert_eq!(r.result(Ui), err(Error::PeerGone));
+    }
+}
+
+#[test]
+fn a_reply_the_caller_has_no_room_for_is_an_answer() {
+    let mut r = rig();
+    let token = r.phone_holds_a_call();
+    let got = r.call(Phone_, Syscall::Reply, &[token, DATA, 9]);
+    assert_eq!(got, err(Error::TooLarge));
+    assert_eq!(r.result(Ui), err(Error::TooLarge));
+    r.issue(Ui, Syscall::Receive, &[DATA, 8, FOREVER]);
+    r.issue(Phone_, Syscall::Receive, &[DATA, 8, FOREVER]);
+    r.pass(2 * hold(Phone_));
+    assert!(r.alive(Phone_));
+}
+
+#[test]
+fn only_a_token_it_was_given_and_only_once_counts_as_an_answer() {
+    // A number nobody was given, and one that was already used.
+    for replay in [false, true] {
+        let mut r = rig();
+        let mut wrong = u64::MAX;
+        let token = r.phone_holds_a_call();
+        if replay {
+            wrong = token;
+            assert_eq!(r.call(Phone_, Syscall::Reply, &[wrong, DATA, 1]), 0);
+            assert_eq!(r.result(Ui), 1);
+            r.issue(Phone_, Syscall::Receive, &[DATA, 8, FOREVER]);
+            r.issue(Ui, Syscall::Call, &[2, DATA, 1, DATA, 8, FOREVER]);
+            assert_eq!(r.result(Phone_), 1);
+        }
+        for _ in 0..4 {
+            if !r.alive(Phone_) {
+                break;
+            }
+            let got = r.call(Phone_, Syscall::Reply, &[wrong, DATA, 1]);
+            assert_eq!(got, err(Error::BadArgument));
+            r.issue(Phone_, Syscall::Receive, &[DATA, 8, hold(Phone_) / 2]);
+            r.pass(hold(Phone_) / 2);
+        }
+        assert!(!r.alive(Phone_), "replay {replay}");
+    }
+}
+
+#[test]
+fn late_answers_count_even_if_the_same_caller_has_called_again() {
+    let mut r = rig();
+    r.asleep_except(&[Ui, Phone_]);
+    let mut late = Vec::new();
+    for _ in 0..6 {
+        r.issue(Phone_, Syscall::Receive, &[DATA, 8, FOREVER]);
+        r.issue(Ui, Syscall::Call, &[2, DATA, 1, DATA, 8, hold(Phone_) / 3]);
+        assert_eq!(r.result(Phone_), 1);
+        late.push(r.f.x[2]);
+        if late.len() > 1 {
+            let got = r.call(Phone_, Syscall::Reply, &[late.remove(0), DATA, 1]);
+            assert_eq!(got, err(Error::BadArgument));
+        }
+        r.issue(Phone_, Syscall::Receive, &[DATA, 8, hold(Phone_) / 3]);
+        r.pass(hold(Phone_) / 3);
+        assert_eq!(r.result(Ui), err(Error::TimedOut));
+        assert!(r.alive(Phone_));
+    }
+}
+
+#[test]
+fn answering_one_caller_does_not_excuse_keeping_another() {
+    let mut r = rig();
+    r.asleep_except(&[Ui, Location, Phone_]);
+    r.issue(Location, Syscall::Call, &[2, DATA, 1, DATA, 8, FOREVER]);
+    r.issue(Ui, Syscall::Call, &[2, DATA, 1, DATA, 8, FOREVER]);
+    assert_eq!(r.call(Phone_, Syscall::Receive, &[DATA, 8, FOREVER]), 1);
+    let first = r.f.x[2];
+    assert_eq!(r.call(Phone_, Syscall::Receive, &[DATA, 8, FOREVER]), 1);
+    assert_eq!(r.call(Phone_, Syscall::Reply, &[first, DATA, 1]), 0);
+    for p in [Location, Phone_] {
+        r.issue(p, Syscall::Receive, &[DATA, 8, FOREVER]);
+    }
+    // Going to sleep took some turns.
+    r.pass(hold(Phone_) - 5 * SLICE);
+    assert!(r.alive(Phone_), "the time starts again with each answer");
+    r.pass(5 * SLICE);
+    assert!(!r.alive(Phone_));
+}
+
+#[test]
+fn whoever_has_answered_everyone_may_sleep() {
+    let mut r = rig();
+    let token = r.phone_holds_a_call();
+    assert_eq!(r.call(Phone_, Syscall::Reply, &[token, DATA, 1]), 0);
+    for p in [Ui, Phone_] {
+        r.issue(p, Syscall::Receive, &[DATA, 8, FOREVER]);
+    }
+    assert_eq!(r.k.resume(&mut r.f), Next::Idle { until: None });
+    r.pass(3 * hold(Phone_));
+    assert!(r.alive(Phone_));
+}
+
+#[test]
+fn a_pause_of_the_machine_while_all_sleep_counts_a_lap() {
+    let mut r = rig();
+    r.phone_holds_a_call();
+    r.issue(Phone_, Syscall::Receive, &[DATA, 8, FOREVER]);
+    let before = r.k.slots[2].watch.hold().unwrap();
+    for _ in 0..3 {
+        assert!(matches!(r.k.resume(&mut r.f), Next::Idle { .. }));
+        r.k.hardware.time += 60_000_000_000;
+    }
+    r.k.resume(&mut r.f);
+    assert!(r.alive(Phone_));
+    assert!(r.k.slots[2].watch.hold().unwrap() <= before + 3 * LAP + SLICE);
+    // Without more pauses it is still found.
+    r.pass(hold(Phone_));
+    assert!(!r.alive(Phone_));
+}
+
+/// The limit passes in the very trap that starts a disk request.
+#[test]
+fn nobody_is_ended_while_a_device_uses_their_memory() {
+    let disk = || Phone {
+        disk: Some(std::vec![0; 512]),
+        ..Phone::default()
+    };
+    let mut r = rig_with(disk());
+    r.data_reaches_its_limit();
+    let mut f = r.f;
+    f.x[8] = Syscall::BlockRead as u64;
+    f.x[..3].copy_from_slice(&[0, DATA, 512]);
+    r.k.trap(&f, Trap::SystemCall);
+    r.k.resume(&mut r.f);
+    assert!(r.k.devices.in_flight[Device::Block as usize].is_some());
+    assert!(r.alive(Data), "the disk still writes to its memory");
+    r.k.devices.complete(Device::Block, Ok(()));
+    r.k.resume(&mut r.f);
+    assert!(!r.alive(Data));
+
+    // The same if the disk never answers: first give it up, then end Data,
+    // before it runs again.
+    let mut r = rig_with(disk());
+    r.data_reaches_its_limit();
+    let mut f = r.f;
+    f.x[8] = Syscall::BlockFlush as u64;
+    r.k.trap(&f, Trap::SystemCall);
+    r.k.resume(&mut r.f);
+    assert!(r.alive(Data));
+    r.k.hardware.time += OPERATION_TIMEOUT;
+    r.k.resume(&mut r.f);
+    assert_eq!(r.k.devices.abandoned, [Device::Block]);
+    assert!(!r.alive(Data), "it got to run again");
+}
+
+#[test]
+fn time_the_kernel_spends_on_a_system_call_belongs_to_the_caller() {
+    let mut r = rig();
+    r.asleep_except(&[Ui]);
+    r.on(Ui);
+    let before = r.k.slots[4].watch.turn();
+    let mut f = r.f;
+    f.x[8] = Syscall::Monotonic as u64;
+    r.k.trap(&f, Trap::SystemCall);
+    r.k.hardware.time += 3_000_000;
+    r.k.resume(&mut r.f);
+    assert_eq!(r.k.slots[4].watch.turn(), before + 3_000_000);
+    // A pause of the machine there is no more its doing than elsewhere.
+    let f = r.f;
+    r.k.trap(&f, Trap::SystemCall);
+    r.k.hardware.time += 60_000_000_000;
+    r.k.resume(&mut r.f);
+    assert!(r.alive(Ui));
+    assert!(r.k.slots[4].watch.turn() <= before + 3_000_000 + LAP);
+    // Interrupts are not its doing either.
+    let before = r.k.slots[4].watch.turn();
+    let f = r.f;
+    r.k.trap(&f, Trap::Interrupt);
+    r.k.hardware.time += 3_000_000;
+    r.k.resume(&mut r.f);
+    assert_eq!(r.k.slots[4].watch.turn(), before);
+}

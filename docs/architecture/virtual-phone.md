@@ -43,15 +43,15 @@ The kernel keeps two clocks for each program:
 
 | Clock | Runs while | Starts again when |
 | --- | --- | --- |
-| Turn | it has the CPU | `Receive` hands it something, or it goes to sleep in `Receive` |
-| Hold | it has taken a call and could work on it: it runs, waits for the CPU or sleeps in `Receive` | it answers any call |
+| Turn | it has the CPU, or the kernel carries out one of its system calls | `Receive` hands it something, or it goes to sleep in `Receive` |
+| Hold | it has taken a call and could work on it: it runs, waits for the CPU or sleeps in `Receive` | it answers any call it holds. An answer to a caller that has given up counts, once. One that fails while the caller still waits does not |
 
 Both stand still while the program waits for a device or for a call to another program. So a slow disk or a slow service is never blamed on its caller, and only the program at the end of a chain is judged. The kernel limits each device request to 5 seconds itself.
 
 - **Why two clocks.** Phone keeps a caller waiting on purpose while it looks for a position, and still handles everything else. Judging it by how long a caller has waited would end healthy work, or need a limit too long to be of use for a loop.
 - **Nobody calls ui.** The turn needs no caller, so it covers ui and init as well. If init is ended, the kernel starts it again after a second.
 - **`Receive` with a time limit of 0** that finds nothing does not end a turn. Otherwise a loop around it would go unnoticed.
-- **A machine that is held up.** At most 100 ms are counted between two looks at the clock, so a paused emulator is not blamed on the program that was running.
+- **A machine that is held up.** If the kernel gets the CPU back over 100 ms later than it asked for, it counts at most 100 ms of that time. So a paused emulator is not blamed on the program that was running. One gap remains: while everything sleeps and a program holds a call, a pause that ends before the next alarm cannot be told from sleep, and counts towards the hold.
 - **Battery.** An alarm is needed only while a program runs or holds a call. A sleeping phone gets no additional wake-ups.
 - **No new authority.** The limits are fixed in the manifest, and no program can change them or end another one.
 
