@@ -6,6 +6,7 @@ version = 4
 name = "data"
 version = "0.1.0"
 dependencies = [
+ "littleos-store",
  "rt",
 ]
 
@@ -25,6 +26,14 @@ name = "littleos-proto"
 version = "0.1.0"
 dependencies = [
  "littleos-abi",
+]
+
+[[package]]
+name = "littleos-store"
+version = "0.1.0"
+dependencies = [
+ "littleos-abi",
+ "littleos-proto",
 ]
 
 [[package]]

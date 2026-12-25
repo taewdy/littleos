@@ -1,17 +1,64 @@
-//! Placeholder. Answers every call with an empty message.
+//! Data service: the only program that touches the disk. Keeps contacts,
+//! messages, the call log, settings and the sharing policy (CON-001, MSG-001,
+//! PRI-001). The logic is in `littleos_store`.
 #![no_std]
 #![no_main]
 #![forbid(unsafe_code)]
 
+extern crate alloc;
+
+use alloc::vec;
+use littleos_store::{Disk, DiskError, Service};
 use rt::{Event, FOREVER};
 
-rt::program!(main, heap = 64 * 1024);
+// The store needs under 8 MiB at every limit at once. The rest allows for
+// fragmentation.
+rt::program!(main, heap = 10 * 1024 * 1024);
 
-fn main() -> i64 {
-    let mut buffer = [0; rt::MAX_MESSAGE];
+struct Block {
+    sectors: u64,
+}
+
+impl Block {
+    /// `None` while the machine has no usable disk.
+    fn find() -> Option<Self> {
+        let sectors = rt::block_size().ok()?;
+        Some(Self { sectors })
+    }
+}
+
+impl Disk for Block {
+    fn sectors(&self) -> u64 {
+        self.sectors
+    }
+
+    fn read(&mut self, sector: u64, buffer: &mut [u8]) -> Result<(), DiskError> {
+        rt::block_read(sector, buffer).map_err(|_| DiskError)
+    }
+
+    fn write(&mut self, sector: u64, data: &[u8]) -> Result<(), DiskError> {
+        rt::block_write(sector, data).map_err(|_| DiskError)
+    }
+
+    fn flush(&mut self) -> Result<(), DiskError> {
+        rt::block_flush().map_err(|_| DiskError)
+    }
+}
+
+fn main() -> ! {
+    let mut service = Service::new(Block::find);
+    let mut buffer = vec![0; rt::MAX_MESSAGE];
     loop {
-        if let Ok(Event::Call { token, .. }) = rt::receive(&mut buffer, FOREVER) {
-            let _ = rt::reply(token, &[]);
+        // Nobody notifies this service.
+        let Ok(Event::Call { from, token, body }) = rt::receive(&mut buffer, FOREVER) else {
+            continue;
+        };
+        let (reply, notices) = service.answer(from, body);
+        // The caller may have given up, and a program that is restarting reads
+        // everything anew, so neither failure matters here.
+        let _ = rt::respond(token, &reply);
+        for notice in notices {
+            let _ = rt::notify(notice.to, notice.bits);
         }
     }
 }
