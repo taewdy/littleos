@@ -201,7 +201,9 @@ fn unknown_or_malformed_events_are_dropped() {
     assert_eq!(driver.handle_interrupt(), Ok(false));
     for len in 0..8 {
         let chain = fake.take(0).unwrap();
-        fake.finish(0, &chain, &vec![1; len]);
+        // A valid key press in memory, but not all of it claimed as written.
+        fake.with(|w| w.fill(&chain, &[1, 0, 28, 0, 1, 0, 0, 0]));
+        fake.push_raw(0, chain.head as u32, len);
     }
     assert_eq!(driver.handle_interrupt(), Ok(false));
     let fake = tablet((0, 9), (0, 9));
