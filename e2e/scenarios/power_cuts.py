@@ -19,17 +19,21 @@ class Cuts:
     kind: str
     # Seconds between the key that saves and the cut.
     moments: tuple[float, ...] = ()
-    # How many points of the disk's log to stop at.
-    points: int = 0
+    # How many different remains of the unflushed writes to try at each point.
+    remains: int = 0
 
 
 def cases(dataset: Path) -> list[Cuts]:
     out = []
     for entry in json.loads(dataset.read_text(encoding="utf-8")):
-        moments, points = tuple(entry.get("moments", ())), entry.get("points", 0)
-        if entry["kind"] not in KINDS or not (moments or points):
-            raise ValueError("Expected a known kind with moments or points")
-        out.append(Cuts(entry["kind"], entry["kind"], moments, points))
+        moments, remains = tuple(entry.get("moments", ())), entry.get("remains", 0)
+        if entry["kind"] not in KINDS or not (moments or remains):
+            raise ValueError("Expected a known kind with moments or remains")
+        # More contacts would not fit on the screen.
+        if len(moments) > 4:
+            raise ValueError("Expected at most four moments")
+        name = " ".join([entry["kind"], *(f"{moment} s" for moment in moments)])
+        out.append(Cuts(name, entry["kind"], moments, remains))
     return out
 
 
@@ -76,19 +80,32 @@ def replayed(phone, person, case):
     during = len(entries) - before
     if not any(entry.flags & FLUSH for entry in entries[before:]):
         raise AssertionError("Nothing was flushed during the save")
-    # Every point if there are few, else spread evenly, always with the last.
-    points = sorted({before + round(during * at / case.points) for at in range(case.points + 1)})
     phone.measurements["disk operations during the save"] = during
-    seen = set()
-    for at, point in enumerate(points):
-        phone.disk.write_bytes(
-            after_power_loss(base, entries[:point], seed=at if at % 2 else None)
-        )
-        shown = then_undamaged(phone, person, f"stopped at {point - before}", ["15550100"], new)
-        seen.add(new in shown)
+    seen, disks = set(), {}
+    for point in range(before, len(entries) + 1):
+        disks.setdefault(after_power_loss(base, entries[:point]), f"stopped at {point - before}")
+        new_here = 0
+        for seed in range(4000):
+            # Most tears hit the unused end of a sector and change nothing.
+            disk = after_power_loss(base, entries[:point], seed)
+            if disk not in disks:
+                disks[disk] = f"stopped at {point - before}, remains {seed}"
+                new_here += 1
+            if new_here == case.remains or not unflushed(entries[:point]):
+                break
+    phone.measurements["different disks tried"] = len(disks)
+    if len(disks) < case.remains:
+        raise AssertionError(f"Only {len(disks)} different disks came out of the cuts")
+    for disk, step in disks.items():
+        phone.disk.write_bytes(disk)
+        seen.add(new in then_undamaged(phone, person, step, ["15550100"], new))
         phone.cut_power()
     if seen != {True, False}:
         raise AssertionError("The cuts did not reach from before to after the save")
+
+
+def unflushed(entries) -> bool:
+    return bool(entries) and not entries[-1].flags & FLUSH
 
 
 def then_undamaged(phone, person, step, kept, new):
