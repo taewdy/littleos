@@ -13,7 +13,9 @@ from scenarios.incoming_sms import given_reader
 
 FIRST, SECOND, THIRD = "+15550111", "+15550122", "+15550133"
 TEXTS = {FIRST: "one 111 222", SECOND: "two 333 444", THIRD: "three 555 666"}
-SPOTS = ("message", "contact", "disk header", "region header", "last change")
+SPOTS = ("message", "contact", "disk header", "region header", "last change", "end marker")
+# Holds nothing of the person's (Marker in storage-format.md).
+HARMLESS = "end marker"
 
 
 @dataclass(frozen=True)
@@ -36,6 +38,7 @@ def scenario(phone, case: Damage, references) -> None:
     Then everything outside the damaged record is still there
     And the phone says that something was lost
     And location is no longer shared until the person agrees again
+    But damage that loses nothing is not worth a word, and sharing goes on
     And calls and messages work.
     """
     phone.modem.set_position(-33.8568, 151.2153, 12, 1772600760)
@@ -52,13 +55,19 @@ def scenario(phone, case: Damage, references) -> None:
         (part,) = phone.modem.deliver_sms(number, text)
         phone.record.wait("sms_acknowledged", 20, id=part)
     phone.show("before the damage")
-    # The very last moments before a cut cannot be told from an interrupted write.
+    # The very last moments before a cut cannot be told from an interrupted write
+    # (storage-format.md), so let the phone finish.
     time.sleep(5)
     phone.cut_power_losing_unflushed_writes()
 
     disk = phone.disk.read_bytes()
     phone.disk.write_bytes(flip_bit(disk, sector_of(disk, case.spot), case.bit))
     ready(phone)
+    if case.spot == HARMLESS:
+        time.sleep(2)
+        phone.says("nothing lost", "Contacts", "Sharing location", never=("damaged",))
+        then_all_is_there(phone, person, reader, list(TEXTS))
+        return
     # The first screen has to say it. A person must not have to look for it.
     phone.look(references, f"damage-notice-{case.spot.replace(' ', '-')}",
                ("Some information was damaged", "Location sharing was turned off"),
@@ -75,15 +84,19 @@ def scenario(phone, case: Damage, references) -> None:
     kept = [n for n in TEXTS if case.spot != "message" or n != SECOND]
     if case.spot == "last change":
         kept.remove(THIRD)
+    then_all_is_there(phone, person, reader, kept)
+    person.open("contacts")
+    lost = "-one-lost" if case.spot == "contact" else ""
+    says = ("Ada",) if lost else ("Ada", "Pat")
+    phone.look(references, f"damage-contacts{lost}", ("New contact", *says), [CLOCK])
+
+
+def then_all_is_there(phone, person, reader, kept):
     found = conversations(phone, person, reader)
     for number in kept:
         digits = "".join(re.findall("[0-9]", TEXTS[number]))
         if digits not in found:
             raise AssertionError(f"The message from {number} is gone. Found {found}")
-    person.open("contacts")
-    lost = "-one-lost" if case.spot == "contact" else ""
-    says = ("Ada",) if lost else ("Ada", "Pat")
-    phone.look(references, f"damage-contacts{lost}", ("New contact", *says), [CLOCK])
 
 
 def share_with_first(phone, person):
@@ -108,12 +121,12 @@ def sector_of(disk: bytes, spot: str) -> int:
     ]
     if spot == "region header":
         return next(s for s in used if disk[s * SECTOR :].startswith(b"\xffREGION1"))
-    if spot == "last change":
+    if spot == HARMLESS:
         return used[-1]
-    words = {"message": TEXTS[SECOND], "contact": "Pat"}[spot].encode()
-    at = disk.find(words)
+    words = {"message": TEXTS[SECOND], "contact": "Pat", "last change": TEXTS[THIRD]}
+    at = disk.find(words[spot].encode())
     if at < 0:
-        raise AssertionError(f"{words!r} is not on the disk, so nothing can be damaged")
+        raise AssertionError(f"{words[spot]!r} is not on the disk, so nothing can be damaged")
     return at // SECTOR
 
 
