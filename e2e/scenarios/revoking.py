@@ -126,7 +126,7 @@ def change_last(phone, person, case):
         person.save()
         before = phone.changed_from(before, [CLOCK, (0, 124, 480, 676)], timeout=12)
         phone.show("new number question")
-        person.confirm(y=314)
+        person.confirm(y=396)
     else:
         person.row(3, first=PERSON)
         before = phone.settled()

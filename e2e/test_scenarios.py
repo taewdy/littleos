@@ -11,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import qemu  # noqa: F401  Adds the simulator to the import path.
+from person import WAYS
 from record import Record
 from run_phone import SCENARIOS
 from scenarios import busy_modem, damage, dialling, incoming_sms, revoking
@@ -28,6 +29,7 @@ class ScriptedPhone:
         self.simulator = Simulator()
         self.modem, self.record = self.simulator.modem, self.simulator.modem.record
         self.typed, self.shade, self.link = "", 0, None
+        self.touches = 0
 
     def close(self):
         self.cut_power()
@@ -69,7 +71,7 @@ class ScriptedPhone:
                 if self.mistake != "never acknowledges":
                     link.sendall(b"AT+CNMA=1\r")
 
-    def press(self, *keys):
+    def press(self, *keys, hold=0):
         for key in keys:
             self.shade += 1
             if key == "call":
@@ -81,6 +83,26 @@ class ScriptedPhone:
                 self.link.sendall(b"AT+CHUP\r")
             else:
                 self.typed += key
+
+    def touch(self, x, y, hold=0):
+        """The dialler of person.py, after two touches that open it."""
+        self.shade += 1
+        self.touches += 1
+        if self.touches <= 2:
+            return
+        if y > 600:
+            self.press("call" if y == 678 else "end")
+        else:
+            self.press("123456789*0#"[(y - 306) // 92 * 3 + x // 160])
+
+    def first_picture(self):
+        pass
+
+    def settled(self):
+        return self.show("")
+
+    def look(self, references, name, ignore=()):
+        references.check(name, Screen(1, 1, bytes(3)), self.results)
 
     def show(self, step):
         return Screen(1, 1, bytes([self.shade % 256] * 3))
@@ -109,10 +131,11 @@ class Scenarios(unittest.TestCase):
 
     def test_datasets_cover_what_was_agreed(self):
         dials = dialling.cases(HERE / "datasets/dialling.json")
-        self.assertEqual(len(dials), 20)
+        self.assertEqual(len(dials), 40)
         for number in ("000", "112", "119"):
             for network in ("no_sim", "searching", "denied"):
-                self.assertIn(dialling.Dialling(number, network), dials)
+                for way in WAYS:
+                    self.assertIn(dialling.Dialling(number, network, way), dials)
         messages = incoming_sms.cases(HERE / "datasets/incoming_sms.json")
         for case in messages:
             # Every line has a number, so that any lost piece shows.
