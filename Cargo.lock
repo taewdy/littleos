@@ -3,5 +3,16 @@
 version = 4
 
 [[package]]
+name = "littleos-abi"
+version = "0.1.0"
+
+[[package]]
 name = "littleos-init"
 version = "0.1.0"
+
+[[package]]
+name = "littleos-proto"
+version = "0.1.0"
+dependencies = [
+ "littleos-abi",
+]
