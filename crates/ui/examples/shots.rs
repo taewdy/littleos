@@ -195,6 +195,23 @@ const SCENES: &[Scene] = &[
         p.key(SELECT);
         down(p, 8);
     }),
+    ("location-failed", |p| {
+        p.services.location_fault = Some(Fault::Unavailable);
+        share(p);
+        p.services.sharing.last_sent = Some(NOW - 5100);
+        p.app.notified(notify::SHARING_CHANGED);
+        p.wait(SECOND);
+        open(p, 3);
+        down(p, 5);
+        p.key(SELECT);
+    }),
+    ("location-partly", |p| {
+        p.services.location_fault = Some(Fault::Unavailable);
+        share(p);
+        open(p, 3);
+        down(p, 5);
+        p.key(SELECT);
+    }),
     ("recipients", |p| {
         share(p);
         open(p, 3);
@@ -223,7 +240,7 @@ const SCENES: &[Scene] = &[
         down(p, 5);
         p.key(SELECT);
         down(p, 8);
-        p.key(SELECT);
+        p.keys(&[UP, SELECT]);
     }),
     ("dialing", |p| {
         ring(

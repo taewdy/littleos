@@ -1655,6 +1655,74 @@ fn unknown_settings_are_never_overwritten() {
 
 // Location
 
+/// "Last sent" is only ever what the network accepted.
+#[test]
+fn sharing_says_what_was_sent_and_what_was_not() {
+    let (early, late) = (NOW - 7200, NOW - 1500);
+    let failed = Some(Fault::Unavailable);
+    let didnt =
+        "Last try: 09:16. It didn't go through. The phone will try again at the next interval.";
+    let partly = "The latest one didn't go to everyone.";
+    let never = "Nothing sent yet.";
+    for (tried, sent, fault, says, problem) in [
+        (None, None, None, never, None),
+        (Some(late), Some(late), None, "Last sent: 09:16", None),
+        (Some(late), None, failed, never, Some(didnt)),
+        (
+            Some(late),
+            Some(early),
+            failed,
+            "Last sent: 07:41",
+            Some(didnt),
+        ),
+        (
+            Some(late),
+            Some(late + 5),
+            failed,
+            "Last sent: 09:16",
+            Some(partly),
+        ),
+        // On its way, or not known: nothing is claimed.
+        (Some(late), Some(early), None, "Last sent: 07:41", None),
+        (Some(late), None, None, never, None),
+        // Not even tried, for example without a position.
+        (
+            None,
+            None,
+            failed,
+            never,
+            Some("The last one couldn't be sent."),
+        ),
+        (
+            Some(early),
+            Some(early),
+            failed,
+            "Last sent: 07:41",
+            Some(partly),
+        ),
+    ] {
+        let mut services = Services::lived_in();
+        services.sharing.enabled = true;
+        services.sharing.recipients = vec![1, 2];
+        services.sharing.last_tried = tried;
+        services.sharing.last_sent = sent;
+        services.location_fault = fault;
+        let mut p = Phone::new(services);
+        p.keys(&[DOWN, DOWN, DOWN, SELECT]);
+        p.pick("Location sharing");
+        p.sees(says);
+        for text in [didnt, partly, "The last one couldn't be sent."] {
+            assert_eq!(
+                p.shows(text),
+                problem == Some(text),
+                "{text} {tried:?} {sent:?}"
+            );
+        }
+        assert_eq!(p.shows("Last sent"), sent.is_some());
+        check(&mut p, "what was sent");
+    }
+}
+
 /// Someone who shared by mistake can take it back at once, whatever is said.
 #[test]
 fn stopping_can_be_touched_as_soon_as_sharing_is_on() {
@@ -1672,6 +1740,7 @@ fn stopping_can_be_touched_as_soon_as_sharing_is_on() {
                 services.settings.language = language;
                 services.settings.large_text = large_text;
                 services.location_fault = fault;
+                services.last_tried = fault.map(|_| NOW - 1500);
                 let mut p = Phone::new(services);
                 let say = |english, korean| match language {
                     Language::English => english,

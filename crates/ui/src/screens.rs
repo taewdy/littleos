@@ -2336,24 +2336,32 @@ impl<'a> Ui<'a> {
                 self.s(if on { S::SharingOn } else { S::SharingOff }),
             );
             if on {
+                let brief = |at| time::brief(at, app.wall, &app.settings());
                 let last = match s.last_sent {
-                    Some(at) => {
-                        strings::last_sent(&time::brief(at, app.wall, &app.settings()), lang)
-                    }
+                    Some(at) => strings::last_sent(&brief(at), lang),
                     None => self.s(S::NotYetSent).into(),
                 };
                 self.y -= 12;
                 let area = (self.m.margin, self.y, app.width - 2 * self.m.margin);
                 self.y += self.para(area, Align::Left, small, self.t.soft, &last) + 4;
                 if app.sharing_fault.is_some() {
-                    let text = self.s(S::LastProblem);
+                    let text = match (s.last_tried, s.last_sent) {
+                        // The interval counts from the last try.
+                        (Some(tried), sent) if sent.is_none_or(|sent| tried > sent) => {
+                            strings::last_try_failed(&brief(tried), lang)
+                        }
+                        // Either some people were missed, or a later one could
+                        // not even be tried. The services do not say which.
+                        (_, Some(_)) => self.s(S::NotToAll).into(),
+                        _ => self.s(S::LastProblem).into(),
+                    };
                     let area = (self.m.margin, self.y, app.width - 2 * self.m.margin);
                     self.y += self.para(
                         area,
                         Align::Left,
                         (self.t.bold, self.m.small),
                         self.t.alarm,
-                        text,
+                        &text,
                     ) + 4;
                 }
             }

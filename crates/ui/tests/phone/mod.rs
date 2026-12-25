@@ -46,6 +46,8 @@ pub struct Services {
     pub messages_full: bool,
     /// What went wrong with the last scheduled location.
     pub location_fault: Option<Fault>,
+    /// What a newly started sharing says about its first round.
+    pub last_tried: Option<Time>,
     pub home_country: Option<u16>,
     /// The modem does not confirm that a call has ended.
     pub slow_to_end: bool,
@@ -94,6 +96,7 @@ impl Services {
             recovered: false,
             messages_full: false,
             location_fault: None,
+            last_tried: None,
             home_country: None,
             slow_to_end: false,
             refuse: None,
@@ -460,7 +463,7 @@ impl Services {
                     enabled: true,
                     recipients: recipients.clone(),
                     interval_minutes: *interval_minutes,
-                    last_tried: None,
+                    last_tried: self.last_tried,
                     last_sent: None,
                 };
                 self.notes |= notify::SHARING_CHANGED;
