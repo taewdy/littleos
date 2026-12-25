@@ -28,9 +28,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "littleos-telephony"
+version = "0.1.0"
+dependencies = [
+ "littleos-abi",
+ "littleos-proto",
+]
+
+[[package]]
 name = "location"
 version = "0.1.0"
 dependencies = [
+ "littleos-telephony",
  "rt",
 ]
 
@@ -38,6 +47,7 @@ dependencies = [
 name = "phone"
 version = "0.1.0"
 dependencies = [
+ "littleos-telephony",
  "rt",
 ]
 

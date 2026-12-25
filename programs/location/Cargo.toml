@@ -13,3 +13,4 @@ bench = false
 
 [dependencies]
 rt = { path = "../rt" }
+littleos-telephony = { path = "../../crates/telephony" }
