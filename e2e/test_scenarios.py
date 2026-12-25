@@ -209,9 +209,11 @@ class Scenarios(unittest.TestCase):
         disk[0:8], disk[512:520] = b"LittleOS", b"\xffREGION1"
         second = damage.TEXTS[damage.SECOND].encode()
         disk[1600:1603], disk[2100 : 2100 + len(second)] = b"Pat", second
+        third = damage.TEXTS[damage.THIRD].encode()
+        disk[2600 : 2600 + len(third)], disk[3100] = third, 1
         places = {spot: damage.sector_of(bytes(disk), spot) for spot in damage.SPOTS}
         self.assertEqual(places, {"disk header": 0, "region header": 1, "contact": 3,
-                                  "message": 4, "last change": 4})  # fmt: skip
+                                  "message": 4, "last change": 5, "end marker": 6})  # fmt: skip
         with self.assertRaisesRegex(AssertionError, "not on the disk"):
             damage.sector_of(bytes(8 * 512), "contact")
 
