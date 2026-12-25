@@ -60,7 +60,7 @@ Limits, with the longest times measured on the emulated phone:
 | Program | Turn limit | Longest turn, fast | Longest turn, slow | Hold limit | Longest hold, slow |
 | --- | --- | --- | --- | --- | --- |
 | init | 2 s | 0.02 s | 0.06 s | 5 s | takes no calls |
-| data | 5 s | 0.13 s | 0.42 s | 8 s | 1.02 s |
+| data | 5 s | 0.34 s | 0.42 s | 8 s | 1.02 s |
 | phone | 2 s | 0.008 s | 0.02 s | 6 s | 0.21 s measured, 3 s by design |
 | location | 2 s | 0.006 s | 0.013 s | 5 s | 0.005 s |
 | ui | 3 s | 0.10 s | 0.28 s | 5 s | takes no calls |
