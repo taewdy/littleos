@@ -178,6 +178,7 @@ strings! {
     ShareNowFailed: "Couldn't send your location.", "위치를 보내지 못했습니다.";
     LastProblem: "The last try didn't go through. The phone will try again.", "마지막 위치를 보내지 못했습니다. 다시 시도합니다.";
     NotToAll: "The latest one didn't go to everyone.", "최근 위치가 모두에게 전송되지는 않았습니다.";
+    MaybeNotToAll: "The latest one may not have gone to everyone.", "최근 위치가 모두에게 전송되지 않았을 수 있습니다.";
     NoFix: "The phone doesn't know where it is yet.", "아직 현재 위치를 알 수 없습니다.";
     Stopping: "Stopping…", "중지하는 중…";
     TooManyPeople: "You can choose up to 10 people.", "최대 10명까지 선택할 수 있습니다.";
@@ -385,13 +386,24 @@ pub fn last_sent(when: &str, language: Language) -> String {
     }
 }
 
-pub fn last_try_failed(when: &str, language: Language) -> String {
+/// `known` is false if it may have gone out after all.
+pub fn last_try_failed(when: &str, known: bool, language: Language) -> String {
     match language {
         Language::English => {
-            format!("Last try: {when}. It didn't go through. The phone will try again.")
+            let what = if known {
+                "didn't go"
+            } else {
+                "may not have gone"
+            };
+            format!("Last try: {when}. It {what} through. The phone will try again.")
         }
         Language::Korean => {
-            format!("마지막 시도: {when}. 보내지 못했습니다. 다시 시도합니다.")
+            let what = if known {
+                "보내지 못했습니다"
+            } else {
+                "보내지 못했을 수 있습니다"
+            };
+            format!("마지막 시도: {when}. {what}. 다시 시도합니다.")
         }
     }
 }

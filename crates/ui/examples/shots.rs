@@ -196,7 +196,7 @@ const SCENES: &[Scene] = &[
         down(p, 8);
     }),
     ("location-failed", |p| {
-        p.services.location_fault = Some(Fault::Unavailable);
+        p.services.location_fault = Some(Fault::NoNetwork);
         share(p);
         p.services.sharing.last_sent = Some(NOW - 5100);
         p.app.notified(notify::SHARING_CHANGED);
@@ -206,7 +206,7 @@ const SCENES: &[Scene] = &[
         p.key(SELECT);
     }),
     ("location-partly", |p| {
-        p.services.location_fault = Some(Fault::Unavailable);
+        p.services.location_fault = Some(Fault::NoNetwork);
         share(p);
         open(p, 3);
         down(p, 5);

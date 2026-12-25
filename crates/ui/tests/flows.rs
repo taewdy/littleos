@@ -1659,9 +1659,11 @@ fn unknown_settings_are_never_overwritten() {
 #[test]
 fn sharing_says_what_was_sent_and_what_was_not() {
     let (early, late) = (NOW - 7200, NOW - 1500);
-    let failed = Some(Fault::Unavailable);
+    let (failed, unknown) = (Some(Fault::NoNetwork), Some(Fault::Unavailable));
     let didnt = "Last try: 09:16. It didn't go through. The phone will try again.";
     let partly = "The latest one didn't go to everyone.";
+    let maybe = "Last try: 09:16. It may not have gone through. The phone will try again.";
+    let maybe_partly = "The latest one may not have gone to everyone.";
     let never = "Nothing sent yet.";
     for (tried, sent, fault, says, problem) in [
         (None, None, None, never, None),
@@ -1680,6 +1682,22 @@ fn sharing_says_what_was_sent_and_what_was_not() {
             failed,
             "Last sent: 09:16",
             Some(partly),
+        ),
+        // A restart forgot what became of it.
+        (Some(late), None, unknown, never, Some(maybe)),
+        (
+            Some(late),
+            Some(early),
+            unknown,
+            "Last sent: 07:41",
+            Some(maybe),
+        ),
+        (
+            Some(late),
+            Some(late),
+            unknown,
+            "Last sent: 09:16",
+            Some(maybe_partly),
         ),
         // On its way, or not known: nothing is claimed.
         (Some(late), Some(early), None, "Last sent: 07:41", None),
@@ -1713,6 +1731,8 @@ fn sharing_says_what_was_sent_and_what_was_not() {
         for text in [
             didnt,
             partly,
+            maybe,
+            maybe_partly,
             "The last try didn't go through. The phone will try again.",
         ] {
             assert_eq!(

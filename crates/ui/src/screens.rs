@@ -2344,14 +2344,15 @@ impl<'a> Ui<'a> {
                 self.y -= 12;
                 let area = (self.m.margin, self.y, app.width - 2 * self.m.margin);
                 self.y += self.para(area, Align::Left, small, self.t.soft, &last) + 4;
-                if app.sharing_fault.is_some() {
+                if let Some(fault) = app.sharing_fault {
+                    // Also given after a restart, when nobody knows any more.
+                    let known = fault != Fault::Unavailable;
                     let text = match (s.last_tried, s.last_sent) {
                         (Some(tried), sent) if sent.is_none_or(|sent| tried > sent) => {
-                            strings::last_try_failed(&brief(tried), lang)
+                            strings::last_try_failed(&brief(tried), known, lang)
                         }
-                        // Either some people were missed, or a later one could
-                        // not even be tried. The services do not say which.
-                        (_, Some(_)) => self.s(S::NotToAll).into(),
+                        (_, Some(_)) if known => self.s(S::NotToAll).into(),
+                        (_, Some(_)) => self.s(S::MaybeNotToAll).into(),
                         _ => self.s(S::LastProblem).into(),
                     };
                     let area = (self.m.margin, self.y, app.width - 2 * self.m.margin);
