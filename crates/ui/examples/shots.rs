@@ -144,6 +144,11 @@ const SCENES: &[Scene] = &[
         p.key(SELECT);
     }),
     ("settings", |p| open(p, 3)),
+    ("appearance", |p| {
+        open(p, 3);
+        down(p, 2);
+        p.key(SELECT);
+    }),
     ("time-zone", |p| {
         open(p, 3);
         down(p, 4);
@@ -310,14 +315,14 @@ fn main() {
         return cost();
     }
     for (language, code) in [(Language::English, "en"), (Language::Korean, "ko")] {
-        for theme in [Theme::Light, Theme::Dark] {
+        for theme in [Theme::Light, Theme::Dark, Theme::Terminal] {
             for large in [true, false] {
                 let look = format!(
                     "{code}-{}-{}",
-                    if theme == Theme::Dark {
-                        "dark"
-                    } else {
-                        "light"
+                    match theme {
+                        Theme::Light => "light",
+                        Theme::Dark => "dark",
+                        Theme::Terminal => "terminal",
                     },
                     if large { "large" } else { "normal" }
                 );

@@ -360,6 +360,10 @@ fn journeys() -> Vec<Journey> {
             p.pick("Delete contact");
         }),
         ("settings", |p| p.keys(&[UP, DOWN, DOWN, DOWN, SELECT])),
+        ("appearance", |p| {
+            p.keys(&[DOWN, DOWN, DOWN, SELECT]);
+            p.pick("Appearance");
+        }),
         ("time-zone", |p| {
             p.keys(&[DOWN, DOWN, DOWN, SELECT]);
             p.pick("Time zone");
@@ -416,7 +420,7 @@ fn journeys() -> Vec<Journey> {
 /// A call takes any screen and gives it back exactly as it was.
 #[test]
 fn a_call_returns_to_the_screen_it_interrupted() {
-    for (name, go) in journeys().into_iter().take(15) {
+    for (name, go) in journeys().into_iter().take(16) {
         let mut p = lived_in();
         go(&mut p);
         p.wait(2 * SECOND);
@@ -1026,6 +1030,20 @@ fn every_setting_is_saved() {
     p.keys(&[DOWN, DOWN, DOWN, SELECT]);
     p.pick("Text size");
     p.pick("Appearance");
+    p.on("appearance");
+    for (name, theme) in [
+        ("Dark", Theme::Dark),
+        ("Terminal", Theme::Terminal),
+        ("Light", Theme::Light),
+        ("Terminal", Theme::Terminal),
+    ] {
+        p.focus(name, if name == "Light" { UP } else { DOWN });
+        p.key(SELECT);
+        assert_eq!(p.services.settings.theme, theme);
+        p.on("appearance");
+        p.sees("In use");
+    }
+    p.key(BACK);
     p.pick("24-hour clock");
     p.pick("Time zone");
     p.focus("+ 1 hour", RIGHT);
@@ -1043,16 +1061,24 @@ fn every_setting_is_saved() {
         Settings {
             language: Language::Korean,
             large_text: false,
-            theme: Theme::Dark,
+            theme: Theme::Terminal,
             clock_24h: false,
             utc_offset_minutes: 135,
         }
     );
     let mut t = lived_in();
     t.tap("Settings");
-    for label in ["Text size", "Appearance", "24-hour clock"] {
+    for label in [
+        "Text size",
+        "24-hour clock",
+        "Appearance",
+        "Dark",
+        "Terminal",
+    ] {
         t.tap(label);
     }
+    assert_eq!(t.services.settings.theme, Theme::Terminal);
+    t.tap("Back");
     t.tap("Time zone");
     t.tap("− 15 min");
     t.tap("Save");
@@ -1174,6 +1200,29 @@ fn sharing_question_reads_well_for_every_interval() {
                 ));
             }
         }
+    }
+}
+
+#[test]
+fn several_recipients_are_named_in_a_sentence() {
+    let mut p = lived_in();
+    p.keys(&[DOWN, DOWN, DOWN, SELECT]);
+    p.pick("Location sharing");
+    for (person, sentence) in [
+        ("Dad", "Dad will get a text"),
+        ("Grandma Rose", "Dad and Grandma Rose will get a text"),
+        (
+            "Mina Park",
+            "Dad, Grandma Rose and Mina Park will get a text",
+        ),
+    ] {
+        p.focus("People", UP);
+        p.key(SELECT);
+        p.pick(person);
+        p.key(BACK);
+        p.pick("Start sharing");
+        p.sees(sentence);
+        p.key(BACK);
     }
 }
 
@@ -1311,7 +1360,7 @@ fn any_service_can_fail_and_return() {
             location: true,
         },
     ] {
-        for (name, go) in journeys().into_iter().take(17) {
+        for (name, go) in journeys().into_iter().take(18) {
             let mut p = lived_in();
             go(&mut p);
             p.services.down = down;
@@ -1360,10 +1409,10 @@ fn check(p: &mut Phone, what: &str) {
     p.draw();
     assert!(partial == p.pixels, "{what}: stale pixels on {}", d.screen);
     // The focus is painted in its own colour.
-    let ink = if p.services.settings.theme == Theme::Dark {
-        0xe3e8e3
-    } else {
-        0x1c2b30
+    let ink = match p.services.settings.theme {
+        Theme::Light => 0x1c2b30,
+        Theme::Dark => 0xe3e8e3,
+        Theme::Terminal => 0x6cf598,
     };
     let painted = (focus.y..focus.bottom())
         .flat_map(|y| (focus.x..focus.right()).map(move |x| (x, y)))
@@ -1374,6 +1423,12 @@ fn check(p: &mut Phone, what: &str) {
         "{what}: focus is not visible on {}",
         d.screen
     );
+    // Text can have that colour too, so there must also be an unbroken edge.
+    let edge = (focus.y..focus.bottom()).any(|y| {
+        let row = &p.pixels[y as usize * WIDTH..][focus.x as usize..focus.right() as usize];
+        row.split(|x| *x != ink).any(|run| run.len() >= 40)
+    });
+    assert!(edge, "{what}: focus has no outline on {}", d.screen);
 }
 
 #[test]
@@ -1419,6 +1474,244 @@ fn every_screen_fits_in_every_look() {
                 }
             }
         }
+    }
+}
+
+/// A text or missed call is noticed on whatever screen the person is on.
+#[test]
+fn unread_and_missed_show_on_every_screen() {
+    for theme in [Theme::Light, Theme::Dark, Theme::Terminal] {
+        for (name, go) in journeys() {
+            for sharing in [false, true] {
+                let mut services = Services::lived_in();
+                services.settings.theme = theme;
+                services.sharing.enabled = sharing;
+                services.sharing.recipients = vec![1];
+                // Nothing waiting yet.
+                for m in &mut services.messages {
+                    if m.state == MessageState::ReceivedUnread {
+                        m.state = MessageState::ReceivedRead;
+                    }
+                }
+                services.calls.iter_mut().for_each(|c| c.unseen = false);
+                let mut p = Phone::new(services);
+                go(&mut p);
+                p.wait(SECOND);
+                p.draw();
+                assert!(!p.shows("unread") && !p.shows("missed"), "{name}");
+                let before = p.pixels.clone();
+                let screen = p.screen();
+                p.services.receive("01055508888", "On my way", NOW + 1);
+                p.services.calls[0].kind = CallKind::Missed;
+                p.services.calls[0].unseen = true;
+                p.services.notes |= notify::CALLS_CHANGED;
+                p.wait(SECOND);
+                p.draw();
+                assert_eq!(p.screen(), screen, "nothing pops up");
+                if screen == "off" {
+                    // Seen when it is next lit.
+                    p.key(DOWN);
+                    p.draw();
+                }
+                assert!(p.shows("1 unread"), "{name} {theme:?}: {:?}", p.see().texts);
+                // The call log is itself the place where a missed call is seen.
+                if name != "phone" {
+                    assert!(p.shows("1 missed"), "{name} {theme:?}: {:?}", p.see().texts);
+                }
+                assert_eq!(p.shows("Sharing"), sharing || name == "location", "{name}");
+                if !matches!(name, "home" | "lock" | "off") {
+                    let top = 44 * WIDTH;
+                    assert!(before[..top] != p.pixels[..top], "{name} {theme:?}");
+                }
+                check(&mut p, name);
+            }
+        }
+        // And without touching the phone at all, once it is woken.
+        let mut services = Services::lived_in();
+        services.settings.theme = theme;
+        let mut p = Phone::new(services);
+        p.wait(70 * SECOND);
+        p.key(DOWN);
+        p.on("lock");
+        p.sees("unread");
+        p.sees("missed");
+    }
+}
+
+/// The look must not change what anything does.
+#[test]
+fn every_flow_works_in_the_terminal_look() {
+    THEME.set(Theme::Terminal);
+    let flows: &[(&str, fn())] = &[
+        (
+            "home_shows_time_date_and_counts",
+            home_shows_time_date_and_counts,
+        ),
+        (
+            "the_clock_moves_with_the_minute",
+            the_clock_moves_with_the_minute,
+        ),
+        (
+            "call_by_keypad_shows_every_state",
+            call_by_keypad_shows_every_state,
+        ),
+        ("call_by_touch", call_by_touch),
+        (
+            "dialling_is_never_blocked_by_network_state",
+            dialling_is_never_blocked_by_network_state,
+        ),
+        (
+            "dialling_is_sent_even_when_the_phone_service_seemed_down",
+            dialling_is_sent_even_when_the_phone_service_seemed_down,
+        ),
+        ("failures_are_said_plainly", failures_are_said_plainly),
+        (
+            "an_empty_number_is_not_dialled",
+            an_empty_number_is_not_dialled,
+        ),
+        ("a_held_zero_writes_plus", a_held_zero_writes_plus),
+        (
+            "incoming_calls_are_answered_and_declined_both_ways",
+            incoming_calls_are_answered_and_declined_both_ways,
+        ),
+        (
+            "a_press_meant_for_the_screen_before_does_not_answer",
+            a_press_meant_for_the_screen_before_does_not_answer,
+        ),
+        (
+            "a_call_returns_to_the_screen_it_interrupted",
+            a_call_returns_to_the_screen_it_interrupted,
+        ),
+        (
+            "a_restarted_interface_finds_the_call_in_progress",
+            a_restarted_interface_finds_the_call_in_progress,
+        ),
+        (
+            "a_dead_phone_service_does_not_trap_the_user_in_a_call",
+            a_dead_phone_service_does_not_trap_the_user_in_a_call,
+        ),
+        (
+            "the_phone_locks_and_only_a_hold_opens_it",
+            the_phone_locks_and_only_a_hold_opens_it,
+        ),
+        (
+            "the_dialler_is_reachable_from_the_lock_screen",
+            the_dialler_is_reachable_from_the_lock_screen,
+        ),
+        (
+            "a_pocket_cannot_unlock_dial_or_answer",
+            a_pocket_cannot_unlock_dial_or_answer,
+        ),
+        (
+            "a_locked_phone_answers_after_a_hold_and_locks_again",
+            a_locked_phone_answers_after_a_hold_and_locks_again,
+        ),
+        ("an_idle_phone_sleeps", an_idle_phone_sleeps),
+        (
+            "text_by_keypad_in_english_and_korean",
+            text_by_keypad_in_english_and_korean,
+        ),
+        ("text_by_touch_in_korean", text_by_touch_in_korean),
+        (
+            "every_typing_key_can_be_touched_over_at_least_64_pixels",
+            every_typing_key_can_be_touched_over_at_least_64_pixels,
+        ),
+        (
+            "a_failed_message_is_retried_both_ways",
+            a_failed_message_is_retried_both_ways,
+        ),
+        (
+            "a_refused_text_stays_in_the_field",
+            a_refused_text_stays_in_the_field,
+        ),
+        (
+            "a_text_without_an_answer_is_never_repeated",
+            a_text_without_an_answer_is_never_repeated,
+        ),
+        (
+            "drafts_survive_leaving_and_locking",
+            drafts_survive_leaving_and_locking,
+        ),
+        (
+            "reading_marks_as_read_and_a_new_text_appears",
+            reading_marks_as_read_and_a_new_text_appears,
+        ),
+        (
+            "a_new_text_does_not_light_the_screen",
+            a_new_text_does_not_light_the_screen,
+        ),
+        (
+            "a_conversation_is_deleted_after_asking",
+            a_conversation_is_deleted_after_asking,
+        ),
+        (
+            "senders_without_a_number_offer_no_reply_call_or_contact",
+            senders_without_a_number_offer_no_reply_call_or_contact,
+        ),
+        ("contacts_by_keypad", contacts_by_keypad),
+        ("contacts_by_touch", contacts_by_touch),
+        (
+            "unsaved_changes_are_not_lost_by_accident",
+            unsaved_changes_are_not_lost_by_accident,
+        ),
+        (
+            "saving_that_fails_keeps_the_form",
+            saving_that_fails_keeps_the_form,
+        ),
+        (
+            "five_hundred_contacts_scroll_jump_and_drag",
+            five_hundred_contacts_scroll_jump_and_drag,
+        ),
+        (
+            "long_histories_load_as_they_are_read",
+            long_histories_load_as_they_are_read,
+        ),
+        ("a_huge_history_stays_bounded", a_huge_history_stays_bounded),
+        (
+            "a_setting_that_cannot_be_saved_goes_back",
+            a_setting_that_cannot_be_saved_goes_back,
+        ),
+        (
+            "unknown_settings_are_never_overwritten",
+            unknown_settings_are_never_overwritten,
+        ),
+        (
+            "sharing_is_chosen_shown_everywhere_and_stopped",
+            sharing_is_chosen_shown_everywhere_and_stopped,
+        ),
+        (
+            "sharing_question_reads_well_for_every_interval",
+            sharing_question_reads_well_for_every_interval,
+        ),
+        (
+            "several_recipients_are_named_in_a_sentence",
+            several_recipients_are_named_in_a_sentence,
+        ),
+        (
+            "at_most_ten_people_can_be_chosen",
+            at_most_ten_people_can_be_chosen,
+        ),
+        (
+            "stopping_is_not_claimed_before_it_is_confirmed",
+            stopping_is_not_claimed_before_it_is_confirmed,
+        ),
+        (
+            "service_codes_are_refused_plainly",
+            service_codes_are_refused_plainly,
+        ),
+        ("sharing_by_touch", sharing_by_touch),
+        (
+            "sharing_that_may_still_be_on_is_never_hidden",
+            sharing_that_may_still_be_on_is_never_hidden,
+        ),
+        (
+            "any_service_can_fail_and_return",
+            any_service_can_fail_and_return,
+        ),
+    ];
+    for (name, flow) in flows {
+        println!("{name}");
+        flow();
     }
 }
 

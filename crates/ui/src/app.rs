@@ -96,7 +96,8 @@ pub enum Act {
     Tick(Id),
     SetLanguage,
     SetSize,
-    SetTheme,
+    OpenAppearance,
+    SetTheme(Theme),
     Set24,
     Zone(i16),
     SaveZone,
@@ -170,6 +171,7 @@ pub enum Screen {
     EditContact(EditContact),
     Confirm(Ask),
     Settings,
+    Appearance,
     TimeZone(i16),
     Location(Choice),
     Recipients,
@@ -409,7 +411,8 @@ impl App {
     /// Tells the time: monotonic nanoseconds and Unix seconds. Call this
     /// before anything else after each wake-up.
     pub fn advance(&mut self, monotonic: u64, wall: u64) {
-        self.now = self.now.max(monotonic);
+        // Three centuries is enough, and leaves room to add any delay.
+        self.now = self.now.max(monotonic.min(u64::MAX / 2));
         self.wall = wall;
         while let Some(ticket) = self.link.overdue(self.now) {
             self.answer(ticket, Err(None));
@@ -572,6 +575,7 @@ impl App {
                 Screen::EditContact(_) => "edit-contact",
                 Screen::Confirm(_) => "confirm",
                 Screen::Settings => "settings",
+                Screen::Appearance => "appearance",
                 Screen::TimeZone(_) => "time-zone",
                 Screen::Location(_) => "location",
                 Screen::Recipients => "recipients",
@@ -1985,13 +1989,8 @@ impl App {
                 }
             }),
             Act::SetSize => self.change_settings(|s| s.large_text = !s.large_text),
-            Act::SetTheme => self.change_settings(|s| {
-                s.theme = if s.theme == Theme::Dark {
-                    Theme::Light
-                } else {
-                    Theme::Dark
-                }
-            }),
+            Act::OpenAppearance => self.push(Screen::Appearance),
+            Act::SetTheme(theme) => self.change_settings(|s| s.theme = theme),
             Act::Set24 => self.change_settings(|s| s.clock_24h = !s.clock_24h),
             Act::Zone(step) => {
                 if let Screen::TimeZone(minutes) = &mut self.top_mut().screen {

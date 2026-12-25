@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Builds the LittleOS Sans outline data from a pinned Pretendard release.
+"""Builds the LittleOS Sans and Mono outline data from pinned font releases.
 
     python3 -m venv VENV && VENV/bin/pip install fonttools==4.60.1
     VENV/bin/python -I crates/ui/font/convert.py DOWNLOAD_DIR          # rebuild
     VENV/bin/python -I crates/ui/font/convert.py DOWNLOAD_DIR --check  # compare
 
 Source files are downloaded into DOWNLOAD_DIR if absent and must match the
-checksums below. Output is deterministic. The data is a modified version under
-the SIL Open Font License 1.1 (OFL.txt), so it does not use the reserved name.
+checksums below. Output is deterministic. Sans comes from Pretendard (OFL.txt)
+and Mono from NAVER's D2 Coding (OFL-mono.txt). Both are modified versions under
+the SIL Open Font License 1.1, so they do not use the reserved names.
 
 File layout, little endian:
     "LOSF" | u16 ranges | u16 glyphs | u16 kerns | i16 ascent | i16 descent | u16 0
@@ -28,12 +29,21 @@ import urllib.request
 
 from fontTools.ttLib import TTFont
 
-COMMIT = "5c41199ea0024a9e0b2cb31735265056e5472d76"  # tag v1.3.9
-BASE = f"https://raw.githubusercontent.com/orioncactus/pretendard/{COMMIT}/packages/pretendard/dist/public/static/alternative/"
+PRETENDARD = (
+    "https://raw.githubusercontent.com/orioncactus/pretendard/"
+    "5c41199ea0024a9e0b2cb31735265056e5472d76"  # tag v1.3.9
+    "/packages/pretendard/dist/public/static/alternative/"
+)
+D2CODING = (
+    "https://raw.githubusercontent.com/naver/d2codingfont/"
+    "48d294137e3b65158deef2f5846d2e335e43f92f"  # version 1.4.0
+    "/fonts/ttf/"
+)
 SOURCES = {
-    "Light": "1ba73b22955754bb9ed6bbf7678416af647f90704e9064661f7924da578dad3e",
-    "Regular": "6d0af5258997aec7354a6e340fc2325ba321c410ca48b3af858c8c3d6e92a324",
-    "SemiBold": "5e1c548732af70873103066c16e1369b9a8a871f0b38c321a1d5bc73e43cea2d",
+    "Pretendard-Light.ttf": (PRETENDARD, "1ba73b22955754bb9ed6bbf7678416af647f90704e9064661f7924da578dad3e"),
+    "Pretendard-Regular.ttf": (PRETENDARD, "6d0af5258997aec7354a6e340fc2325ba321c410ca48b3af858c8c3d6e92a324"),
+    "Pretendard-SemiBold.ttf": (PRETENDARD, "5e1c548732af70873103066c16e1369b9a8a871f0b38c321a1d5bc73e43cea2d"),
+    "D2Coding-Regular.ttf": (D2CODING, "9fd172f9433617ec29f71e1762a2904ea1cf04be957e430fa4559e54a9f382f1"),
 }
 TEXT = sorted(
     list(range(0x20, 0x7F)) + list(range(0xA0, 0x180)) + list(range(0x2010, 0x2028))
@@ -44,9 +54,10 @@ TEXT = sorted(
     + list(range(0x3131, 0x3164)) + [0x318D] + list(range(0xAC00, 0xD7A4))
 )
 OUTPUTS = {
-    "littleos-sans-regular.bin": ("Regular", TEXT),
-    "littleos-sans-semibold.bin": ("SemiBold", TEXT),
-    "littleos-sans-clock.bin": ("Light", [ord(c) for c in " 0123456789:"]),
+    "littleos-sans-regular.bin": ("Pretendard-Regular.ttf", TEXT),
+    "littleos-sans-semibold.bin": ("Pretendard-SemiBold.ttf", TEXT),
+    "littleos-sans-clock.bin": ("Pretendard-Light.ttf", [ord(c) for c in " 0123456789:"]),
+    "littleos-mono.bin": ("D2Coding-Regular.ttf", TEXT),
 }
 EM = 1024
 
@@ -75,6 +86,8 @@ class Bits:
 
 def kerning(font, wanted):
     """Horizontal pair kerning between the wanted glyph names."""
+    if "GPOS" not in font:
+        return {}
     table, pairs = font["GPOS"].table, {}
     used = {i for f in table.FeatureList.FeatureRecord if f.FeatureTag == "kern" for i in f.Feature.LookupListIndex}
     for index in sorted(used):
@@ -107,7 +120,7 @@ def convert(path, points):
     font = TTFont(path)
     glyf, cmap, metrics = font["glyf"], font.getBestCmap(), font["hmtx"]
     upem = font["head"].unitsPerEm
-    scale = lambda v: (v * EM * 2 + upem) // (upem * 2)
+    scale = lambda v: (round(v) * EM * 2 + upem) // (upem * 2)
     codes = [c for c in points if c in cmap]
     ranges = []
     for glyph, code in enumerate(codes):
@@ -160,17 +173,17 @@ def main():
         raise SystemExit(__doc__)
     folder, check = pathlib.Path(sys.argv[1]), bool(sys.argv[2:])
     folder.mkdir(parents=True, exist_ok=True)
-    for weight, expected in SOURCES.items():
-        path = folder / f"Pretendard-{weight}.ttf"
+    for name, (base, expected) in SOURCES.items():
+        path = folder / name
         if not path.exists():
-            with urllib.request.urlopen(BASE + path.name) as reply:
+            with urllib.request.urlopen(base + name) as reply:
                 path.write_bytes(reply.read())
         actual = hashlib.sha256(path.read_bytes()).hexdigest()
         if actual != expected:
             sys.exit(f"{path}: checksum {actual}, expected {expected}")
     here = pathlib.Path(__file__).resolve().parent
-    for name, (weight, points) in OUTPUTS.items():
-        data = convert(folder / f"Pretendard-{weight}.ttf", points)
+    for name, (source, points) in OUTPUTS.items():
+        data = convert(folder / source, points)
         if check:
             if (here / name).read_bytes() != data:
                 sys.exit(f"{name} differs from its source")

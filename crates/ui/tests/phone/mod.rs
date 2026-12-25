@@ -26,6 +26,11 @@ pub struct Down {
     pub location: bool,
 }
 
+thread_local! {
+    /// What new phones start with, so that one test can repeat others.
+    pub static THEME: std::cell::Cell<Theme> = const { std::cell::Cell::new(Theme::Light) };
+}
+
 /// Services as the interface sees them.
 pub struct Services {
     pub settings: Settings,
@@ -58,7 +63,7 @@ impl Services {
             settings: Settings {
                 language: Language::English,
                 large_text: true,
-                theme: Theme::Light,
+                theme: THEME.get(),
                 clock_24h: true,
                 utc_offset_minutes: 0,
             },

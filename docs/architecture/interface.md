@@ -74,24 +74,32 @@ Names as returned by `App::describe`, which tests can use together with the word
 | `pick-contact`, `type-number` | Whom to write to |
 | `contacts`, `person`, `edit-contact` | List; call, message, edit, delete; form |
 | `confirm` | Question with the harmless answer in focus |
-| `settings`, `time-zone` | Language, text size, light or dark, 24-hour clock, UTC offset, sharing |
+| `settings`, `appearance`, `time-zone` | Language, text size, Light, Dark or Terminal, 24-hour clock, UTC offset, sharing |
 | `location`, `recipients` | Explanation, people, interval, start, send now, stop |
 | `dialing`, `ringing`, `incoming`, `active`, `ended`, `call-failed` | Call screens |
 | `lock`, `off` | Clock, counts and the two hold buttons; black |
 
 A sender or caller that `check::number` refuses is shown by its own name, or "Unknown" if empty. It offers no reply, call or saving, and says why.
 
-While sharing is on, "Sharing location" is in the status bar of every lit screen.
+While sharing is on, "Sharing location" is in the status bar of every lit screen, shortened to "Sharing" if a 12-hour clock or large counts leave no room.
+
+Unread texts and missed calls are counted beside the signal bars on every screen. Home and the lock screen say them in words instead. Nothing pops up or moves.
 
 ## Look
 
-480 x 800, two text sizes (large by default: 31 px body), light and dark. The focus is solid ink with paper text, or a heavy outline around coloured buttons and fields. Colour appears only for calling, ending, deleting and failure. Tests compute at least 7:1 contrast (WCAG 2.2 formula) for all text, check that everything touchable is at least 64 px each way, and check that fixed wording fits in both languages and sizes.
+480 x 800, two text sizes (large by default: 31 px body, 32 in Terminal) and three appearances. In Light and Dark the focus is solid ink with paper text, or a heavy outline around coloured buttons and fields. Colour appears only for calling, ending, deleting and failure. Tests compute at least 7:1 contrast (WCAG 2.2 formula) for all text in every appearance, check that everything touchable is at least 64 px each way, and check that fixed wording fits in both languages and sizes.
+
+Terminal looks like a character terminal: green on near-black, one letter per cell and Hangul in two, square outlines, focus in inverse video, a block cursor, titles written as paths and words in brackets for buttons. Amber marks what wants attention and red what ends, deletes or failed. Actions and errors keep their ordinary words, and there is no fake output or animation. Its signs are `*` unread, `<!` missed, `->` outgoing, `<-` incoming, `<x` declined, `@` location, `x` delete and `[x]` chosen.
+
+The appearance is data in `theme.rs` plus a few drawing functions in `screens.rs`. There is one layout for all three, so keys, focus order and touch areas are the same, and the flow tests run again in Terminal.
 
 ## Font
 
 LittleOS Sans is generated from Pretendard 1.3.9 (commit `5c41199ea0024a9e0b2cb31735265056e5472d76`) under the SIL Open Font License 1.1. `crates/ui/font/convert.py` pins the source checksums and rebuilds the data; `OFL.txt` is the licence. The derived font does not use the reserved name.
 
-Outlines are stored rather than pictures, so every size comes from the same data: regular and semibold with all 11,172 syllables, and light digits for the clock. The total is 3.04 MB of read-only data. Glyphs are filled with integer arithmetic only and kept in a cache of about 768 KiB. A character the font lacks is drawn as an open box.
+LittleOS Mono, for Terminal, comes the same way from NAVER's D2 Coding 1.4.0 (commit `48d294137e3b65158deef2f5846d2e335e43f92f`) under the same licence, in `OFL-mono.txt`. Bold is the regular weight drawn twice.
+
+Outlines are stored rather than pictures, so every size comes from the same data: regular and semibold with all 11,172 syllables, and light digits for the clock. Sans takes 3.04 MB and Mono 1.70 MB of read-only data. Glyphs are filled with integer arithmetic only and kept in a cache of about 768 KiB. A character the font lacks is drawn as an open box.
 
 ## Looking at it
 

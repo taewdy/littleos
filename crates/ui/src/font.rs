@@ -13,6 +13,10 @@ pub enum Face {
     Bold,
     /// Digits, colon and space only, drawn light for very large sizes.
     Clock,
+    /// Letters one cell wide and Hangul exactly two. A cell is half the size.
+    Mono,
+    /// The same, struck twice a little apart as terminals do.
+    MonoBold,
 }
 
 const EM: i32 = 1024;
@@ -24,7 +28,12 @@ impl Face {
             Face::Regular => include_bytes!("../font/littleos-sans-regular.bin"),
             Face::Bold => include_bytes!("../font/littleos-sans-semibold.bin"),
             Face::Clock => include_bytes!("../font/littleos-sans-clock.bin"),
+            Face::Mono | Face::MonoBold => include_bytes!("../font/littleos-mono.bin"),
         }
+    }
+
+    fn is_mono(self) -> bool {
+        matches!(self, Face::Mono | Face::MonoBold)
     }
 
     fn u16(self, at: usize) -> Option<u16> {
@@ -105,7 +114,8 @@ impl Face {
 
     fn advance(self, glyph: Option<u16>) -> i32 {
         let Some(glyph) = glyph else {
-            return EM * 5 / 8;
+            // Mostly emoji, which take two cells.
+            return if self.is_mono() { EM } else { EM * 5 / 8 };
         };
         // The first 11 bits, without the bit reader: layout asks very often.
         let at = self.bits(glyph).at / 8;
@@ -336,7 +346,12 @@ impl Cache {
         let em = size as u16;
         match glyph {
             Some(g) => self.get(Key::Glyph(face, em, g, quarter), || {
-                face.outline(g, size, i32::from(quarter) * ONE / 4).fill()
+                let mask = face.outline(g, size, i32::from(quarter) * ONE / 4).fill();
+                if face == Face::MonoBold {
+                    mask.struck_twice((size / 20).max(1))
+                } else {
+                    mask
+                }
             }),
             None => self.get(Key::Missing(em), || missing(size)),
         }
@@ -370,7 +385,7 @@ mod tests {
 
     #[test]
     fn every_modern_syllable_and_latin_letter_has_ink() {
-        for face in [Face::Regular, Face::Bold] {
+        for face in [Face::Regular, Face::Bold, Face::Mono] {
             let letters = ('!'..='~').chain('¡'..='ſ').chain('ㄱ'..='ㅣ');
             // The font has no soft hyphen and no deprecated U+0149.
             for ch in letters
@@ -385,6 +400,25 @@ mod tests {
         }
         for ch in "0123456789:".chars() {
             assert!(Face::Clock.glyph(ch).is_some());
+        }
+    }
+
+    #[test]
+    fn mono_text_keeps_to_its_cells() {
+        for size in [20, 24, 32, 44] {
+            let cell = size / 2;
+            for ch in (' '..='~')
+                .chain('¡'..='ſ')
+                .chain('가'..='힣')
+                .chain('ㄱ'..='ㅣ')
+            {
+                let cells = 1 + i32::from(ch >= 'ㄱ');
+                if Face::Mono.glyph(ch).is_some() {
+                    let text = String::from(ch);
+                    assert_eq!(width(Face::Mono, size, &text), cells * cell, "{ch}");
+                }
+            }
+            assert_eq!(width(Face::MonoBold, size, "ab 가각…"), 8 * cell);
         }
     }
 

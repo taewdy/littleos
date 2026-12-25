@@ -129,9 +129,11 @@ strings! {
     TextSize: "Text size", "글자 크기";
     Large: "Large", "크게";
     Normal: "Normal", "보통";
-    Appearance: "Appearance", "화면 색";
+    Appearance: "Appearance", "화면 모양";
     Light: "Light", "밝게";
     Dark: "Dark", "어둡게";
+    Terminal: "Terminal", "터미널";
+    InUse: "In use", "사용 중";
     Clock24: "24-hour clock", "24시간제";
     On: "On", "켬";
     Off: "Off", "끔";
@@ -142,6 +144,9 @@ strings! {
 
     SharingShort: "Sharing location", "위치 공유 중";
     SharingUnsure: "Sharing unknown", "공유 확인 불가";
+    // For a full status bar.
+    SharingBrief: "Sharing", "공유 중";
+    SharingUnsureBrief: "Sharing?", "공유?";
     People: "People", "받는 사람";
     Nobody: "Nobody", "없음";
     HowOften: "How often", "보내는 간격";
@@ -275,6 +280,16 @@ pub fn sharing_help(language: Language) -> &'static str {
         Language::Korean => {
             "선택한 사람에게 내 위치를 문자로 보냅니다. 시작하면 바로 한 번 보냅니다. 문자마다 일반 요금이 들 수 있습니다."
         }
+    }
+}
+
+/// Names as they are said in a sentence.
+pub fn list(names: &[&str], language: Language) -> String {
+    match (language, names) {
+        (Language::English, [most @ .., last]) if !most.is_empty() => {
+            format!("{} and {last}", most.join(", "))
+        }
+        _ => names.join(", "),
     }
 }
 

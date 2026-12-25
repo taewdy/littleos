@@ -17,6 +17,27 @@ pub struct Mask {
     pub alpha: Vec<u8>,
 }
 
+impl Mask {
+    /// The mask laid over itself `by` pixels to the right, which looks bolder.
+    pub fn struck_twice(mut self, by: i32) -> Mask {
+        let (old, new) = (self.w as usize, (self.w + by) as usize);
+        let mut alpha = alloc::vec![0; new * self.h as usize];
+        if old > 0 {
+            for (to, from) in alpha
+                .chunks_exact_mut(new)
+                .zip(self.alpha.chunks_exact(old))
+            {
+                to[..old].copy_from_slice(from);
+                for (to, from) in to[by as usize..].iter_mut().zip(from) {
+                    *to = (*to).max(*from);
+                }
+            }
+        }
+        (self.w, self.alpha) = (new as i32, alpha);
+        self
+    }
+}
+
 /// Closed contours, y down, in 1/256 pixel. Overlapping contours of the same
 /// direction merge.
 #[derive(Default)]
@@ -176,6 +197,15 @@ mod tests {
             let sum: i64 = polygon(&points).alpha.iter().map(|a| i64::from(*a)).sum();
             assert!((sum - area * 256).abs() < area * 4, "{sum} for {area}");
         }
+    }
+
+    #[test]
+    fn a_second_strike_only_adds_ink_to_the_right() {
+        let once = polygon(&[(0, 0), (512, 0), (512, 256), (0, 256)]);
+        let twice = once.clone().struck_twice(2);
+        assert_eq!((twice.left, twice.h, twice.w), (0, once.h, once.w + 2));
+        assert_eq!(twice.alpha[..5], [255, 255, 255, 255, 0]);
+        assert_eq!(Mask::default().struck_twice(1).alpha, []);
     }
 
     #[test]

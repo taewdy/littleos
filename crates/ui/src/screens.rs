@@ -19,7 +19,7 @@ use crate::link::{Purpose, SECOND, Topic};
 use crate::number;
 use crate::scene::{Op, Shape};
 use crate::strings::{self, S};
-use crate::theme::{Color, MARGIN, Metrics, SOFT, STATUS, TOUCH, Theme, metrics, theme};
+use crate::theme::{Color, Metrics, SOFT, STATUS, TOUCH, Theme, metrics, theme};
 use crate::time;
 
 /// Something that can be pressed.
@@ -57,8 +57,6 @@ const RADIUS: i32 = 18;
 const INSET: i32 = 12;
 const HEADER: i32 = 80;
 const PAD_KEY: i32 = 66;
-/// Keeps the hint of an empty field clear of the caret.
-const CARET_GAP: i32 = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Style {
@@ -91,10 +89,11 @@ struct Ui<'a> {
 pub fn build(app: &App, focus: Option<&Act>, scroll: i32) -> View {
     let settings = app.settings();
     let bounds = Rect::new(0, 0, app.width, app.height);
+    let look = theme(settings.theme);
     let mut ui = Ui {
         app,
-        t: theme(settings.theme),
-        m: metrics(settings.large_text),
+        t: look,
+        m: metrics(look, settings.large_text),
         lang: settings.language,
         focus,
         scroll,
@@ -123,7 +122,81 @@ impl<'a> Ui<'a> {
     }
 
     fn icon(&mut self, icon: Icon, x: i32, y: i32, size: i32, color: Color) {
-        self.op(Rect::new(x, y, size, size), color, Shape::Icon(icon));
+        if !self.t.terminal {
+            return self.op(Rect::new(x, y, size, size), color, Shape::Icon(icon));
+        }
+        let (face, em) = (self.t.bold, self.m.small);
+        let text = sign(icon).unwrap_or("*");
+        let x = x + (size - width(face, em, text)) / 2;
+        let y = y + (size - face.line_height(em)) / 2;
+        self.raw_text(x, y, face, em, color, text.into());
+    }
+
+    /// Room for the cursor before the hint of an empty field.
+    fn hint_gap(&self, size: i32) -> i32 {
+        if self.t.terminal { size / 2 } else { 8 }
+    }
+
+    /// The cursor at `x` on a line of text, in front of the character `under`.
+    fn cursor(&mut self, x: i32, y: i32, size: i32, under: Option<char>) {
+        let (face, line) = (self.t.regular, self.t.regular.line_height(size));
+        if !self.t.terminal {
+            return self.op(Rect::new(x, y + 2, 3, line - 4), self.t.ink, Shape::Fill);
+        }
+        let under = under.filter(|c| *c != '\n').unwrap_or(' ');
+        let text = String::from(under);
+        let area = Rect::new(x, y, width(face, size, &text), line);
+        self.op(area, self.t.ink, Shape::Fill);
+        self.raw_text(x, y, face, size, self.t.paper, text);
+    }
+
+    /// Large digits. Returns their width and the distance down to their base.
+    fn digits(&mut self, x: i32, y: i32, size: i32, text: String) -> (i32, i32) {
+        self.view.said.push(text.clone());
+        if !self.t.terminal {
+            let (w, h) = (width(self.t.clock, size, &text), self.t.clock.ascent(size));
+            // Line the first digit's stem up with the text below it.
+            let area = Rect::new(x - size / 18, y, w + size, self.t.clock.line_height(size));
+            let shape = Shape::Text {
+                text,
+                face: self.t.clock,
+                size,
+                tabular: true,
+            };
+            self.op(area, self.t.ink, shape);
+            return (w, h);
+        }
+        // Built from character cells, five rows high.
+        let unit = size / 7;
+        let mut left = x;
+        for ch in text.chars() {
+            let rows = blocks(ch);
+            let wide = if ch == ':' { 1 } else { 3 };
+            for (row, bits) in (0..).zip(rows) {
+                let mut col = 0;
+                while col < wide {
+                    let run = (col..wide)
+                        .take_while(|c| bits >> (wide - 1 - c) & 1 == 1)
+                        .count() as i32;
+                    if run > 0 {
+                        let area = Rect::new(left + col * unit, y + row * unit, run * unit, unit);
+                        self.op(area, self.t.ink, Shape::Fill);
+                    }
+                    col += run + 1;
+                }
+            }
+            left += (wide + 1) * unit;
+        }
+        (left - unit - x, 5 * unit)
+    }
+
+    fn digits_width(&self, size: i32, text: &str) -> i32 {
+        if self.t.terminal {
+            let cells: i32 = text.chars().map(|c| if c == ':' { 2 } else { 4 }).sum();
+            (cells - 1) * (size / 7)
+        } else {
+            width(self.t.clock, size, text)
+        }
     }
 
     fn raw_text(&mut self, x: i32, y: i32, face: Face, size: i32, color: Color, text: String) {
@@ -239,50 +312,71 @@ impl<'a> Ui<'a> {
     // Shared parts
 
     fn status_bar(&mut self, with_time: bool) {
-        let (t, size) = (self.t, self.m.small.min(23));
-        let y = (STATUS - Face::Regular.line_height(size)) / 2 + 2;
+        let (t, size) = (self.t, self.m.status);
+        let y = (STATUS - self.t.regular.line_height(size)) / 2 + 2;
         let trouble = self.app.trouble();
         let bars = self.app.network.map_or(0, |n| n.bars.min(4)) as i32;
-        for i in 0..4 {
+        let mut left = self.m.margin + 44;
+        if t.terminal {
+            let lit = if trouble.is_none() { bars as usize } else { 0 };
+            let text = format!("[{}{}]", "▮".repeat(lit), "▯".repeat(4 - lit));
+            let w = width(t.bold, size, &text);
+            self.raw_text(self.m.margin, y, t.bold, size, t.ink, text);
+            left = self.m.margin + w + size / 2;
+        }
+        for i in (0..4).filter(|_| !t.terminal) {
             let h = 7 + i * 5;
             let lit = trouble.is_none() && i < bars;
-            let area = Rect::new(MARGIN + i * 8, STATUS - 11 - h, 5, h);
-            self.op(
-                area,
-                if lit { t.ink } else { t.line },
-                Shape::Round { radius: 2 },
-            );
+            let area = Rect::new(self.m.margin + i * 8, STATUS - 11 - h, 5, h);
+            self.op(area, if lit { t.ink } else { t.line }, self.t.round(2));
         }
-        let mut right = self.app.width - MARGIN;
+        let mut right = self.app.width - self.m.margin;
         if with_time {
+            // Home and the lock screen say this in words instead.
+            left = self.marks(left - if t.terminal { 0 } else { 8 }, y);
             let now = time::clock_line(self.app.local_now(), &self.app.settings());
-            let w = width(Face::Bold, size, &now);
+            let w = width(self.t.bold, size, &now);
             self.text(
                 (right - w, y, w),
                 Align::Left,
-                (Face::Bold, size),
+                (self.t.bold, size),
                 t.ink,
                 &now,
             );
-            right -= w + 16;
+            right -= w + if t.terminal { size / 2 } else { 14 };
         }
         // Being located is never silent: this shows on every screen.
         let sharing = match (&self.app.sharing, self.app.sharing_unsure()) {
-            (_, true) => Some(S::SharingUnsure),
-            (Some(s), _) if s.enabled => Some(S::SharingShort),
+            (_, true) => Some([S::SharingUnsure, S::SharingUnsureBrief]),
+            (Some(s), _) if s.enabled => Some([S::SharingShort, S::SharingBrief]),
             _ => None,
         };
-        let left = MARGIN + 44;
-        if let Some(s) = sharing {
-            let text = self.s(s);
-            let w = width(Face::Bold, size, text);
-            let wide = Rect::new(right - w - 34, 6, w + 44, STATUS - 10);
-            self.op(wide, t.card, Shape::Round { radius: 12 });
-            self.icon(Icon::Pin, wide.x + 7, wide.y + 7, 20, t.ink);
+        let sharing = sharing.map(|[full, brief]| {
+            let frame = if t.terminal { 2 * size } else { 40 };
+            let fits = width(t.bold, size, self.s(full)) + frame <= right - left;
+            if fits { full } else { brief }
+        });
+        if let Some(s) = sharing.filter(|_| t.terminal) {
+            let text = format!("[@ {}]", self.s(s));
+            let w = width(t.bold, size, &text);
             self.label(
-                (wide.x + 32, y, w),
+                (right - w, y, w),
                 Align::Left,
-                (Face::Bold, size),
+                (t.bold, size),
+                t.attention,
+                &text,
+            );
+            right -= w + size / 2;
+        } else if let Some(s) = sharing {
+            let text = self.s(s);
+            let w = width(self.t.bold, size, text);
+            let wide = Rect::new(right + 4 - w - 38, 6, w + 38, STATUS - 10);
+            self.op(wide, t.card, self.t.round(12));
+            self.icon(Icon::Pin, wide.x + 6, wide.y + 7, 20, t.ink);
+            self.label(
+                (wide.x + 28, y, w),
+                Align::Left,
+                (self.t.bold, size),
                 t.ink,
                 text,
             );
@@ -291,11 +385,11 @@ impl<'a> Ui<'a> {
         if let Some(s) = trouble {
             let text = self.s(s);
             // Sharing matters more when both cannot fit; the dialler repeats this.
-            if width(Face::Regular, size, text) <= right - left {
+            if width(self.t.regular, size, text) <= right - left {
                 self.label(
                     (left, y, right - left),
                     Align::Left,
-                    (Face::Regular, size),
+                    (self.t.regular, size),
                     t.ink,
                     text,
                 );
@@ -303,17 +397,96 @@ impl<'a> Ui<'a> {
         }
     }
 
+    /// Unread texts and missed calls. Returns where the next thing may start.
+    fn marks(&mut self, mut x: i32, y: i32) -> i32 {
+        let (t, size) = (self.t, self.m.status);
+        let (unread, missed) = self.app.counts.unwrap_or_default();
+        let marks = [
+            (
+                unread,
+                Icon::Message,
+                "*",
+                strings::unread(unread, self.lang),
+            ),
+            (
+                missed,
+                Icon::Missed,
+                "<!",
+                strings::missed(missed, self.lang),
+            ),
+        ];
+        for (count, icon, sign, words) in marks.into_iter().filter(|m| m.0 > 0) {
+            self.view.said.push(words);
+            let count = if count > 99 {
+                "99+".into()
+            } else {
+                format!("{count}")
+            };
+            let (text, color) = if t.terminal {
+                (format!("{sign}{count}"), t.attention)
+            } else {
+                self.icon(icon, x, (STATUS - 21) / 2 + 1, 21, t.ink);
+                x += 23;
+                (count, t.ink)
+            };
+            let w = width(t.bold, size, &text);
+            self.raw_text(x, y, t.bold, size, color, text);
+            x += w + if t.terminal { size / 2 } else { 7 };
+        }
+        x
+    }
+
+    /// Title of a screen, on a terminal in the form of a path.
     fn header(&mut self, title: &str) {
+        if self.t.terminal {
+            let path: String = title
+                .chars()
+                .map(|c| {
+                    if c == ' ' {
+                        '-'
+                    } else {
+                        c.to_ascii_lowercase()
+                    }
+                })
+                .collect();
+            self.view.said.push(title.into());
+            return self.heading(&path);
+        }
+        self.heading(title);
+    }
+
+    /// Draws `~/` if this is a terminal and returns the width it took.
+    fn home_path(&mut self, y: i32, color: Color) -> i32 {
+        if !self.t.terminal {
+            return 0;
+        }
+        let (face, size) = (self.t.bold, self.m.title);
+        self.raw_text(self.m.margin, y, face, size, color, "~/".into());
+        size
+    }
+
+    /// A title that is somebody's name, so its spelling is kept.
+    fn heading(&mut self, title: &str) {
         let size = self.m.title;
-        let y = STATUS + (HEADER - Face::Bold.line_height(size)) / 2;
-        let w = self.app.width - 2 * MARGIN;
+        let y = STATUS + (HEADER - self.t.bold.line_height(size)) / 2;
+        let used = self.home_path(y, self.t.soft);
+        let w = self.app.width - 2 * self.m.margin - used;
         self.text(
-            (MARGIN, y, w),
+            (self.m.margin + used, y, w),
             Align::Left,
-            (Face::Bold, size),
+            (self.t.bold, size),
             self.t.ink,
             title,
         );
+    }
+
+    /// How something that can be pressed is written.
+    fn bracketed<'t>(&self, text: &'t str) -> Cow<'t, str> {
+        if self.t.terminal && !text.is_empty() {
+            format!("[{text}]").into()
+        } else {
+            text.into()
+        }
     }
 
     fn soft_bar(&mut self, left: Option<(&str, Act)>, right: Option<(&str, Act)>) {
@@ -322,11 +495,16 @@ impl<'a> Ui<'a> {
         self.op(Rect::new(0, top, w, 1), self.t.line, Shape::Fill);
         let half = w / 2;
         let size = self.m.body;
-        let y = top + (SOFT - Face::Bold.line_height(size)) / 2;
+        let y = top + (SOFT - self.t.bold.line_height(size)) / 2;
         for (part, x, align) in [(&left, 0, Align::Left), (&right, half, Align::Right)] {
             if let Some((text, act)) = part {
-                let inner = (x + if x == 0 { MARGIN } else { 0 }, y, half - MARGIN);
-                self.label(inner, align, (Face::Bold, size), self.t.ink, text);
+                let inner = (
+                    x + if x == 0 { self.m.margin } else { 0 },
+                    y,
+                    half - self.m.margin,
+                );
+                let shown = self.bracketed(text);
+                self.label(inner, align, (self.t.bold, size), self.t.ink, &shown);
                 self.item(act.clone(), Rect::new(x, top, half, SOFT), text, false);
             }
         }
@@ -337,21 +515,32 @@ impl<'a> Ui<'a> {
     fn begin(&mut self, top: i32, mut bottom: i32) {
         if let Some(notice) = &self.app.notice {
             let size = self.m.small;
-            let w = self.app.width - 2 * MARGIN - 44;
-            let lines = wrap(Face::Bold, size, &notice.text, w).len() as i32;
-            let h = lines * (Face::Bold.line_height(size) + size / 8) + 28;
+            let w = self.app.width - 2 * self.m.margin - 44;
+            let lines = wrap(self.t.bold, size, &notice.text, w).len() as i32;
+            let h = lines * (self.t.bold.line_height(size) + size / 8) + 28;
             let area = Rect::new(INSET, bottom - h - 6, self.app.width - 2 * INSET, h);
             let (ground, ink, icon) = if notice.bad {
                 (self.t.red, self.t.on_red, Icon::Failed)
             } else {
                 (self.t.card, self.t.ink, Icon::Check)
             };
-            self.op(area, ground, Shape::Round { radius: RADIUS });
+            let ink = if !self.t.terminal {
+                self.op(area, ground, self.t.round(RADIUS));
+                ink
+            } else {
+                let color = if notice.bad {
+                    self.t.alarm
+                } else {
+                    self.t.attention
+                };
+                self.op(area, color, self.t.ring(0, 2));
+                color
+            };
             self.icon(icon, area.x + 16, area.y + (h - 28) / 2, 28, ink);
             self.para(
                 (area.x + 58, area.y + 15, w),
                 Align::Left,
-                (Face::Bold, size),
+                (self.t.bold, size),
                 ink,
                 &notice.text,
             );
@@ -378,7 +567,7 @@ impl<'a> Ui<'a> {
             let room = (self.view.content - window.h).max(1);
             let at = (track - long) * self.scroll.clamp(0, room) / room;
             let bar = Rect::new(self.app.width - 7, window.y + 8 + at, 4, long);
-            self.op(bar, self.t.soft, Shape::Round { radius: 2 });
+            self.op(bar, self.t.soft, self.t.round(2));
         }
     }
 
@@ -393,13 +582,24 @@ impl<'a> Ui<'a> {
 
     /// A full-width entry with up to two lines and something on the right.
     fn row(&mut self, act: Act, icon: Option<(Icon, bool)>, title: &str, under: &str, right: &str) {
-        let (title_font, small) = ((Face::Bold, self.m.body), (Face::Regular, self.m.small));
+        self.row_with(act, icon, title, under, (right, self.t.soft));
+    }
+
+    fn row_with(
+        &mut self,
+        act: Act,
+        icon: Option<(Icon, bool)>,
+        title: &str,
+        under: &str,
+        (right, right_color): (&str, Color),
+    ) {
+        let (title_font, small) = ((self.t.bold, self.m.body), (self.t.regular, self.m.small));
         let two = !under.is_empty();
-        let tall = Face::Bold.line_height(self.m.body);
+        let tall = self.t.bold.line_height(self.m.body);
         let height = if two {
             self.m
                 .row
-                .max(tall + Face::Regular.line_height(self.m.small) + 24)
+                .max(tall + self.t.regular.line_height(self.m.small) + 24)
         } else {
             self.m.row
         };
@@ -412,10 +612,15 @@ impl<'a> Ui<'a> {
             return;
         }
         if on {
-            let shape = Shape::Round { radius: RADIUS };
+            let shape = self.t.round(RADIUS);
             self.op(rect.inset(1), self.t.focus, shape);
         } else if rect.bottom() + 16 < self.clip.bottom() {
-            let line = Rect::new(MARGIN, rect.bottom() - 1, self.app.width - 2 * MARGIN, 1);
+            let line = Rect::new(
+                self.m.margin,
+                rect.bottom() - 1,
+                self.app.width - 2 * self.m.margin,
+                1,
+            );
             self.op(line, self.t.line, Shape::Fill);
         }
         if !on
@@ -423,10 +628,23 @@ impl<'a> Ui<'a> {
                 .app
                 .pressed(&self.view.items[self.view.items.len() - 1].act)
         {
-            self.op(rect.inset(1), self.t.card, Shape::Round { radius: RADIUS });
+            self.op(rect.inset(1), self.t.card, self.t.round(RADIUS));
         }
-        let mut x = MARGIN;
-        if let Some((icon, alarm)) = icon {
+        let mut x = self.m.margin;
+        if self.t.terminal {
+            let (face, size) = (self.t.bold, self.m.body);
+            let mark = icon.and_then(|(icon, alarm)| Some((sign(icon)?, alarm)));
+            let (mark, alarm) = mark.unwrap_or((if on { ">" } else { "" }, false));
+            let color = match (alarm, on) {
+                (_, true) => ink,
+                (true, _) => self.t.alarm,
+                (false, _) if mark == "*" => self.t.attention,
+                (false, _) => self.t.soft,
+            };
+            let y = rect.y + (height - face.line_height(size)) / 2;
+            self.raw_text(x, y, face, size, color, mark.into());
+            x += mark.chars().count().max(2) as i32 * size / 2 + size / 2;
+        } else if let Some((icon, alarm)) = icon {
             let size = self.m.body + 3;
             let color = match (alarm, on) {
                 (false, _) => ink,
@@ -436,23 +654,23 @@ impl<'a> Ui<'a> {
             self.icon(icon, x, rect.y + (height - size) / 2, size, color);
             x += size + 18;
         }
-        let end = self.app.width - MARGIN;
-        let used = width(Face::Regular, self.m.small, right).min((end - x) / 2);
+        let end = self.app.width - self.m.margin;
+        let used = width(self.t.regular, self.m.small, right).min((end - x) / 2);
         let room = end - x - if used > 0 { used + 14 } else { 0 };
         let block = if two {
-            tall + Face::Regular.line_height(self.m.small)
+            tall + self.t.regular.line_height(self.m.small)
         } else {
             tall
         };
         let y = rect.y + (height - block) / 2;
         self.text((x, y, room), Align::Left, title_font, ink, title);
         if used > 0 {
-            let nudge = Face::Bold.ascent(self.m.body) - Face::Regular.ascent(self.m.small);
+            let nudge = self.t.bold.ascent(self.m.body) - self.t.regular.ascent(self.m.small);
             self.text(
                 (end - used, y + nudge, used),
                 Align::Right,
                 small,
-                soft,
+                if on { soft } else { right_color },
                 right,
             );
         }
@@ -470,29 +688,65 @@ impl<'a> Ui<'a> {
             Style::Plain if self.app.pressed(&act) => (self.t.line, self.t.ink),
             Style::Plain => (self.t.card, self.t.ink),
         };
+        if self.t.terminal {
+            return self.text_button(act, rect, text, ground, ink);
+        }
         if on && style != Style::Plain {
             // Coloured buttons keep their meaning and gain a heavy outline.
-            let shape = Shape::Ring {
-                radius: RADIUS + 6,
-                width: 4,
-            };
+            let shape = self.t.ring(RADIUS + 6, 4);
             self.op(rect, self.t.focus, shape);
         }
-        self.op(rect.inset(7), ground, Shape::Round { radius: RADIUS });
+        self.op(rect.inset(7), ground, self.t.round(RADIUS));
         let size = self.m.body;
         let mark = if icon.is_some() { size + 14 } else { 0 };
-        let w = width(Face::Bold, size, text);
+        let w = width(self.t.bold, size, text);
         let x = rect.x + (rect.w - w - mark) / 2;
         if let Some(icon) = icon {
             self.icon(icon, x, rect.y + (rect.h - size - 2) / 2, size + 2, ink);
         }
-        let y = rect.y + (rect.h - Face::Bold.line_height(size)) / 2;
+        let y = rect.y + (rect.h - self.t.bold.line_height(size)) / 2;
         self.label(
             (x + mark, y, rect.right() - 12 - x - mark),
             Align::Left,
-            (Face::Bold, size),
+            (self.t.bold, size),
             ink,
             text,
+        );
+        self.item(act, rect, text, true);
+    }
+
+    /// A terminal's button: a word in brackets, in inverse video on focus.
+    fn text_button(&mut self, act: Act, rect: Rect, text: &str, color: Color, on_color: Color) {
+        let (on, pressed) = (self.focused(&act), self.app.pressed(&act));
+        let colored = color != self.t.card && color != self.t.line;
+        let ink = match (on, colored) {
+            (true, _) => on_color,
+            (false, true) => color,
+            (false, false) => self.t.ink,
+        };
+        let inner = rect.inset(7);
+        if on {
+            self.op(inner, color, Shape::Fill);
+            self.op(rect.inset(2), self.t.focus, self.t.ring(0, 2));
+        } else {
+            if pressed {
+                self.op(inner, self.t.card, Shape::Fill);
+            }
+            self.op(inner, self.t.line, self.t.ring(0, 1));
+        }
+        let shown: Cow<str> = if text.is_empty() {
+            "".into()
+        } else {
+            format!("[ {text} ]").into()
+        };
+        let font = (self.t.bold, self.m.body);
+        let y = rect.y + (rect.h - font.0.line_height(font.1)) / 2;
+        self.label(
+            (rect.x + 8, y, rect.w - 16),
+            Align::Centre,
+            font,
+            ink,
+            &shown,
         );
         self.item(act, rect, text, true);
     }
@@ -500,7 +754,12 @@ impl<'a> Ui<'a> {
     /// A button across the content area.
     fn wide_button(&mut self, act: Act, icon: Option<Icon>, text: &str, style: Style) {
         let h = self.m.row.min(84);
-        let rect = Rect::new(MARGIN - 7, self.y, self.app.width - 2 * MARGIN + 14, h);
+        let rect = Rect::new(
+            self.m.margin - 7,
+            self.y,
+            self.app.width - 2 * self.m.margin + 14,
+            h,
+        );
         self.y += h;
         if self.visible(rect) {
             self.button(act, rect, icon, text, style);
@@ -511,11 +770,15 @@ impl<'a> Ui<'a> {
 
     fn say(&mut self, bold: bool, color: Color, text: &str) {
         let font = if bold {
-            (Face::Bold, self.m.body)
+            (self.t.bold, self.m.body)
         } else {
-            (Face::Regular, self.m.body)
+            (self.t.regular, self.m.body)
         };
-        let area = (MARGIN, self.y + 8, self.app.width - 2 * MARGIN);
+        let area = (
+            self.m.margin,
+            self.y + 8,
+            self.app.width - 2 * self.m.margin,
+        );
         self.y += self.para(area, Align::Left, font, color, text) + 16;
     }
 
@@ -551,20 +814,23 @@ impl<'a> Ui<'a> {
     ) {
         let on = self.focused(&act);
         self.item(act, rect, hint, true);
-        self.op(rect, self.t.card, Shape::Round { radius: RADIUS });
-        let ring = Shape::Ring {
-            radius: RADIUS,
-            width: if on { 4 } else { 1 },
-        };
+        if !self.t.terminal {
+            self.op(rect, self.t.card, self.t.round(RADIUS));
+        }
+        let ring = self.t.ring(RADIUS, if on { 4 } else { 1 });
         self.op(rect, if on { self.t.focus } else { self.t.soft }, ring);
-        let (x, w) = (rect.x + 18, rect.w - 36);
-        let face = Face::Regular;
+        let (x, w) = (rect.x + self.m.pad, rect.w - 2 * self.m.pad);
+        let face = self.t.regular;
         let line = face.line_height(size);
         let shown = ((rect.h - 26) / line).max(1);
         let inset = (rect.h - shown * line) / 2;
         if editor.is_empty() {
             self.text(
-                (x + CARET_GAP, rect.y + inset, w - CARET_GAP),
+                (
+                    x + self.hint_gap(size),
+                    rect.y + inset,
+                    w - self.hint_gap(size),
+                ),
                 Align::Left,
                 (face, size),
                 self.t.soft,
@@ -589,31 +855,31 @@ impl<'a> Ui<'a> {
                 self.op(area, self.t.ink, Shape::Fill);
             }
             if on && i == at {
-                let area = Rect::new(
-                    (x + offset(cursor)).min(rect.right() - 8),
-                    y + 2,
-                    3,
-                    line - 4,
+                let room = self.hint_gap(size).max(8);
+                let x = (x + offset(cursor)).min(rect.right() - room);
+                self.cursor(
+                    x,
+                    y,
+                    size,
+                    text.get(cursor..b).and_then(|t| t.chars().next()),
                 );
-                self.op(area, self.t.ink, Shape::Fill);
             }
         }
     }
 
     fn field_height(&self, editor: &Editor, w: i32, size: i32, lines: usize) -> i32 {
-        let rows = wrap(Face::Regular, size, editor.shown(), w - 36).len();
-        let h = rows.min(lines) as i32 * Face::Regular.line_height(size) + 26;
+        let rows = wrap(self.t.regular, size, editor.shown(), w - 2 * self.m.pad).len();
+        let h = rows.min(lines) as i32 * self.t.regular.line_height(size) + 26;
         h.max(TOUCH)
     }
 
     /// On-screen keys for typing. Returns the top of the panel.
     fn pad(&mut self, editor: &Editor, bottom: i32) -> i32 {
         let top = bottom - 4 * PAD_KEY - 6;
-        self.op(
-            Rect::new(0, top, self.app.width, 1),
-            self.t.line,
-            Shape::Fill,
-        );
+        if !self.t.terminal {
+            let line = Rect::new(0, top, self.app.width, 1);
+            self.op(line, self.t.line, Shape::Fill);
+        }
         let number = editor.kind() == Kind::Number;
         let mode = editor.mode();
         let side: [(Act, Option<Icon>, Cow<str>); 4] = [
@@ -662,8 +928,21 @@ impl<'a> Ui<'a> {
         } else {
             (self.t.card, self.t.ink)
         };
-        self.op(rect.inset(3), ground, Shape::Round { radius: 12 });
-        let size = if rect.h > 80 { 38 } else { 27 };
+        if self.t.terminal {
+            // One grid of thin lines, like a table.
+            if held {
+                self.op(rect, ground, Shape::Fill);
+            }
+            let cell = Rect::new(rect.x, rect.y, rect.w + 1, rect.h + 1);
+            self.op(cell, self.t.line, self.t.ring(0, 1));
+        } else {
+            self.op(rect.inset(3), ground, self.t.round(12));
+        }
+        let size = if rect.h > 80 {
+            self.m.keys.1
+        } else {
+            self.m.keys.0
+        };
         if let Some(icon) = icon {
             let s = size + 4;
             self.icon(
@@ -681,12 +960,13 @@ impl<'a> Ui<'a> {
             self.op(Rect::new(x + 37, y - 9, 3, 9), ink, Shape::Fill);
         } else {
             let face = if rect.h > 80 {
-                Face::Regular
+                self.t.regular
             } else {
-                Face::Bold
+                self.t.bold
             };
             let y = rect.y + (rect.h - face.line_height(size)) / 2;
-            let small = i32::from(digit.is_some()) * 10;
+            // The digit in the corner needs room beside the letters.
+            let small = i32::from(digit.is_some() && !self.t.terminal) * 10;
             self.label(
                 (rect.x + 6, y + small / 2, rect.w - 12 - small),
                 Align::Centre,
@@ -705,7 +985,7 @@ impl<'a> Ui<'a> {
                 self.text(
                     corner,
                     Align::Right,
-                    (Face::Bold, 18),
+                    (self.t.bold, 18),
                     soft,
                     d.encode_utf8(&mut [0; 4]),
                 );
@@ -887,22 +1167,39 @@ impl<'a> Ui<'a> {
             }
             Screen::Confirm(ask) => self.confirm(ask),
             Screen::Settings => self.settings(),
+            Screen::Appearance => {
+                self.header(S::Appearance.get(self.lang));
+                self.soft_bar(None, back);
+                self.begin(STATUS + HEADER, bottom);
+                let now = app.settings().theme;
+                for choice in THEMES {
+                    let right = if choice == now {
+                        S::InUse.get(self.lang)
+                    } else {
+                        ""
+                    };
+                    let name = theme_name(choice).get(self.lang);
+                    self.row(Act::SetTheme(choice), None, name, "", right);
+                }
+                self.end();
+                self.view.start = Some(Act::SetTheme(now));
+            }
             Screen::TimeZone(minutes) => {
                 self.header(S::TimeZone.get(self.lang));
                 self.soft_bar(Some((self.s(S::Save), Act::SaveZone)), back);
                 self.begin(STATUS + HEADER, bottom);
                 self.say(false, self.t.soft, S::TimeZoneHelp.get(self.lang));
-                let big = (Face::Bold, self.m.title + 12);
-                let area = (MARGIN, self.y + 12, app.width - 2 * MARGIN);
+                let big = (self.t.bold, self.m.title + 12);
+                let area = (self.m.margin, self.y + 12, app.width - 2 * self.m.margin);
                 self.y +=
                     12 + self.text(area, Align::Left, big, self.t.ink, &time::offset(*minutes));
                 let now = time::clock_line(time::local(app.wall, *minutes), &app.settings());
                 let text = strings::local_time(&now, self.lang);
                 self.say(false, self.t.ink, &text);
-                let (w, h) = ((app.width - 2 * MARGIN + 14) / 2, self.m.row);
+                let (w, h) = ((app.width - 2 * self.m.margin + 14) / 2, self.m.row);
                 for (i, (step, text)) in ZONE_STEPS.into_iter().enumerate() {
                     let (col, row) = (i as i32 % 2, i as i32 / 2);
-                    let rect = Rect::new(MARGIN - 7 + col * w, self.y + row * h, w, h);
+                    let rect = Rect::new(self.m.margin - 7 + col * w, self.y + row * h, w, h);
                     let text = strings::pick(text, self.lang);
                     self.button(Act::Zone(step), rect, None, text, Style::Plain);
                 }
@@ -920,17 +1217,17 @@ impl<'a> Ui<'a> {
         let now = app.local_now();
         let (digits, half) = time::clock(now, &settings);
         let mut size = 148;
-        let half_font = (Face::Regular, self.m.title);
+        let half_font = (self.t.regular, self.m.title);
         let extra = half.map_or(0, |h| width(half_font.0, half_font.1, h) + 14);
-        while size > 60 && width(Face::Clock, size, &digits) + extra > app.width - 2 * MARGIN {
+        while size > 60 && self.digits_width(size, &digits) + extra > app.width - 2 * self.m.margin
+        {
             size -= 4;
         }
-        // Line the first digit's stem up with the text below it.
-        let x = MARGIN - size / 18;
-        let w = width(Face::Clock, size, &digits);
-        self.view.said.push(digits.clone());
-        self.raw_text(x, top, Face::Clock, size, self.t.ink, digits);
-        let base = top + Face::Clock.ascent(size);
+        let x = self.m.margin;
+        // Block digits fill their height; drawn ones have air above them.
+        let top = top + if self.t.terminal { 16 } else { 0 };
+        let (w, down) = self.digits(x, top, size, digits);
+        let base = top + down;
         if let Some(half) = half {
             let y = base - half_font.0.ascent(half_font.1);
             self.text(
@@ -942,12 +1239,12 @@ impl<'a> Ui<'a> {
             );
         }
         let y = base + size / 5;
-        let area = (MARGIN, y, app.width - 2 * MARGIN);
+        let area = (self.m.margin, y, app.width - 2 * self.m.margin);
         let date = time::date(now, self.lang);
         y + self.text(
             area,
             Align::Left,
-            (Face::Regular, self.m.body + 2),
+            (self.t.regular, self.m.body + 2),
             self.t.soft,
             &date,
         )
@@ -977,12 +1274,12 @@ impl<'a> Ui<'a> {
         let top = app.height - SOFT - 4 * self.m.row - 12;
         self.begin(top.max(STATUS), app.height - SOFT);
         for (act, icon, title, count) in rows {
-            self.row(
+            self.row_with(
                 act,
                 Some((icon, false)),
                 title.get(self.lang),
                 "",
-                count.as_deref().unwrap_or(""),
+                (count.as_deref().unwrap_or(""), self.t.attention),
             );
         }
         self.end();
@@ -998,9 +1295,21 @@ impl<'a> Ui<'a> {
         ];
         for (_, icon, text) in counts.into_iter().filter(|c| c.0 > 0) {
             let size = self.m.body;
-            self.icon(icon, MARGIN, y + 4, size + 2, self.t.ink);
-            let area = (MARGIN + size + 18, y, app.width - 2 * MARGIN - size - 18);
-            y += self.text(area, Align::Left, (Face::Bold, size), self.t.ink, &text) + 14;
+            let ink = if self.t.terminal {
+                let sign = if icon == Icon::Phone { "<!" } else { "*" };
+                let color = self.t.attention;
+                self.raw_text(self.m.margin, y, self.t.bold, size, color, sign.into());
+                color
+            } else {
+                self.icon(icon, self.m.margin, y + 4, size + 2, self.t.ink);
+                self.t.ink
+            };
+            let area = (
+                self.m.margin + size + 18,
+                y,
+                app.width - 2 * self.m.margin - size - 18,
+            );
+            y += self.text(area, Align::Left, (self.t.bold, size), ink, &text) + 14;
         }
         let h = 96;
         let mut top = app.height - 2 * h - 24;
@@ -1008,7 +1317,12 @@ impl<'a> Ui<'a> {
             (Act::Unlock, Icon::Lock, S::HoldToUnlock),
             (Act::LockDial, Icon::Keypad, S::HoldToDial),
         ] {
-            let rect = Rect::new(MARGIN - 7, top, app.width - 2 * MARGIN + 14, h);
+            let rect = Rect::new(
+                self.m.margin - 7,
+                top,
+                app.width - 2 * self.m.margin + 14,
+                h,
+            );
             self.hold_button(act, rect, Some(icon), self.s(text), Style::Plain);
             top += h;
         }
@@ -1108,9 +1422,9 @@ impl<'a> Ui<'a> {
                 (number, strings::pick(strings::ended(*reason).0, lang))
             }
         };
-        let inner = w - 2 * MARGIN;
+        let inner = w - 2 * self.m.margin;
         let mut y = STATUS + 44;
-        let status_font = (Face::Regular, self.m.body);
+        let status_font = (self.t.regular, self.m.body);
         // The keypad needs the room of the large timer.
         let pad = app.tone_pad && matches!(app.call, CallState::Active { .. });
         let status: Cow<str> = match timer.take_if(|_| pad) {
@@ -1118,28 +1432,40 @@ impl<'a> Ui<'a> {
             None => status.into(),
         };
         y += self.para(
-            (MARGIN, y, inner),
+            (self.m.margin, y, inner),
             Align::Left,
             status_font,
             self.t.soft,
             &status,
         ) + 10;
         let name = app.name_of(number);
-        let big = if width(Face::Bold, 54, &name) <= inner {
+        let big = if width(self.t.bold, 54, &name) <= inner {
             54
         } else {
             42
         };
-        let font = (Face::Bold, big);
+        let font = (self.t.bold, big);
         y += 4 + if pad {
-            self.text((MARGIN, y, inner), Align::Left, font, self.t.ink, &name)
+            self.text(
+                (self.m.margin, y, inner),
+                Align::Left,
+                font,
+                self.t.ink,
+                &name,
+            )
         } else {
-            self.para((MARGIN, y, inner), Align::Left, font, self.t.ink, &name)
+            self.para(
+                (self.m.margin, y, inner),
+                Align::Left,
+                font,
+                self.t.ink,
+                &name,
+            )
         };
         let shown = number::pretty(number);
         if shown != name && !shown.is_empty() {
             y += self.text(
-                (MARGIN, y, inner),
+                (self.m.margin, y, inner),
                 Align::Left,
                 status_font,
                 self.t.soft,
@@ -1147,18 +1473,9 @@ impl<'a> Ui<'a> {
             );
         }
         if let Some(timer) = timer {
-            let size = 64;
             y += 18;
-            self.view.said.push(timer.clone());
-            let area = Rect::new(MARGIN - 3, y, inner, Face::Clock.line_height(size));
-            let shape = Shape::Text {
-                text: timer,
-                face: Face::Clock,
-                size,
-                tabular: true,
-            };
-            self.op(area, self.t.ink, shape);
-            y += area.h;
+            let (_, down) = self.digits(self.m.margin, y, 64, timer);
+            y += down + 18;
         }
         let mut notes: Vec<Cow<str>> = Vec::new();
         if let Some(fault) = app.attempt.as_ref().and_then(|a| a.failed) {
@@ -1181,9 +1498,9 @@ impl<'a> Ui<'a> {
         for note in notes {
             y += 14
                 + self.para(
-                    (MARGIN, y + 14, inner),
+                    (self.m.margin, y + 14, inner),
                     Align::Left,
-                    (Face::Bold, self.m.small),
+                    (self.t.bold, self.m.small),
                     self.t.ink,
                     &note,
                 );
@@ -1195,11 +1512,11 @@ impl<'a> Ui<'a> {
         if guarded {
             let text = self.s(S::HoldButton);
             let size = self.m.small;
-            let area = (MARGIN, top - size * 2, inner);
+            let area = (self.m.margin, top - size * 2, inner);
             self.label(
                 area,
                 Align::Centre,
-                (Face::Regular, size),
+                (self.t.regular, size),
                 self.t.soft,
                 text,
             );
@@ -1220,7 +1537,7 @@ impl<'a> Ui<'a> {
         }
         pair.reverse();
         for (act, icon, text, style) in pair {
-            let rect = Rect::new(MARGIN - 7, top, inner + 14, h);
+            let rect = Rect::new(self.m.margin - 7, top, inner + 14, h);
             let text = self.s(text);
             if guarded {
                 self.hold_button(act, rect, icon, text, style);
@@ -1247,57 +1564,54 @@ impl<'a> Ui<'a> {
         let area = Rect::new(INSET, STATUS + 6, w - 2 * INSET, pad_top - STATUS - 12);
         let act = Act::Field(0);
         if self.focused(&act) {
-            let ring = Shape::Ring {
-                radius: RADIUS,
-                width: 4,
-            };
+            let ring = self.t.ring(RADIUS, 4);
             self.op(area, t.focus, ring);
         }
         let hint = self.s(S::EnterNumber);
         self.item(act, area, hint, true);
-        let inner = w - 2 * MARGIN - 8;
+        let inner = w - 2 * self.m.margin - 8;
         let text = editor.shown();
         let mut y = area.y + 16;
         if text.is_empty() {
             self.label(
-                (MARGIN + CARET_GAP, y + 10, inner - CARET_GAP),
+                (self.m.margin + self.hint_gap(self.m.body), y + 10, inner),
                 Align::Left,
-                (Face::Regular, self.m.body),
+                (self.t.regular, self.m.body),
                 t.soft,
                 hint,
             );
-            let caret = Rect::new(MARGIN, y + 10, 3, Face::Regular.line_height(self.m.body));
-            self.op(caret, t.ink, Shape::Fill);
+            self.cursor(self.m.margin, y + 10, self.m.body, None);
         } else {
             let size = [50, 42, 34, 28]
                 .into_iter()
-                .find(|s| width(Face::Regular, *s, text) <= inner)
+                .find(|s| width(self.t.regular, *s, text) <= inner)
                 .unwrap_or(28);
             self.text(
-                (MARGIN, y, w),
+                (self.m.margin, y, w),
                 Align::Left,
-                (Face::Regular, size),
+                (self.t.regular, size),
                 t.ink,
                 text,
             );
-            let at = MARGIN + width(Face::Regular, size, &text[..editor.cursor()]);
-            self.op(Rect::new(at + 1, y + 6, 3, size), t.ink, Shape::Fill);
+            let at = self.m.margin + width(self.t.regular, size, &text[..editor.cursor()]);
+            let at = at + i32::from(!t.terminal);
+            self.cursor(at, y, size, text[editor.cursor()..].chars().next());
         }
         y += 64;
         if let Some(notice) = &app.notice {
             self.para(
-                (MARGIN, y, inner),
+                (self.m.margin, y, inner),
                 Align::Left,
-                (Face::Bold, self.m.small),
+                (self.t.bold, self.m.small),
                 t.alarm,
                 &notice.text,
             );
         } else {
             if let Some(c) = app.contact_for(text) {
                 y += self.text(
-                    (MARGIN, y, inner),
+                    (self.m.margin, y, inner),
                     Align::Left,
-                    (Face::Bold, self.m.body),
+                    (self.t.bold, self.m.body),
                     t.ink,
                     &c.name,
                 );
@@ -1306,9 +1620,9 @@ impl<'a> Ui<'a> {
                 // Only information. Calling stays possible whatever this says.
                 let text = self.s(s);
                 self.label(
-                    (MARGIN, y, inner),
+                    (self.m.margin, y, inner),
                     Align::Left,
-                    (Face::Regular, self.m.small),
+                    (self.t.regular, self.m.small),
                     t.soft,
                     text,
                 );
@@ -1392,15 +1706,25 @@ impl<'a> Ui<'a> {
         } else {
             when
         };
-        let icon = (Icon::Message, false);
+        let icon = if self.t.terminal {
+            Icon::Check
+        } else {
+            Icon::Message
+        };
+        let color = if thread.unread > 0 {
+            self.t.attention
+        } else {
+            self.t.soft
+        };
+        let icon = (icon, false);
         let name = app.name_of(&thread.number);
         // Only unread conversations carry a mark.
-        self.row(
+        self.row_with(
             Act::Thread(thread.number.clone()),
             (thread.unread > 0).then_some(icon),
             &name,
             &under,
-            &when,
+            (&when, color),
         );
     }
 
@@ -1410,17 +1734,29 @@ impl<'a> Ui<'a> {
     }
 
     fn labelled_field(&mut self, n: u8, label: S, editor: &Editor, error: Option<S>) {
-        let w = self.app.width - 2 * MARGIN;
-        let small = (Face::Bold, self.m.small);
+        let w = self.app.width - 2 * self.m.margin;
+        let small = (self.t.bold, self.m.small);
         let text = self.s(label);
-        self.y += 4 + self.label((MARGIN, self.y, w), Align::Left, small, self.t.ink, text);
+        self.y += 4 + self.label(
+            (self.m.margin, self.y, w),
+            Align::Left,
+            small,
+            self.t.ink,
+            text,
+        );
         let h = self.field_height(editor, w, self.m.body, 3);
-        let rect = Rect::new(MARGIN, self.y, w, h);
+        let rect = Rect::new(self.m.margin, self.y, w, h);
         self.field(Act::Field(n), rect, editor, "", self.m.body, 3);
         self.y += h + 6;
         if let Some(error) = error {
             let text = self.s(error);
-            self.y += self.para((MARGIN, self.y, w), Align::Left, small, self.t.alarm, text);
+            self.y += self.para(
+                (self.m.margin, self.y, w),
+                Align::Left,
+                small,
+                self.t.alarm,
+                text,
+            );
         }
         self.y += 12;
     }
@@ -1448,7 +1784,7 @@ impl<'a> Ui<'a> {
             None if gone => self.s(S::Contacts).into(),
             None => app.name_of(&number),
         };
-        self.header(&title);
+        self.heading(&title);
         let edit = contact.map(|c| (self.s(S::Edit), Act::Edit(c.id)));
         self.soft_bar(edit, Some((self.s(S::Back), Act::Back)));
         self.begin(STATUS + HEADER, app.height - SOFT);
@@ -1531,16 +1867,17 @@ impl<'a> Ui<'a> {
         let name = app.name_of(number);
         let rect = Rect::new(INSET, STATUS + 4, w - 2 * INSET, HEADER - 8);
         let on = self.focused(&act);
-        let (ink, _) = self.tones(on);
+        let (ink, soft) = self.tones(on);
         if on {
-            self.op(rect, self.t.focus, Shape::Round { radius: RADIUS });
+            self.op(rect, self.t.focus, self.t.round(RADIUS));
         }
         let size = self.m.title;
-        let y = rect.y + (rect.h - Face::Bold.line_height(size)) / 2;
+        let y = rect.y + (rect.h - self.t.bold.line_height(size)) / 2;
+        let used = self.home_path(y, soft);
         self.text(
-            (MARGIN, y, rect.w - 70),
+            (self.m.margin + used, y, rect.w - 70 - used),
             Align::Left,
-            (Face::Bold, size),
+            (self.t.bold, size),
             ink,
             &name,
         );
@@ -1563,14 +1900,14 @@ impl<'a> Ui<'a> {
         // Field and button are listed after the messages, so note them for now.
         let items = core::mem::take(&mut self.view.items);
         if let Some(why) = reachable {
-            let font = (Face::Regular, self.m.small);
-            let room = w - 2 * MARGIN;
+            let font = (self.t.regular, self.m.small);
+            let room = w - 2 * self.m.margin;
             let lines = wrap(font.0, font.1, why, room).len() as i32;
             let h = lines * (font.0.line_height(font.1) + font.1 / 8) + 24;
             bottom -= h;
             self.op(Rect::new(0, bottom, w, 1), self.t.line, Shape::Fill);
             self.para(
-                (MARGIN, bottom + 12, room),
+                (self.m.margin, bottom + 12, room),
                 Align::Left,
                 font,
                 self.t.soft,
@@ -1591,12 +1928,12 @@ impl<'a> Ui<'a> {
                 (count + 100 > MAX_TEXT_CHARS).then(|| format!("{count} / {MAX_TEXT_CHARS}"))
             };
             if let Some(text) = above {
-                let line = Face::Regular.line_height(self.m.small);
-                let area = (MARGIN, bottom - line - 4, field_w);
+                let line = self.t.regular.line_height(self.m.small);
+                let area = (self.m.margin, bottom - line - 4, field_w);
                 self.text(
                     area,
                     Align::Left,
-                    (Face::Regular, self.m.small),
+                    (self.t.regular, self.m.small),
                     self.t.soft,
                     &text,
                 );
@@ -1607,14 +1944,26 @@ impl<'a> Ui<'a> {
             let field = Rect::new(INSET, bottom, field_w, h);
             self.field(Act::Field(0), field, editor, hint, self.m.body, 3);
             let button = Rect::new(w - INSET - send + 4, bottom + h - 72, send - 4, 80);
-            self.button(Act::Send, button.down(-4), None, "", Style::Plain);
+            // On a terminal both have visible edges, which must line up.
+            let up = if self.t.terminal { -1 } else { -4 };
+            self.button(Act::Send, button.down(up), None, "", Style::Plain);
             let ink = if self.focused(&Act::Send) {
                 self.t.on_focus
             } else {
                 self.t.ink
             };
-            let icon = if busy { Icon::Clock } else { Icon::Send };
-            self.icon(icon, button.x + (button.w - 34) / 2, button.y + 19, 34, ink);
+            if self.t.terminal {
+                let text = if busy { "..." } else { S::Send.get(self.lang) };
+                let face = self.t.bold;
+                let fits = width(face, self.m.small, text) + 8 <= button.w - 14;
+                let size = if fits { self.m.small } else { self.m.status };
+                let font = (face, size);
+                let y = button.y + 39 - font.0.line_height(font.1) / 2;
+                self.label((button.x, y, button.w), Align::Centre, font, ink, text);
+            } else {
+                let icon = if busy { Icon::Clock } else { Icon::Send };
+                self.icon(icon, button.x + (button.w - 34) / 2, button.y + 19, 34, ink);
+            }
             if let Some(item) = self.view.items.last_mut() {
                 item.label = S::Send.get(self.lang).into();
             }
@@ -1638,12 +1987,17 @@ impl<'a> Ui<'a> {
                     } else {
                         time::brief(message.time, app.wall, &app.settings())
                     };
-                    let area = (MARGIN, self.y + 8, w - 2 * MARGIN);
+                    let text = if self.t.terminal {
+                        format!("-- {text} --")
+                    } else {
+                        text
+                    };
+                    let area = (self.m.margin, self.y + 8, w - 2 * self.m.margin);
                     self.y += 16
                         + self.text(
                             area,
                             Align::Centre,
-                            (Face::Regular, self.m.small),
+                            (self.t.regular, self.m.small),
                             self.t.soft,
                             &text,
                         );
@@ -1673,15 +2027,15 @@ impl<'a> Ui<'a> {
         let act = Act::Bubble(message.id);
         let on = self.focused(&act);
         let size = self.m.body;
-        let line = Face::Regular.line_height(size) + size / 8;
+        let line = self.t.regular.line_height(size) + size / 8;
         let widest = (self.app.width - 2 * INSET) * 84 / 100;
         let text = if message.text.is_empty() {
             self.s(S::EmptyMessage)
         } else {
             &message.text
         };
-        let lines = wrap(Face::Regular, size, text, widest - 36);
-        let small = Face::Regular.line_height(self.m.small);
+        let lines = wrap(self.t.regular, size, text, widest - 2 * self.m.pad);
+        let small = self.t.regular.line_height(self.m.small);
         let failed = message.state == MessageState::Failed;
         let note: Cow<str> = match message.state {
             MessageState::ReceivedUnread | MessageState::ReceivedRead => "".into(),
@@ -1703,11 +2057,11 @@ impl<'a> Ui<'a> {
             format!("{at} · {note}").into()
         };
         let (cap_face, cap_color) = if failed {
-            (Face::Bold, self.t.alarm)
+            (self.t.bold, self.t.alarm)
         } else {
-            (Face::Regular, self.t.soft)
+            (self.t.regular, self.t.soft)
         };
-        let room = self.app.width - 2 * MARGIN;
+        let room = self.app.width - 2 * self.m.margin;
         let cap_lines = wrap(cap_face, self.m.small, &caption, room).len() as i32;
         let cap_h = cap_lines * (small + self.m.small / 8);
         let h = lines.len() as i32 * line + 22;
@@ -1719,38 +2073,33 @@ impl<'a> Ui<'a> {
         }
         let used = lines
             .iter()
-            .map(|&(a, b)| width(Face::Regular, size, text[a..b].trim_end()))
+            .map(|&(a, b)| width(self.t.regular, size, text[a..b].trim_end()))
             .max()
             .unwrap_or(0);
-        let w = used + 36;
+        let w = used + 2 * self.m.pad;
         let x = if mine { whole.right() - w } else { whole.x };
         let area = Rect::new(x, whole.y, w, h);
         let ink = if on { self.t.on_focus } else { self.t.ink };
         if on {
-            self.op(area, self.t.focus, Shape::Round { radius: RADIUS });
+            self.op(area, self.t.focus, self.t.round(RADIUS));
         } else if mine {
             let color = if failed { self.t.alarm } else { self.t.soft };
-            self.op(
-                area,
-                color,
-                Shape::Ring {
-                    radius: RADIUS,
-                    width: 2,
-                },
-            );
+            self.op(area, color, self.t.ring(RADIUS, 2));
+        } else if self.t.terminal {
+            self.op(area, self.t.line, self.t.ring(0, 2));
         } else {
-            self.op(area, self.t.card, Shape::Round { radius: RADIUS });
+            self.op(area, self.t.card, self.t.round(RADIUS));
         }
         self.para(
-            (x + 18, area.y + 11, w),
+            (x + self.m.pad, area.y + 11, w),
             Align::Left,
-            (Face::Regular, size),
+            (self.t.regular, size),
             ink,
             text,
         );
         let align = if mine { Align::Right } else { Align::Left };
         self.para(
-            (MARGIN, area.bottom() + 3, room),
+            (self.m.margin, area.bottom() + 3, room),
             align,
             (cap_face, self.m.small),
             cap_color,
@@ -1789,7 +2138,8 @@ impl<'a> Ui<'a> {
                     .collect();
                 (
                     self.s(S::StartAsk).into(),
-                    strings::sharing_ask(&names.join(", "), choice.interval, lang).into(),
+                    strings::sharing_ask(&strings::list(&names, lang), choice.interval, lang)
+                        .into(),
                     S::StartSharing,
                     S::Cancel,
                 )
@@ -1803,9 +2153,9 @@ impl<'a> Ui<'a> {
         });
         self.soft_bar(None, Some((self.s(S::Back), Act::Back)));
         self.begin(STATUS + 24, app.height - SOFT);
-        let font = (Face::Bold, self.m.title);
+        let font = (self.t.bold, self.m.title);
         self.y += self.para(
-            (MARGIN, self.y, app.width - 2 * MARGIN),
+            (self.m.margin, self.y, app.width - 2 * self.m.margin),
             Align::Left,
             font,
             self.t.ink,
@@ -1862,11 +2212,11 @@ impl<'a> Ui<'a> {
                 pick(s.large_text, S::Large, S::Normal),
             );
             self.row(
-                Act::SetTheme,
+                Act::OpenAppearance,
                 Some((Icon::Moon, false)),
                 S::Appearance.get(lang),
                 "",
-                pick(s.theme == littleos_proto::Theme::Dark, S::Dark, S::Light),
+                theme_name(s.theme).get(lang),
             );
             self.row(
                 Act::Set24,
@@ -1905,8 +2255,8 @@ impl<'a> Ui<'a> {
         self.header(S::LocationSharing.get(lang));
         self.soft_bar(None, Some((self.s(S::Back), Act::Back)));
         self.begin(STATUS + HEADER, app.height - SOFT);
-        let small = (Face::Regular, self.m.small);
-        let area = (MARGIN, self.y, app.width - 2 * MARGIN);
+        let small = (self.t.regular, self.m.small);
+        let area = (self.m.margin, self.y, app.width - 2 * self.m.margin);
         self.y += self.para(
             area,
             Align::Left,
@@ -1932,15 +2282,15 @@ impl<'a> Ui<'a> {
                     None => self.s(S::NotYetSent).into(),
                 };
                 self.y -= 12;
-                let area = (MARGIN, self.y, app.width - 2 * MARGIN);
+                let area = (self.m.margin, self.y, app.width - 2 * self.m.margin);
                 self.y += self.para(area, Align::Left, small, self.t.soft, &last) + 4;
                 if app.sharing_fault.is_some() {
                     let text = self.s(S::LastProblem);
-                    let area = (MARGIN, self.y, app.width - 2 * MARGIN);
+                    let area = (self.m.margin, self.y, app.width - 2 * self.m.margin);
                     self.y += self.para(
                         area,
                         Align::Left,
-                        (Face::Bold, self.m.small),
+                        (self.t.bold, self.m.small),
                         self.t.alarm,
                         text,
                     ) + 4;
@@ -1991,6 +2341,57 @@ impl<'a> Ui<'a> {
             self.wide_button(Act::StopSharing, None, text.get(lang), Style::Red);
         }
         self.end();
+    }
+}
+
+const THEMES: [littleos_proto::Theme; 3] = [
+    littleos_proto::Theme::Light,
+    littleos_proto::Theme::Dark,
+    littleos_proto::Theme::Terminal,
+];
+
+fn theme_name(theme: littleos_proto::Theme) -> S {
+    match theme {
+        littleos_proto::Theme::Light => S::Light,
+        littleos_proto::Theme::Dark => S::Dark,
+        littleos_proto::Theme::Terminal => S::Terminal,
+    }
+}
+
+/// Characters for the icons that say something the words beside them do not.
+fn sign(icon: Icon) -> Option<&'static str> {
+    Some(match icon {
+        Icon::Outgoing => "->",
+        Icon::Incoming => "<-",
+        Icon::Missed => "<!",
+        Icon::EndCall => "<x",
+        Icon::Chevron => ">",
+        Icon::Plus => "+",
+        Icon::Bin => "x",
+        Icon::Erase => "del",
+        Icon::Check => "*",
+        Icon::Failed => "!",
+        Icon::BoxEmpty => "[ ]",
+        Icon::BoxTicked => "[x]",
+        _ => return None,
+    })
+}
+
+/// Five rows of three cells, the leftmost in the highest bit. A colon has one.
+fn blocks(ch: char) -> [u8; 5] {
+    match ch {
+        '0' => [7, 5, 5, 5, 7],
+        '1' => [2, 6, 2, 2, 7],
+        '2' => [7, 1, 7, 4, 7],
+        '3' => [7, 1, 7, 1, 7],
+        '4' => [5, 5, 7, 1, 1],
+        '5' => [7, 4, 7, 1, 7],
+        '6' => [7, 4, 7, 5, 7],
+        '7' => [7, 1, 1, 1, 1],
+        '8' => [7, 5, 7, 5, 7],
+        '9' => [7, 5, 7, 1, 7],
+        ':' => [0, 1, 0, 1, 0],
+        _ => [0; 5],
     }
 }
 
