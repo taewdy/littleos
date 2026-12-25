@@ -292,6 +292,29 @@ fn busy_or_slow_lines_are_not_mistaken_for_stuck_ones() {
 }
 
 #[test]
+fn faults_far_apart_are_forgiven_and_a_burst_is_not() {
+    for (pause, survives) in [(61 * SECOND, true), (SECOND, false)] {
+        let mut r = healthy();
+        for fault in 0..100 {
+            r.lines.time.set(r.lines.time.get() + pause);
+            r.break_down(BLOCK);
+            r.hub.poll();
+            assert_eq!(r.hub.sectors().is_some(), survives || fault < 8, "{fault}");
+        }
+    }
+    // A burst that stops in time does not count for ever.
+    let mut r = healthy();
+    for _ in 0..5 {
+        for _ in 0..8 {
+            r.break_down(BLOCK);
+            r.hub.poll();
+        }
+        r.lines.time.set(r.lines.time.get() + 8 * 60 * SECOND);
+    }
+    assert!(r.hub.sectors().is_some());
+}
+
+#[test]
 fn a_disk_that_changes_its_mind_at_a_reset_is_switched_off() {
     let mut r = healthy();
     r.fakes[BLOCK].with(|w| w.features |= 1 << 1);

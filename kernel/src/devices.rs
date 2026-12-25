@@ -19,8 +19,10 @@ use littleos_virtio::{Barrier, DeviceType, Dma, Driver, Error as Fault, Mmio, pr
 /// Device slots of the board.
 pub const SLOTS: usize = 32;
 const INPUTS: usize = 4;
-/// More resets than this end a device for good.
+/// More resets than this in quick succession end a device for good.
 const RESETS: u32 = 8;
+/// Each such time without a fault makes up for one reset.
+const FORGIVENESS: u64 = 60_000_000_000;
 /// Interrupts without finished work, within this time, that mean a stuck line.
 const STRIKES: u32 = 64;
 const STRIKE_TIME: u64 = 100_000_000;
@@ -48,11 +50,15 @@ pub trait Board {
 /// Decides whether a faulty device deserves another reset.
 struct Health {
     resets: u32,
+    last: u64,
 }
 
 impl Health {
-    fn may_reset(&mut self) -> bool {
-        self.resets += 1;
+    fn may_reset(&mut self, now: u64) -> bool {
+        let forgiven = now.saturating_sub(self.last) / FORGIVENESS;
+        let forgiven = u32::try_from(forgiven).unwrap_or(u32::MAX);
+        self.resets = self.resets.saturating_sub(forgiven) + 1;
+        self.last = now;
         self.resets <= RESETS
     }
 }
@@ -112,7 +118,7 @@ impl<T: Driver> Unit<T> {
             device,
             slot,
             broken: false,
-            health: Health { resets: 0 },
+            health: Health { resets: 0, last: 0 },
         })
     }
 }
@@ -133,7 +139,7 @@ fn revive<T: Driver>(
     prepare: impl FnOnce(&mut T) -> Result<(), Fault>,
 ) {
     let Some(live) = unit else { return };
-    let restarted = live.health.may_reset()
+    let restarted = live.health.may_reset(board.now())
         && live
             .device
             .restart()

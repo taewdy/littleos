@@ -42,7 +42,7 @@ Hello, LittleOS kernel!
 - **Devices.** [devices.rs](src/devices.rs) connects the [virtio library](../crates/virtio/README.md) to the system calls. An interrupt handler only marks a broken device. The reset follows once the interrupt has ended, and does not wait for the device beyond a short, bounded check that the reset took effect. The owner's request fails with `Io`, and after a display reset the kernel shows the picture again.
   - A disk or display request that takes over 5 seconds fails with `Io` and resets the device.
   - An interrupt with no owner is turned off. One that fires over 64 times in 100 ms with no finished work counts as a fault.
-  - After eight resets the device is reported as `Unavailable` until the next boot.
+  - After eight resets in quick succession the device is reported as `Unavailable` until the next boot. Each minute without a fault makes up for one reset.
 
 All logic apart from registers and raw memory is safe code in the library half of this crate, tested on the host against fake memory and devices. In QEMU, resets and timeouts are tested for the disk and display; those of the modem port and input devices are tested on the host only.
 
