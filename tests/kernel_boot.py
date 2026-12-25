@@ -26,7 +26,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 from build import build  # noqa: E402
 
-IDLE_LIMIT = 0.5
+# CPU seconds an idle guest may use in two. Measured at 0.00 to 0.01, even on a
+# heavily loaded machine, in steps of 0.01.
+IDLE_LIMIT = 0.05
 GREETING = b"Hello, LittleOS kernel!\n"
 RESULTS = ROOT / "target/kernel/qemu"
 

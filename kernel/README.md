@@ -26,7 +26,7 @@ Hello, LittleOS kernel!
 
 | Image | `tools/build.py` options | Checks |
 | --- | --- | --- |
-| Shipped | none | Greeting only, no faults or guest errors, near-zero CPU use when idle, 128 to 1024 MiB |
+| Shipped | none | Greeting only, no faults or guest errors, idle CPU use below 2.5% of the host's, 128 to 1024 MiB |
 | Self-test | `--variant selftest --features trace` | Hostile programs: forbidden calls, bad pointers, writes to code, executing data, stack overflow, token reuse, timeouts, 100 restarts holding 4 MiB each, a runaway loop, init crashing |
 | Devices | `--variant devices --features trace` | Disk contents seen from the host, modem echo and hang-ups, exact screen pixels, key and touch events, an input flood |
 | Crash test | `--variant crash` | Serial bytes `1` to `4` crash data, phone, location or ui. The build fails if the shipped image contains this |
@@ -36,7 +36,7 @@ Hello, LittleOS kernel!
 ## How it works
 
 - **Layout.** [entry.rs](src/entry.rs) holds the vectors and turns on the MMU. The kernel is identity mapped in the lower half of a 39-bit address space and closed to EL0. Programs live in the upper half. No page is both writable and executable. Unmapped pages lie below the kernel stack and every user stack.
-- **Memory.** RAM size comes from the device tree QEMU puts at the start of RAM, parsed as untrusted input. Pages are zeroed before a program gets them. The kernel panics if a dead process does not return exactly the frames it was given.
+- **Memory.** RAM size comes from the device tree QEMU puts at the start of RAM, parsed as untrusted input. Pages are zeroed before a program gets them. The kernel panics if a dead process does not return exactly the frames it was given. Cached translations of a dead process are dropped before its pages are reused; host tests check the order of these steps, but QEMU does not show whether a stale translation would have been used.
 - **Control flow.** The kernel runs with interrupts masked and never blocks, so there is one kernel stack and no locking. [kernel.rs](src/kernel.rs) is a state machine that saves a trap, changes states and picks the next program. Turns are 10 ms and round robin. There is no periodic tick: when nothing can run, the CPU sleeps until the next deadline or interrupt. Nothing sleeps while an interrupt is being served, because no other one arrives until it ends.
 - **User pointers.** The kernel never dereferences one. It walks the caller's tables and copies through its own mapping.
 - **Devices.** [devices.rs](src/devices.rs) connects the [virtio library](../crates/virtio/README.md) to the system calls. An interrupt handler only marks a broken device. The reset follows once the interrupt has ended, and does not wait for the device beyond a short, bounded check that the reset took effect. The owner's request fails with `Io`, and after a display reset the kernel shows the picture again.

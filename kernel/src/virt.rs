@@ -186,11 +186,15 @@ pub(super) fn wall_clock() -> u64 {
     u64::from(unsafe { read_volatile(CLOCK as *const u32) })
 }
 
-/// Sleep until an interrupt is pending, even a masked one.
+/// Sleep until the interrupt controller signals an interrupt, which ends the
+/// sleep although the CPU masks it. Never call this while holding an
+/// [`Interrupt`]: all have the same priority, so until it is ended no other one
+/// is signalled, not even the timer, and the sleep would never end.
 pub(super) fn wait() {
-    // SAFETY: This kernel runs privileged on ARM64. WFI does not touch the
-    // stack or condition flags and may resume at any time. The barrier lets
-    // earlier memory and device writes finish first.
+    // SAFETY: This kernel runs privileged on ARM64. WFI only pauses the CPU and
+    // does not touch memory, the stack or condition flags. It may also return
+    // early, which every caller allows for. The barrier lets earlier memory
+    // and device writes finish first.
     unsafe { asm!("dsb sy", "wfi", options(nostack, preserves_flags)) };
 }
 

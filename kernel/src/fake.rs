@@ -3,7 +3,7 @@
 use crate::frames::{FRAME, Frames, words};
 use crate::hardware::*;
 use littleos_abi::{Error, InputEvent};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::vec::Vec;
 
 pub const RAM: u64 = 0x4000_0000;
@@ -31,6 +31,9 @@ pub struct Machine {
     pub ram: Vec<u8>,
     pub time: u64,
     pub root: u64,
+    pub asid: u16,
+    /// Address space IDs with a root that may have cached translations.
+    pub cached: HashMap<u16, u64>,
     pub log: Vec<u8>,
 }
 
@@ -41,6 +44,8 @@ impl Machine {
             ram: std::vec![0xa5; count * FRAME as usize],
             time: 0,
             root: 0,
+            asid: 0,
+            cached: HashMap::new(),
             log: Vec::new(),
         }
     }
@@ -102,6 +107,8 @@ impl Physical for Machine {
     }
     fn zero_frame(&mut self, address: u64) {
         assert_eq!(address % FRAME, 0);
+        let live = self.cached.values().any(|root| *root == address);
+        assert!(!live, "tables reused while still cached");
         let at = self.index(address);
         self.ram[at..at + FRAME as usize].fill(0);
     }
@@ -118,10 +125,16 @@ impl Hardware for Machine {
     fn log(&mut self, text: &[u8]) {
         self.log.extend_from_slice(text);
     }
-    fn activate(&mut self, root: u64, _: u16) {
-        self.root = root;
+    fn activate(&mut self, root: u64, asid: u16) {
+        // The processor would use what it cached under this ID before.
+        let cached = *self.cached.entry(asid).or_insert(root);
+        assert_eq!(cached, root, "stale translations for ID {asid}");
+        (self.root, self.asid) = (root, asid);
     }
-    fn forget(&mut self, _: u16) {}
+    fn forget(&mut self, asid: u16) {
+        assert_ne!(asid, self.asid, "would be cached again at once");
+        self.cached.remove(&asid);
+    }
 }
 
 impl Devices for Phone {
