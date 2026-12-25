@@ -18,8 +18,6 @@ const LOSS_WINDOW: u64 = 2 * SECOND;
 /// Repeated signs of a second call that could not be rejected are ignored.
 const SAME_CALL: u64 = 10 * SECOND;
 const MAX_TONES: usize = 32;
-/// `+CME ERROR` for no network service, TS 27.007 clause 9.2.1.
-const NO_SERVICE: u16 = 30;
 
 #[derive(Default)]
 pub(super) struct Calls {
@@ -357,7 +355,14 @@ impl Phone {
         let (number, started, kind, since, reason) = match core::mem::take(&mut self.calls.phase) {
             Phase::Outgoing {
                 number, started, ..
-            } => (number, started, CallKind::Outgoing, None, reason),
+            } => {
+                // It was never up, so there was no connection to lose.
+                let reason = match reason {
+                    EndReason::NetworkLost => EndReason::Failed,
+                    reason => reason,
+                };
+                (number, started, CallKind::Outgoing, None, reason)
+            }
             Phase::Incoming {
                 number, started, ..
             } => (number, started, CallKind::Missed, None, reason),
@@ -522,12 +527,14 @@ impl Phone {
     pub(super) fn network_lost(&mut self) {
         if self.now.monotonic < self.calls.loss_explains_end_until
             && let Phase::Ended { reason, .. } = &mut self.calls.phase
-            && matches!(
-                reason,
-                EndReason::Remote | EndReason::Rejected | EndReason::Failed
-            )
+            && let Some(explained) = match reason {
+                EndReason::Remote => Some(EndReason::NetworkLost),
+                // Nobody declined it: it never got through.
+                EndReason::Rejected => Some(EndReason::Failed),
+                _ => None,
+            }
         {
-            *reason = EndReason::NetworkLost;
+            *reason = explained;
             self.calls_changed();
         }
     }
@@ -729,7 +736,6 @@ impl Phone {
             _ if collision.is_some() => self.end(EndReason::Failed),
             Outcome::Busy => self.end(EndReason::Busy),
             Outcome::NoAnswer => self.end(EndReason::NoAnswer),
-            Outcome::Refused(Some(NO_SERVICE)) => self.end(EndReason::NetworkLost),
             _ => self.end_by_network(EndReason::Failed),
         }
         // A caller who could not be rejected may be why. The list will tell.

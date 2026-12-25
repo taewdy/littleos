@@ -96,7 +96,7 @@ Five unanswered probes show as no modem. If the port disconnects, that shows at 
 - Incoming: `RING` then `+CLIP: "<number>",<type>`, both repeated about every 3 s. Withheld is `+CLIP: "",128,,,,1`.
 - Second incoming call during a call: `+CCWA: "<number>",<type>,1,` (TS 27.007 clause 7.12 has the last comma; it is optional here), or status 5 in `+CLCC`. The phone sends `AT+CHLD=0` and logs a missed call. `RING` while a call exists is treated the same way.
 - End codes, unsolicited after `ATD` returned `OK`: `BUSY`, `NO ANSWER`, `NO CARRIER`. `NO CARRIER` is a remote hang up if active, a refusal if alerting, a failure if dialling, and a caller giving up if incoming.
-- Network loss during a call: the modem sends `+CREG: 2` (or 0) and then `NO CARRIER`. The other order also works if both come within 2 s.
+- Network loss during a call: the modem sends `+CREG: 2` (or 0) and then `NO CARRIER`. The other order also works if both come within 2 s. An outgoing call that had not been answered then ends as failed, not as lost, because it was never up. The same holds if the modem refuses it for lack of service (`+CME ERROR: 30`) or is unplugged.
 - Call collision: `ATD` fails and `RING` has been seen. The outgoing call is logged as unsuccessful and the incoming one is offered to the person. `NO CARRIER` could also mean that the caller gave up, so then `AT+CLCC` decides, and the number is dialled again if no call is listed.
 - Hanging up: the state is `Ending` until `AT+CLCC` no longer lists the call or an end code comes. If `AT+CHUP` fails or the call is still listed, `AT+CHUP` is repeated every second without limit. A different call found in that list is taken over. `ERROR` to `AT+CLCC` means the modem has no list; then `OK` to `AT+CHUP` is believed.
 

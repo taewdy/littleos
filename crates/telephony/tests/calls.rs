@@ -86,11 +86,11 @@ fn every_state_and_event() {
         ("NO DIALTONE",   ["=", "=", "Failed", "Failed", "Failed", "Remote", "incoming", "Remote", "Local", "="]),
         ("OK",            ["=", "=", "dialing", "=", "=", "=", "active", "=", "=", "="]),
         ("ERROR",         ["=", "=", "Failed", "=", "=", "=", "incoming", "=", "=", "="]),
-        ("+CME ERROR: 30", ["=", "=", "NetworkLost", "=", "=", "=", "incoming", "=", "=", "="]),
+        ("+CME ERROR: 30", ["=", "=", "Failed", "=", "=", "=", "incoming", "=", "=", "="]),
         ("+CREG: 2",      ["=", "=", "=", "=", "=", "=", "=", "=", "=", "="]),
-        ("+CREG: 2|NO CARRIER", ["=", "=", "NetworkLost", "NetworkLost", "NetworkLost", "NetworkLost", "NetworkLost", "NetworkLost", "Local", "="]),
+        ("+CREG: 2|NO CARRIER", ["=", "=", "Failed", "Failed", "Failed", "NetworkLost", "NetworkLost", "NetworkLost", "Local", "="]),
         // A number that may not have reached the modem is dialled when it is back.
-        ("disconnect",    ["=", "=", "=", "NetworkLost", "NetworkLost", "NetworkLost", "NetworkLost", "NetworkLost", "Local", "="]),
+        ("disconnect",    ["=", "=", "=", "Failed", "Failed", "NetworkLost", "NetworkLost", "NetworkLost", "Local", "="]),
     ];
     for (event, row) in table {
         for (state, expected) in states.into_iter().zip(row) {
@@ -241,6 +241,18 @@ fn a_caller_who_gives_up_is_missed_with_or_without_an_end_code() {
     }
     assert_eq!(name(&rig.call()), "Remote");
     assert_eq!(rig.store.calls.pop().unwrap().kind, CallKind::Missed);
+}
+
+/// Somebody who dials 000 must not think they had been connected.
+#[test]
+fn a_call_that_never_connected_is_not_called_lost() {
+    for state in ["sent", "accepted", "alerting"] {
+        for lines in ["NO CARRIER|+CREG: 2", "+CREG: 2|NO CARRIER"] {
+            let mut rig = setup(state);
+            rig.say(lines);
+            assert_eq!(name(&rig.call()), "Failed", "{lines} while {state}");
+        }
+    }
 }
 
 #[test]
