@@ -466,26 +466,6 @@ fn golden_bytes() {
     );
 }
 
-/// A disk whose only change is this record, built without the code under test.
-fn with_record(record: &[u8]) -> Sim {
-    let sim = Sim::new(SMALL);
-    open(&sim).unwrap();
-    let mut image = sim.image();
-    let mut frame = b"\xFFLJ1\x02\0\0\0\x01\0\0\0\0\0\0\0\0\0\0\0".to_vec();
-    frame.extend((record.len() as u32).to_le_bytes());
-    let mut crc = !0_u32;
-    for byte in frame.iter().chain(record) {
-        crc ^= *byte as u32;
-        for _ in 0..8 {
-            crc = crc >> 1 ^ if crc & 1 == 1 { 0xEDB8_8320 } else { 0 };
-        }
-    }
-    frame.extend((!crc).to_le_bytes());
-    frame.extend(record);
-    image[1024..][..frame.len()].copy_from_slice(&frame);
-    Sim::from(image)
-}
-
 /// The theme byte was a dark flag at first. Such disks still open.
 #[test]
 fn settings_written_with_the_dark_flag() {

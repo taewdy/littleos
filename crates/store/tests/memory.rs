@@ -76,6 +76,23 @@ fn peak_heap_at_every_limit() {
     let mut store = Store::open(&mut disk).unwrap();
     ask(&mut store, DataRequest::ListThreads { offset: 0 });
     let opening = PEAK.load(Relaxed) - base;
-    println!("{count} messages, peak heap running {running}, after restart {opening}");
-    assert!(running.max(opening) < 7 << 20);
+    drop(store);
+    // Damage in both regions' first frames, so whichever is in use recovers.
+    for region in [1, 1 + 16_384] {
+        disk.0[(region + 1) * 512 + 100] ^= 1;
+    }
+    PEAK.store(base, Relaxed);
+    let mut store = Store::open(&mut disk).unwrap();
+    assert!(health(&mut store).0);
+    let threads = ask(&mut store, DataRequest::ListThreads { offset: 0 });
+    let DataReply::Threads { total, .. } = threads else {
+        panic!()
+    };
+    assert!(total as usize > count * 9 / 10);
+    let recovering = PEAK.load(Relaxed) - base;
+    println!(
+        "{count} messages, peak heap running {running}, after restart {opening}, \
+         recovering {recovering}"
+    );
+    assert!(running.max(opening).max(recovering) < 7 << 20);
 }

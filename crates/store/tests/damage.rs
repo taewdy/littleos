@@ -320,9 +320,12 @@ fn one_bad_sector_costs_one_frame() {
                 assert!(sim.image()[region.clone()] == bad[region.clone()], "{what}");
                 // It is found again, without another recovery.
                 let written = sim.written();
-                let mut store = open(&sim).unwrap();
-                assert_eq!(view(&mut store), expected.view(), "{what}");
+                let mut reopened = open(&sim).unwrap();
+                assert_eq!(view(&mut reopened), expected.view(), "{what}");
                 assert_eq!(sim.written(), written);
+                if way % 2 == 0 {
+                    store = reopened;
+                }
                 // No ID of the lost frame can come back.
                 let DataReply::Id(id) = ask(&mut store, contact(0, "000")) else {
                     panic!("{what}")
@@ -333,6 +336,8 @@ fn one_bad_sector_costs_one_frame() {
                 let skip = 512 * (sector == 0) as usize;
                 let kept = region.start + skip..region.end;
                 assert!(sim.image()[kept.clone()] == bad[kept], "{what}");
+                let gone = &sim.image()[region.start..][..skip];
+                assert!(gone.iter().all(|b| *b == 0), "{what}");
             }
         }
         assert!(lost_something > 40, "{lost_something}");
@@ -471,6 +476,9 @@ fn the_copy_cannot_be_written() {
                 model.apply(&ack);
                 assert_eq!(ask(&mut store, ack), DataReply::Done);
                 assert_eq!(view(&mut store), model.view());
+                let start = layout(&image).header * 512;
+                let region = start..start + REGION * 512;
+                assert!(sim.image()[region.clone()] == image[region], "from {from}");
                 assert_eq!(view(&mut open(&sim).unwrap()), model.view());
                 continue;
             }
@@ -668,4 +676,113 @@ fn a_damaged_foreign_disk_is_never_written() {
     let sim = Sim::from(other);
     assert_eq!(open(&sim).unwrap_err(), OpenError::Corrupt);
     assert_eq!(sim.written(), 0);
+}
+
+/// The highest ID may be mentioned only in the frame that is lost and in the
+/// region before.
+#[test]
+fn ids_of_the_region_before_count() {
+    let sim = with_record(&[11, 0x40, 0x4B, 0x4C, 0]);
+    let mut store = open(&sim).unwrap();
+    while layout(&sim.image()).header == 1 {
+        let set = |code| DataRequest::SetHomeCountry { code };
+        ask(&mut store, set(61));
+        ask(&mut store, set(82));
+    }
+    let layout = layout(&sim.image());
+    let mut bad = sim.image();
+    bad[layout.frames[0].0.start * 512 + 30] ^= 1;
+    let mut store = open(&Sim::from(bad)).unwrap();
+    assert!(health(&mut store).0);
+    let DataReply::Id(id) = ask(&mut store, contact(0, "000")) else {
+        panic!()
+    };
+    assert!(id > 5_000_000);
+}
+
+/// A compaction is abandoned, the messages are deleted, and a shorter
+/// compaction takes its place. Neither what the first left in the spare region nor
+/// what the second did not overwrite may bring messages back.
+#[test]
+fn an_abandoned_compaction_is_not_recovered() {
+    let message = |id, number: &str, text: String| DataRequest::SaveMessage {
+        message: Message {
+            id,
+            number: number.into(),
+            text,
+            time: 1,
+            state: MessageState::Sent,
+        },
+    };
+    let toggle = |n: usize| DataRequest::SetMessageState {
+        id: 1,
+        state: [MessageState::Sent, MessageState::Delivered][n % 2],
+    };
+    // Damage to each sector gives what the frames in use say, and no more.
+    let check = |image: &[u8]| {
+        let layout = layout(image);
+        let sectors = layout.frames.iter().map(|(s, _)| s.start);
+        for (n, at) in [layout.header].into_iter().chain(sectors).enumerate() {
+            let mut bad = image.to_vec();
+            bad[at * 512 + 9] ^= 1;
+            let lost = n.checked_sub(1);
+            let mut store = open(&Sim::from(bad)).unwrap();
+            let read = layout.without(lost);
+            let last = lost == Some(layout.frames.len() - 1);
+            let expected = if last { read } else { recovered(read) };
+            assert!(view(&mut store) == expected.view(), "sector {at}");
+        }
+    };
+    let sim = Sim::new(SMALL);
+    let mut store = open(&sim).unwrap();
+    for n in 0..142 {
+        let number = if n < 102 { "000" } else { "111" };
+        ask(&mut store, message(0, number, "a".repeat(300)));
+    }
+    let large = message(142, "111", "글".repeat(600));
+    for n in 0.. {
+        let copy = Sim::from(sim.image());
+        ask(&mut open(&copy).unwrap(), large.clone());
+        if copy.written() > 10 {
+            break;
+        }
+        ask(&mut store, toggle(n));
+    }
+    let image = sim.image();
+    let mut abandoned = 0;
+    for at in 0..8 {
+        let sim = Sim::from(image.clone());
+        let mut store = open(&sim).unwrap();
+        let count = sim.0.borrow().count;
+        sim.0.borrow_mut().fail = count + at..count + at + 1;
+        let reply = ask(&mut store, large.clone());
+        if reply != DataReply::Fault(Fault::Storage) {
+            continue;
+        }
+        if layout(&sim.image()).header != layout(&image).header {
+            // The change failed after its compaction.
+            continue;
+        }
+        abandoned += 1;
+        for number in ["000", "111"] {
+            let number = number.into();
+            let deleted = ask(&mut store, DataRequest::DeleteThread { number });
+            assert_eq!(deleted, DataReply::Done);
+        }
+        let change = |n: usize| DataRequest::SetHomeCountry {
+            code: [61, 82][n % 2],
+        };
+        ask(&mut store, change(0));
+        check(&sim.image());
+        let before = layout(&sim.image()).header;
+        let mut n = 1;
+        while layout(&sim.image()).header == before {
+            ask(&mut store, change(n));
+            n += 1;
+        }
+        ask(&mut store, change(n));
+        ask(&mut store, change(n + 1));
+        check(&sim.image());
+    }
+    assert!(abandoned >= 4, "{abandoned}");
 }
