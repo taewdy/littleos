@@ -18,10 +18,12 @@ extern crate alloc;
 
 mod journal;
 mod record;
+mod service;
 mod state;
 mod threads;
 
 pub use journal::{Disk, DiskError, MIN_SECTORS, OpenError};
+pub use service::Service;
 pub use state::{MAX_CALLS, MAX_MESSAGES};
 
 use alloc::vec;

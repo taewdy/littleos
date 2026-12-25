@@ -292,7 +292,7 @@ fn an_abandoned_compaction_leaves_nothing_behind() {
                 model.apply(&large);
             }
             sim.0.borrow_mut().fail = 0..0;
-            let mut check = |store: &mut Store<Sim>, model: &mut Model, request: DataRequest| {
+            let check = |store: &mut Store<Sim>, model: &mut Model, request: DataRequest| {
                 step(store, model, request);
                 sim.cut_power(&mut Rng(at + 71));
                 *store = open(&sim).unwrap();
