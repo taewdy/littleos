@@ -45,7 +45,7 @@ impl PhoneRequest {
             | Self::DismissEnded
             | Self::Tone { .. }
             | Self::RetrySms { .. } => &[Ui],
-            Self::Position | Self::CancelQueued => &[Location],
+            Self::Position | Self::CancelQueued | Self::SendOutcome { .. } => &[Location],
         }
     }
 

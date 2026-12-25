@@ -61,15 +61,18 @@ A record is a tag byte and its fields. "Short text" has a u8 byte length, "long 
 | 7 | Delete calls | ascending ID list |
 | 8 | Calls seen | none |
 | 9 | Settings | language u8, large text flag, theme u8, 24-hour flag, UTC offset in minutes i16 |
-| 10 | Sharing | enabled flag, interval in minutes u16, sent-before flag, last sent u64 (0 if never), ID list of recipients |
+| 10 | Sharing, old form | enabled flag, interval in minutes u16, last tried (flag, then u64), ID list of recipients |
 | 11 | Next ID | id u32 |
 | 12 | Recovery | unacknowledged flag, generation of the damaged region u64 (0 if none is kept) |
 | 13 | Home country | country calling code u16, not 0 |
+| 14 | Sharing | enabled flag, interval in minutes u16, last tried (flag, then u64), last sent (flag, then u64), ID list of recipients |
 
 - Message state: 0 received unread, 1 received read, 2 sending, 3 sent, 4 delivered, 5 failed.
 - Call kind: 0 outgoing, 1 incoming, 2 missed, 3 rejected. Language: 0 English, 1 Korean. Theme: 0 light, 1 dark, 2 terminal.
 - Contact, Message and Call replace any item with the same ID. Naming an absent item has no effect.
 - One counter numbers contacts, messages and calls. Next ID keeps it after the items are gone, so no ID is ever reused.
+- Last tried is written before texts are sent. Last sent means that the network accepted one of them. A flag of 0 means never, and then the time is 0.
+- Record 10 is read but no longer written. Its one time was called last sent but was written before sending, so it is read as last tried, with last sent empty.
 - A snapshot leaves out records 12 and 13 while there is nothing to say.
 - Text limits are 40 characters for a name, 20 for a number and 600 for a message.
 
@@ -135,7 +138,7 @@ Step 1 matters after an error in step 3: the new header might have reached the d
 
 A quarter of the region is kept free so that a change always fits after compaction. The rest, less worst-case framing, is shared:
 
-- R here is the region size. The 2,027 bytes were the size of the largest settings, sharing and next ID records. Records 12 and 13 came later and fit into the free quarter, so that a full disk still opens.
+- R here is the region size. The 2,027 bytes were the size of the largest settings, sharing and next ID records. Records 12 and 13 and the longer record 14 came later and fit into the free quarter, so that a full disk still opens.
 - total = floor(0.75 × (R − 1) × 512 / 32,768) × 30,242 − 2,027, at most 4 MiB
 - calls get a sixteenth of the total, at most 50,000 bytes. Contacts and messages get the remainder.
 
@@ -162,5 +165,6 @@ Country codes come from the ITU-T [List of Recommendation ITU-T E.164 assigned c
 - Newer software reads version 1 or upgrades it. An upgrade must be crash-safe and must leave the version 1 data intact until it has finished.
 - Exception, made before any release: the theme byte began as a dark flag, and value 2 was added without a new version. Records with 0 or 1 keep their meaning. Development builds from before then refuse a disk set to the terminal theme.
 - A second exception, also before any release: records 12 and 13 were added without a new version. Disks from before then open unchanged, which `a_disk_from_before_health_still_opens` tests on the bytes of one. Development builds from before then refuse a disk with these records.
+- A third exception, also before any release: record 14 replaced record 10. Old records stay readable, tested on the same bytes. Development builds from before then refuse a disk with record 14.
 - Older software refuses newer disks and leaves them untouched.
 - Tag numbers are never reused.

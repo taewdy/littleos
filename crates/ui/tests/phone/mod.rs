@@ -82,6 +82,7 @@ impl Services {
                 enabled: false,
                 recipients: Vec::new(),
                 interval_minutes: 60,
+                last_tried: None,
                 last_sent: None,
             },
             call: CallState::Idle,
@@ -434,7 +435,9 @@ impl Services {
                 self.notes |= notify::MESSAGES_CHANGED;
                 PhoneReply::Queued(*id)
             }
-            PhoneRequest::Position | PhoneRequest::CancelQueued => panic!("not for the interface"),
+            PhoneRequest::Position
+            | PhoneRequest::CancelQueued
+            | PhoneRequest::SendOutcome { .. } => panic!("not for the interface"),
         }
     }
 
@@ -457,6 +460,7 @@ impl Services {
                     enabled: true,
                     recipients: recipients.clone(),
                     interval_minutes: *interval_minutes,
+                    last_tried: None,
                     last_sent: None,
                 };
                 self.notes |= notify::SHARING_CHANGED;

@@ -146,6 +146,7 @@ fn off() -> Sharing {
         enabled: false,
         recipients: Vec::new(),
         interval_minutes: DEFAULT_INTERVAL,
+        last_tried: None,
         last_sent: None,
     }
 }
@@ -267,14 +268,15 @@ impl Sharer {
                 recipients,
                 interval_minutes,
             } => {
-                let last_sent = match &self.sharing {
-                    Some(old) if old.enabled && enabled => old.last_sent,
-                    _ => None,
+                let (last_tried, last_sent) = match &self.sharing {
+                    Some(old) if old.enabled && enabled => (old.last_tried, old.last_sent),
+                    _ => (None, None),
                 };
                 let wanted = Sharing {
                     enabled,
                     recipients,
                     interval_minutes,
+                    last_tried,
                     last_sent,
                 };
                 check::sharing(&wanted)?;
@@ -582,7 +584,7 @@ impl Sharer {
                 return Some(self.now.monotonic);
             }
             let interval = u64::from(s.interval_minutes) * 60;
-            let wait = match s.last_sent {
+            let wait = match s.last_tried {
                 None => 0,
                 Some(last) => last
                     .saturating_add(interval)
@@ -669,9 +671,9 @@ impl Sharer {
                     return self.apply(sharing);
                 }
                 share.recipients = sharing.recipients.iter().copied().collect();
-                share.previous = sharing.last_sent;
+                share.previous = sharing.last_tried;
                 self.sharing = Some(Sharing {
-                    last_sent: Some(self.now.wall),
+                    last_tried: Some(self.now.wall),
                     ..sharing
                 });
                 share.step = Step::Record;
@@ -726,7 +728,7 @@ impl Sharer {
 
     fn restore(&mut self, mut share: Share) {
         if let Some(sharing) = &mut self.sharing {
-            sharing.last_sent = share.previous;
+            sharing.last_tried = share.previous;
         }
         share.step = Step::Restore;
         self.job = Some(Job::Share(share));

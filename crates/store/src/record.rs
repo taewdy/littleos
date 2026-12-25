@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use littleos_proto::{
     CallKind, CallRecord, Contact, Fault, Id, Language, MAX_CONTACTS, MAX_NAME_CHARS,
     MAX_NUMBER_CHARS, MAX_TEXT_CHARS, Message, MessageState, Reader, Settings, Sharing, Theme,
-    Writer,
+    Time, Writer,
 };
 
 /// Creates or replaces, unless named otherwise.
@@ -45,7 +45,7 @@ pub const MAX_ITEM: usize = 18 + MAX_NUMBER_CHARS * 4 + MAX_TEXT_CHARS * 4;
 
 /// The rest of a snapshot at its largest: next ID, settings, sharing, recovery
 /// and home country.
-pub const MAX_FIXED: usize = 5 + 7 + 15 + MAX_CONTACTS * 4 + 10 + 3;
+pub const MAX_FIXED: usize = 5 + 7 + 24 + MAX_CONTACTS * 4 + 10 + 3;
 
 pub fn contact_size(contact: &Contact) -> usize {
     7 + contact.name.len() + contact.number.len()
@@ -186,10 +186,10 @@ impl Record {
                 w.raw(&settings.utc_offset_minutes.to_le_bytes());
             }
             Self::Sharing(sharing) => {
-                w.raw(&[10, sharing.enabled as u8]);
+                w.raw(&[14, sharing.enabled as u8]);
                 w.raw(&sharing.interval_minutes.to_le_bytes());
-                w.raw(&[sharing.last_sent.is_some() as u8]);
-                w.raw(&sharing.last_sent.unwrap_or(0).to_le_bytes());
+                put_time(w, sharing.last_tried);
+                put_time(w, sharing.last_sent);
                 put_ids(w, &sharing.recipients);
             }
             Self::NextId(id) => {
@@ -254,11 +254,12 @@ impl Record {
                 clock_24h: flag(r)?,
                 utc_offset_minutes: i16::from_le_bytes(r.array()?),
             }),
-            10 => {
+            tag @ (10 | 14) => {
                 let enabled = flag(r)?;
                 let interval_minutes = u16::from_le_bytes(r.array()?);
-                let sent = flag(r)?;
-                let time = u64::from_le_bytes(r.array()?);
+                let last_tried = time(r)?;
+                // 10 is the old form. Its one time was written before sending.
+                let last_sent = if tag == 14 { time(r)? } else { None };
                 let recipients = ids(r)?;
                 if recipients.len() > MAX_CONTACTS {
                     return Err(Fault::Malformed);
@@ -267,7 +268,8 @@ impl Record {
                     enabled,
                     recipients,
                     interval_minutes,
-                    last_sent: sent.then_some(time),
+                    last_tried,
+                    last_sent,
                 })
             }
             11 => Self::NextId(id(r)?),
@@ -284,6 +286,11 @@ impl Record {
     }
 }
 
+fn put_time(w: &mut Writer, time: Option<Time>) {
+    w.raw(&[time.is_some() as u8]);
+    w.raw(&time.unwrap_or(0).to_le_bytes());
+}
+
 fn put_ids(w: &mut Writer, ids: &[Id]) {
     w.raw(&(ids.len() as u16).to_le_bytes());
     for id in ids {
@@ -297,6 +304,12 @@ fn byte(r: &mut Reader) -> Result<u8, Fault> {
 
 fn flag(r: &mut Reader) -> Result<bool, Fault> {
     pick(&[false, true], byte(r)?)
+}
+
+fn time(r: &mut Reader) -> Result<Option<Time>, Fault> {
+    let known = flag(r)?;
+    let time = u64::from_le_bytes(r.array()?);
+    Ok(known.then_some(time))
 }
 
 fn pick<T: Copy>(table: &[T], code: u8) -> Result<T, Fault> {

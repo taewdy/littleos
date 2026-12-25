@@ -34,6 +34,7 @@ fn share(p: &mut Phone) {
         enabled: true,
         recipients: vec![1, 3],
         interval_minutes: 60,
+        last_tried: Some(NOW - 1500),
         last_sent: Some(NOW - 1500),
     };
     p.app.notified(notify::SHARING_CHANGED);

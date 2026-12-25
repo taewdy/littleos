@@ -346,7 +346,7 @@ structs! {
         language: Plain, large_text: Plain, theme: Plain, clock_24h: Plain,
         utc_offset_minutes: Plain
     }
-    Sharing { enabled: Plain, recipients: Recipients, interval_minutes: Plain, last_sent: Plain }
+    Sharing { enabled: Plain, recipients: Recipients, interval_minutes: Plain, last_tried: Plain, last_sent: Plain }
     Network { registration: Plain, bars: Plain }
     Fix { latitude_e6: Plain, longitude_e6: Plain, accuracy_m: Plain, time: Plain }
 }
@@ -424,6 +424,7 @@ enums! {
         7 RetrySms { id: Plain },
         8 Position,
         9 CancelQueued,
+        10 SendOutcome { id: Plain },
     }
     PhoneReply {
         0 Done,
@@ -432,6 +433,7 @@ enums! {
         3 Position(fix: Plain),
         4 Fault(fault: Plain),
         5 Cancelled { in_flight: Plain },
+        6 Outcome { state: Plain },
     }
     LocationRequest {
         0 Status,

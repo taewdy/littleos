@@ -43,16 +43,18 @@ fn off() -> Sharing {
         enabled: false,
         recipients: vec![],
         interval_minutes: 60,
+        last_tried: None,
         last_sent: None,
     }
 }
 
-fn on(last_sent: Option<Time>) -> Sharing {
+fn on(last_tried: Option<Time>) -> Sharing {
     Sharing {
         enabled: true,
         recipients: vec![1, 2],
         interval_minutes: 30,
-        last_sent,
+        last_tried,
+        last_sent: None,
     }
 }
 
@@ -309,7 +311,7 @@ fn every_interval_sends_once_to_each() {
             rig.wait(SECOND);
             assert_eq!(rig.sent.len(), 2 * round);
         }
-        assert_eq!(rig.stored.last_sent, Some(rig.wall));
+        assert_eq!(rig.stored.last_tried, Some(rig.wall));
     }
 }
 
@@ -462,7 +464,7 @@ fn a_deleted_contact_gets_nothing() {
     rig.ask(LocationRequest::ShareNow);
     assert!(rig.sent.is_empty());
     assert_eq!(rig.fault(), Some(Fault::NotFound));
-    assert_eq!(rig.stored.last_sent, Some(WALL));
+    assert_eq!(rig.stored.last_tried, Some(WALL));
     rig.stored = off();
     rig.sharer.data_changed(rig.now());
     rig.run();
@@ -602,6 +604,7 @@ fn a_failure_is_shown_and_tried_again_calmly() {
         (rig.position, rig.sms) = (position, sms);
         rig.configure(true, vec![1], 15);
         assert_eq!(rig.fault(), Some(Fault::NotFound));
+        assert_eq!(rig.stored.last_tried, None, "not counted as tried");
         assert_eq!(rig.stored.last_sent, None, "not claimed as sent");
         let before = rig.done;
         rig.wait(4 * MINUTE);

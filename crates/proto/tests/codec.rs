@@ -50,7 +50,8 @@ fn sharing(recipients: usize) -> Sharing {
         enabled: true,
         recipients: (0..recipients as u32).collect(),
         interval_minutes: 15,
-        last_sent: Some(u64::MAX),
+        last_tried: Some(u64::MAX),
+        last_sent: Some(u64::MAX - 1),
     }
 }
 const STATES: [MessageState; 6] = [
@@ -151,6 +152,7 @@ fn data_requests() -> Vec<DataRequest> {
         },
         SetSharing {
             sharing: Sharing {
+                last_tried: Some(1),
                 last_sent: None,
                 ..sharing(0)
             },
@@ -229,6 +231,7 @@ fn phone_requests() -> Vec<PhoneRequest> {
         RetrySms { id: 1 },
         Position,
         CancelQueued,
+        SendOutcome { id: 9 },
     ]
 }
 fn phone_replies() -> Vec<PhoneReply> {
@@ -264,6 +267,9 @@ fn phone_replies() -> Vec<PhoneReply> {
     let mut all = vec![
         PhoneReply::Done,
         PhoneReply::Queued(4),
+        PhoneReply::Outcome {
+            state: MessageState::Failed,
+        },
         PhoneReply::Cancelled {
             in_flight: u32::MAX,
         },

@@ -136,6 +136,10 @@ pub struct Sharing {
     pub recipients: Vec<Id>,
     /// 15..=1440.
     pub interval_minutes: u16,
+    /// Stored before each round of texts, so that a crash cannot repeat it. The
+    /// interval counts from here.
+    pub last_tried: Option<Time>,
+    /// The network accepted the text to at least one recipient.
     pub last_sent: Option<Time>,
 }
 
@@ -326,6 +330,10 @@ pub enum PhoneRequest {
     /// [location] Cancels every message this sender queued that is not already
     /// on its way. Replies `Cancelled`.
     CancelQueued,
+    /// [location] What became of a message this sender queued, `NotFound` for any
+    /// other. Replies `Outcome`. `MESSAGES_CHANGED` tells the sender when such a
+    /// message has settled.
+    SendOutcome { id: Id },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -341,6 +349,9 @@ pub enum PhoneReply {
     /// `in_flight` messages were already on their way and could not be stopped.
     Cancelled {
         in_flight: u32,
+    },
+    Outcome {
+        state: MessageState,
     },
 }
 

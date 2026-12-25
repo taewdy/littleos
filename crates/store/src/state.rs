@@ -49,6 +49,7 @@ impl Default for State {
                 enabled: false,
                 recipients: Vec::new(),
                 interval_minutes: 60,
+                last_tried: None,
                 last_sent: None,
             },
             next_id: 1,

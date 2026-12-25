@@ -509,6 +509,9 @@ fn a_disk_from_before_health_still_opens() {
     assert_eq!(seen.settings.theme, Theme::Terminal);
     assert_eq!(seen.sharing.recipients, [2, 1]);
     assert!(seen.sharing.enabled);
+    // It was written before sending, so it says no more than that.
+    let times = (seen.sharing.last_tried, seen.sharing.last_sent);
+    assert_eq!(times, (Some(9), None));
     let home = DataRequest::SetHomeCountry { code: 61 };
     assert_eq!(ask(&mut store, home), DataReply::Done);
     assert_eq!(view(&mut open(&sim).unwrap()), view(&mut store));
@@ -520,8 +523,46 @@ fn golden_bytes_of_health() {
     assert_eq!(health(&mut store), (false, false, Some(61)));
     let mut store = open(&with_record(&[12, 1, 7, 0, 0, 0, 0, 0, 0, 0])).unwrap();
     assert!(health(&mut store).0);
-    for bad in [&[13, 0, 0][..], &[12, 2, 7, 0, 0, 0, 0, 0, 0, 0], &[14]] {
+    for bad in [&[13, 0, 0][..], &[12, 2, 7, 0, 0, 0, 0, 0, 0, 0], &[15]] {
         let sim = with_record(bad);
         assert_eq!(open(&sim).unwrap_err(), OpenError::Corrupt);
     }
+}
+
+/// Tag 10 was one time, written before sending. Tag 14 has both.
+#[test]
+fn golden_bytes_of_sharing() {
+    let old = [10, 1, 30, 0, 1, 9, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0];
+    let mut store = open(&with_record(&old)).unwrap();
+    let mut expected = Sharing {
+        enabled: true,
+        recipients: vec![1],
+        interval_minutes: 30,
+        last_tried: Some(9),
+        last_sent: None,
+    };
+    assert_eq!(sharing(&mut store), expected);
+    let mut new = vec![14, 1, 30, 0];
+    new.extend([1, 9, 0, 0, 0, 0, 0, 0, 0]);
+    new.extend([1, 7, 0, 0, 0, 0, 0, 0, 0]);
+    new.extend([1, 0, 1, 0, 0, 0]);
+    expected.last_sent = Some(7);
+    let mut store = open(&with_record(&new)).unwrap();
+    assert_eq!(sharing(&mut store), expected);
+    // What the store writes, twice.
+    let sim = Sim::new(SMALL);
+    let mut store = open(&sim).unwrap();
+    let contact = Contact {
+        id: 0,
+        name: "Sam".into(),
+        number: "000".into(),
+    };
+    ask(&mut store, DataRequest::SaveContact { contact });
+    ask(&mut store, DataRequest::SetSharing { sharing: expected });
+    for sector in [3, 4] {
+        assert_eq!(sim.image()[sector * 512 + 28..][..new.len()], new);
+    }
+    new[13] = 2;
+    let error = open(&with_record(&new)).unwrap_err();
+    assert_eq!(error, OpenError::Corrupt);
 }

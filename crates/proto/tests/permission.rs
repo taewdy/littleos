@@ -99,6 +99,7 @@ fn data() {
         enabled: false,
         recipients: vec![],
         interval_minutes: 15,
+        last_tried: None,
         last_sent: None,
     };
     let all = [
@@ -157,6 +158,7 @@ fn phone() {
         RetrySms { id: 1 },
         Position,
         CancelQueued,
+        SendOutcome { id: 1 },
     ];
     verify("PhoneRequest", Program::Phone, &all, PhoneRequest::permits);
 }

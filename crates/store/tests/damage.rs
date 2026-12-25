@@ -26,6 +26,11 @@ impl<'a> Bytes<'a> {
         let length = self.int(n) as usize;
         String::from_utf8(self.take(length).to_vec()).unwrap()
     }
+    fn time(&mut self) -> Option<Time> {
+        let known = self.int(1) == 1;
+        let time = self.int(8);
+        known.then_some(time)
+    }
     fn ids(&mut self) -> Vec<Id> {
         let count = self.int(2);
         (0..count).map(|_| self.int(4) as Id).collect()
@@ -114,7 +119,18 @@ fn replay(model: &mut Model, body: &[u8]) {
                 model.sharing = Sharing {
                     enabled,
                     interval_minutes,
-                    last_sent: sent.then_some(time),
+                    last_tried: sent.then_some(time),
+                    last_sent: None,
+                    recipients: b.ids(),
+                };
+            }
+            14 => {
+                let (enabled, interval_minutes) = (b.int(1) == 1, b.int(2) as u16);
+                model.sharing = Sharing {
+                    enabled,
+                    interval_minutes,
+                    last_tried: b.time(),
+                    last_sent: b.time(),
                     recipients: b.ids(),
                 };
             }
@@ -211,6 +227,7 @@ fn share(enabled: bool, recipients: Vec<Id>) -> DataRequest {
             enabled,
             recipients,
             interval_minutes: 60,
+            last_tried: None,
             last_sent: None,
         },
     }
@@ -438,7 +455,8 @@ fn damaged() -> (Vec<u8>, Model) {
     let layout = layout(&image);
     let mut bad = image;
     let lost = layout.frames.len() - 5;
-    bad[layout.frames[lost].0.start * 512 + 40] ^= 1;
+    // In the checksum. Later bytes of a short frame are padding.
+    bad[layout.frames[lost].0.start * 512 + 24] ^= 1;
     (bad, recovered(layout.without(Some(lost))))
 }
 

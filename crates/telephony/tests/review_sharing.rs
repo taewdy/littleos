@@ -21,7 +21,8 @@ impl World {
             enabled: true,
             recipients: (1..=n).collect(),
             interval_minutes: 60,
-            last_sent: Some(WALL),
+            last_tried: Some(WALL),
+            last_sent: None,
         };
         let contacts = (1..=n)
             .map(|id| Contact {

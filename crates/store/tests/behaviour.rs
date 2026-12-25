@@ -53,7 +53,8 @@ fn share(recipients: Vec<Id>) -> DataRequest {
         enabled: true,
         recipients,
         interval_minutes: 30,
-        last_sent: Some(5),
+        last_tried: Some(5),
+        last_sent: Some(4),
     };
     DataRequest::SetSharing { sharing }
 }
@@ -201,7 +202,8 @@ fn deleting_the_last_recipient_turns_sharing_off() {
         enabled: false,
         recipients: vec![],
         interval_minutes: 30,
-        last_sent: Some(5),
+        last_tried: Some(5),
+        last_sent: Some(4),
     };
     assert_eq!(sharing(&mut store), off);
     ask(&mut store, share(vec![a, b]));

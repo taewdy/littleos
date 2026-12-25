@@ -101,6 +101,7 @@ fn sharing_rules() {
         enabled,
         recipients: recipients.to_vec(),
         interval_minutes,
+        last_tried: None,
         last_sent: None,
     };
     for interval in 0..=u16::MAX {

@@ -303,6 +303,7 @@ impl Default for Model {
                 enabled: false,
                 recipients: vec![],
                 interval_minutes: 60,
+                last_tried: None,
                 last_sent: None,
             },
             next: 1,
@@ -661,7 +662,8 @@ pub fn change(rng: &mut Rng, model: &Model, long: usize) -> DataRequest {
                     enabled: rng.below(3) > 0,
                     recipients,
                     interval_minutes: rng.pick(&[14, 15, 60]),
-                    last_sent: rng.pick(&[None, Some(time)]),
+                    last_tried: rng.pick(&[None, Some(time)]),
+                    last_sent: rng.pick(&[None, Some(time + 1)]),
                 },
             }
         }
