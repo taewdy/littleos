@@ -86,6 +86,12 @@ fn main() -> i64 {
         DataReply::Fault(Fault::Full) => rt::log!("contact refused: full"),
         other => fail(format!("contact: {other:?}")),
     }
+    let DataReply::Health { recovered, .. } = ask(DataRequest::GetHealth) else {
+        fail("no health".into());
+    };
+    if recovered {
+        rt::log!("check recovered");
+    }
     rt::log!("check read {} starts {} in {} us", read, starts, took);
     let _ = rt::call(Program::Phone, b"go", &mut [0; 8], FOREVER);
     park();

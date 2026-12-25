@@ -4,7 +4,8 @@ Usage: python3 programs/data/check.py [--target-dir DIR] [--rounds N] [--full]
 
 Two clients stand in for Phone and Ui. QEMU is killed at random moments while
 they write, then booted again on the same image, where everything acknowledged
-has to be there. Killing QEMU loses guest memory but not writes the host already
+has to be there. Then one bit of that image is flipped and it is booted again.
+Killing QEMU loses guest memory but not writes the host already
 has, so this does not test flushing: crates/store/tests/durability.rs does.
 --full also fills a 16 MiB disk to its limit and times it.
 """
@@ -69,10 +70,11 @@ def check_kills(image, disk, rounds):
             assert acknowledged <= read <= acknowledged + 1, (acknowledged, read)
             if start == rounds - 1:
                 break
-            # By progress, not time, so that a slow host tests as much.
-            target = read + rng.randrange(20, 120)
+            # By progress, not time, so that a slow host tests as much. The disk
+            # holds about 1400 messages, and a full one would test nothing more.
+            target = read + rng.randrange(20, 100)
             machine.wait(lambda _: saved(machine) >= target, 300, "progress")
-            time.sleep(rng.uniform(0, 0.1))
+            time.sleep(rng.uniform(0, 0.02))
         serial = machine.serial()
         assert b"FAILED" not in serial and b"refused" not in serial, serial[-900:]
         acknowledged = max(read, saved(machine))
@@ -106,6 +108,42 @@ def check_unusable(image, disk):
         print(f"PASS {name}: answers {fault.decode()}, left untouched")
 
 
+def check_damage(image, disk):
+    """Uses the disk that check_kills leaves. One bit of a change that a later one
+    replaced is flipped, so nothing the clients check may be missing."""
+    content = bytearray(disk.read_bytes())
+    region = int.from_bytes(content[12:16], "little")
+
+    def generation(start):
+        header = content[start * 512 :][:16]
+        return int.from_bytes(header[8:], "little") if header[0] == 0xFF else 0
+
+    start = max((1, 1 + region), key=generation)
+    changes = []
+    for sector in range(start + 1, start + region):
+        frame = content[sector * 512 :][:512]
+        if frame[:5] == b"\xffLJ1\x02" and frame[8:16] == content[start * 512 + 8 :][:8]:
+            size = int.from_bytes(frame[20:24], "little")
+            changes.append((sector, bytes(frame[28 : 28 + size])))
+    replaced = [s for s, body in changes[:-4] if body[0] == 3 and body.endswith(b"!")]
+    content[replaced[len(replaced) // 2] * 512 + 30] ^= 1
+    disk.write_bytes(content)
+    for boots in range(2):
+        with boot(image, "data-damage", disk) as machine:
+            wait(machine, rb"check recovered", 120)
+            read, _, _ = wait(machine, rb"check read \d+ starts \d+ in \d+ us", 120)
+            if boots == 0:
+                expected = read
+        assert b"FAILED" not in machine.serial(), machine.serial()[-900:]
+        # The clients save more after each start.
+        assert read >= expected > 100
+        if boots == 0:
+            after = disk.read_bytes()
+            other = 1 + region if start == 1 else 1
+            assert after[other * 512 :][:8] == b"\xffREGION1", "no recovered copy"
+    print(f"PASS damaged change: recovered, all {expected} messages kept")
+
+
 def check_full(image, disk):
     disk.write_bytes(bytes(16 << 20))
     with boot(image, "data-full", disk) as machine:
@@ -128,6 +166,7 @@ def main():
         disk = Path(scratch) / "disk.img"
         check_unusable(image, disk)
         check_kills(image, disk, options.rounds)
+        check_damage(image, disk)
         if options.full:
             check_full(image, disk)
 
