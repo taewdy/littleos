@@ -180,7 +180,7 @@ def hang_up_refused(phone, person, case, references):
     if never:
         if tries < 2:
             raise AssertionError(f"The phone tried to hang up only {tries} time(s)")
-        phone.says("still up", "still trying to end the call", never=("Call ended",))
+        phone.says("still up", "Ending", "trying to end the call", never=("Call ended",))
         return
     phone.record.wait("ended_by_phone", 1, since=mark)
     # A normal end puts itself away after five seconds.

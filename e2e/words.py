@@ -87,8 +87,13 @@ def complaint(lines: list[Line], says=(), never=()) -> str:
 
 def below(lines: list[Line], text: str) -> str:
     """The next line under the one that says exactly this, such as a message's state."""
+
+    def letters(text):
+        # The edge of a bubble may be read as a stroke beside the text.
+        return "".join(c for c in plain(text) if c.isalnum())
+
     for at, line in enumerate(lines):
-        if plain(line.text) == plain(text):
+        if letters(line.text) == letters(text):
             under = [other for other in lines[at + 1 :] if other.top > line.top + 15]
             return under[0].text if under else ""
     raise AssertionError(f"No line says {text!r}, only {[line.text for line in lines]}")
