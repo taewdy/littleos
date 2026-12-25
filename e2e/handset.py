@@ -23,6 +23,7 @@ import words
 
 import qemu  # noqa: F401  Adds the simulator to the import path.
 from phone import devices, ensure_disk, machine
+from record import show
 from server import Simulator
 
 WIDTH, HEIGHT = 480, 800
@@ -74,8 +75,15 @@ class Handset:
                 self.check()
         finally:
             self.cut_power()
+            self._save_record()
             self.simulator.close()
             shutil.rmtree(self._sockets, ignore_errors=True)
+
+    def _save_record(self):
+        """What the modem saw, with seconds since the start."""
+        events = list(self.record.events)
+        lines = [f"{event.at - events[0].at:8.2f} {show(event)}" for event in events]
+        (self.results / "record.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     # Power
 
@@ -167,6 +175,15 @@ class Handset:
         entries = read_log(self.disk_log.read_bytes())
         self.disk.write_bytes(after_power_loss(self._base, entries, seed))
         return len(entries)
+
+    def log_length(self) -> int:
+        """How many writes and flushes the disk has seen since the phone was switched on."""
+        return len(read_log(self.disk_log.read_bytes()))
+
+    def cut_power_for_replay(self):
+        """The disk as it was when switched on, and all that happened to it since."""
+        self.cut_power()
+        return self._base, read_log(self.disk_log.read_bytes())
 
     def _watch(self, pipe, tail):
         recent = b""

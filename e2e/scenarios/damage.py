@@ -2,6 +2,7 @@
 
 import json
 import re
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -51,6 +52,8 @@ def scenario(phone, case: Damage, references) -> None:
         (part,) = phone.modem.deliver_sms(number, text)
         phone.record.wait("sms_acknowledged", 20, id=part)
     phone.show("before the damage")
+    # The very last moments before a cut cannot be told from an interrupted write.
+    time.sleep(5)
     phone.cut_power_losing_unflushed_writes()
 
     disk = phone.disk.read_bytes()

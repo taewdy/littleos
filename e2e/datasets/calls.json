@@ -1,6 +1,6 @@
 {
   "number": "15550100",
-  "outgoing": ["answer", "busy", "refuse", "ignore"],
+  "outgoing": ["answer", "busy", "refuse", "ignore", "cancel as it rings", "end as they answer"],
   "incoming": [
     {"name": "incoming-answer-and-end", "plan": "answer and end", "number": "+15550100"},
     {"name": "incoming-answer-and-be-left", "plan": "answer and be left", "number": "+15550100"},

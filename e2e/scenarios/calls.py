@@ -1,12 +1,15 @@
 """TEL-001: answer, decline, make and end calls, and see how each one ended."""
 
 import json
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
 from person import CLOCK, DURATION, HOME_CLOCK, WAYS, Person, ready
 
-OUTGOING = ("answer", "busy", "refuse", "ignore")
+OUTGOING = ("answer", "busy", "refuse", "ignore", "cancel as it rings", "end as they answer")
+# "Calling", "Ringing" or "In call".
+CALL_STATE = (20, 84, 440, 46)
 # What the person is told about a call that nobody took.
 UNANSWERED = {
     "busy": "They're on another call",
@@ -36,7 +39,7 @@ def cases(dataset: Path) -> list[Call]:
         for plan in data["outgoing"]:
             if plan not in OUTGOING:
                 raise ValueError(f"Unknown plan {plan!r}")
-            out.append(Call(f"outgoing-{plan}-{way}", way, plan, False, data["number"]))
+            out.append(Call(f"outgoing-{plan.replace(' ', '-')}-{way}", way, plan, False, data["number"]))
     if not out or len({case.name for case in out}) != len(out):
         raise ValueError("Expected calls with distinct names")
     return out
@@ -98,7 +101,34 @@ def incoming(phone, person, case, references):
     phone.look(references, f"call-ended-{who}", ("Call ended", *caller), [CLOCK, DURATION])
 
 
+def ended_at_once(phone, person, case):
+    """Given a call that the person no longer wants
+    When they end it in the very moment that the screen changes
+    Then one press is enough, since it means the same before and after.
+    """
+    rings = case.plan == "cancel as it rings"
+    # Ringing starts at once, but the phone has to find out.
+    phone.modem.on_dial("ignore" if rings else "answer", after=5.0)
+    person.dial(case.number)
+    person.call()
+    phone.record.wait("dial_attempt", 10)
+    if not rings:
+        phone.says("ringing", "Ringing", case.number)
+    before = phone.glance().crop(CALL_STATE)
+    deadline = time.monotonic() + 15
+    while phone.glance().crop(CALL_STATE) == before:
+        if time.monotonic() > deadline:
+            raise AssertionError("The call never changed, so nothing was tested")
+    mark = phone.record.mark()
+    # Not person.end_call(), which waits as people do for a call that comes in.
+    person.tap(240, 732) if person.by_touch else person.press("end")
+    phone.show("ended at once")
+    phone.record.wait("ended_by_phone", 4, since=mark, number=case.number)
+
+
 def outgoing(phone, person, case, references):
+    if case.plan in ("cancel as it rings", "end as they answer"):
+        return ended_at_once(phone, person, case)
     phone.modem.on_dial(case.plan, after=3.0)
     person.dial(case.number)
     phone.look(references, f"dialler-{case.way}", (case.number,), [CLOCK])

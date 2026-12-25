@@ -65,6 +65,7 @@ A scenario holds the phone as a person would. [handset.py](handset.py) presses k
 | [home_settings](scenarios/home_settings.py), [themes](scenarios/themes.py) | UI-001 | Clock, signal and counts; every setting and appearance lasts |
 | [location](scenarios/location.py), [revoking](scenarios/revoking.py) | LOC-001 | Only chosen people, only while it is on, nothing after it stopped |
 | [damage](scenarios/damage.py) | REL-001 | One flipped bit on the disk loses at most the record it hit |
+| [power_cuts](scenarios/power_cuts.py) | REL-001 | Losing power around a save never looks like damage |
 | [crash](scenarios/crash.py) | REL-001 | Each service crashes when idle, in a call, sending and sharing |
 
 Calls to emergency numbers go only to the simulator and say nothing about real emergency calling. Nothing here is evidence about hardware.
