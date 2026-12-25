@@ -18,8 +18,10 @@ FRIEND = "+15550100"
 # The phone waits at most a second for the text. The rest allows for a slow host.
 # A silent modem cannot hear anything before the text is finished.
 LIMIT = 3.0
+# Bars or words at the top left, and the time below the first message.
+SIGNAL, FIRST_TIME = (0, 0, 200, 44), (0, 238, 396, 32)
 FIRST, SECOND = "Hello", "Next"
-NOT_SENT = ("Notsent",)
+FAILED = ("Not delivered",)
 
 
 @dataclass(frozen=True)
@@ -202,22 +204,23 @@ def late_result(phone, person, case, references):
     # The phone stops waiting after 60 seconds, and still knows a late result
     # two minutes later (modem.md).
     stay_awake(phone, submitted.at + 62 - time.time())
-    states(phone, "gave up on the first", {FIRST: NOT_SENT})
+    states(phone, "gave up on the first", {FIRST: FAILED})
     mark = phone.record.mark()
     phone.modem.on_send("ignore")
     person.strokes(taps(SECOND))
     person.send()
-    states(phone, "second is waiting", {FIRST: NOT_SENT, SECOND: ("Sending",)})
+    states(phone, "second is waiting", {FIRST: FAILED, SECOND: ("Sending",)})
     phone.record.wait("sms_sent", 20, text=FIRST)
     states(phone, "after the late result", {FIRST: ("Sent",), SECOND: ("Sending",)})
     # The second may be handed over now, but the network never confirms it.
     stay_awake(phone, 70)
     if phone.record.find("sms_sent", text=SECOND, since=mark):
         raise AssertionError("The second text went out, so nothing was tested")
-    states(phone, "in the end", {FIRST: ("Sent",), SECOND: NOT_SENT})
+    states(phone, "in the end", {FIRST: ("Sent",), SECOND: FAILED})
     name = f"late-result{'-silent' * case.silent}"
-    phone.look(references, name, (FIRST, SECOND, "Not sent"),
-               [CLOCK, (0, 230, 300, 200)])  # fmt: skip
+    # A modem that was silent for so long may still be shown as missing.
+    ignore = [CLOCK, FIRST_TIME, *[SIGNAL] * case.silent]
+    phone.look(references, name, (FIRST, SECOND, "Not delivered. Select to try again."), ignore)
 
 
 def stay_awake(phone, seconds):
@@ -254,6 +257,6 @@ def states(phone, step, wanted):
 
 
 def is_state(line, allowed) -> bool:
-    """The line is a time and a state. "Not sent" must not pass for "Sent"."""
+    """The line is a time and a state. "Not delivered" must not pass for "Delivered"."""
     words = "".join(c for c in plain(line) if c.isalpha())
-    return any(words.startswith(plain(state)) for state in allowed)
+    return any(words.startswith("".join(c for c in plain(state) if c.isalpha())) for state in allowed)

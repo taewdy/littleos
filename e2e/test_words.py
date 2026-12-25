@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest import mock
 
 import words
-from scenarios.busy_modem import NOT_SENT, is_state
+from scenarios.busy_modem import FAILED, is_state
 from screen import References, Screen
 from test_handset import FakeHandset
 from test_reading import draw
@@ -28,11 +28,12 @@ class Words(unittest.TestCase):
         self.assertEqual(complaint(lines("sharing was", "turned off"), ("was turned off",)), "")
 
     def test_each_message_has_the_state_below_it(self):
-        shown = lines("| Hello", "05:06 • Sent", "Next", "05:07 • Not sent. Select to try again.")
+        shown = lines("| Hello", "05:06 • Sent", "Next", "Not delivered. Select to try again.")
         self.assertTrue(is_state(below(shown, "Hello"), ("Sent",)))
-        self.assertTrue(is_state(below(shown, "Next"), NOT_SENT))
+        self.assertTrue(is_state(below(shown, "Next"), FAILED))
         self.assertFalse(is_state(below(shown, "Next"), ("Sent",)))
-        self.assertFalse(is_state(below(shown, "Hello"), NOT_SENT))
+        self.assertFalse(is_state(below(shown, "Next"), ("Delivered",)))
+        self.assertFalse(is_state(below(shown, "Hello"), FAILED))
         with self.assertRaisesRegex(AssertionError, "No line says 'Other'"):
             below(shown, "Other")
 

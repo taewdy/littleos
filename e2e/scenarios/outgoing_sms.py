@@ -10,12 +10,15 @@ from person import CLOCK, WAYS, Person, ready
 FATES = ("delivered", "sent", "refused then retried", "not delivered", "no network")
 
 
+# The same for a text that the network refused and one that it could not deliver.
+FAILED = "Not delivered. Select to try again."
 # What the conversation says, and what would be untrue.
 STATES = {
-    "failed": ("Not sent", ("Delivered", "Sending")),
-    "not-delivered": ("Not sent", ("Delivered", "Sending")),
+    "failed": (FAILED, ("Not sent", "Sending")),
+    "not-delivered": (FAILED, ("Not sent", "Sending")),
     "sent": ("Sent", ("Not sent", "Delivered", "Sending")),
-    "delivered": ("Delivered", ("Not sent", "Sending")),
+    # "Not delivered" has the word in it, but must not pass for it.
+    "delivered": ("Delivered", ("Not delivered", "Not sent", "Sending")),
 }
 
 
@@ -72,7 +75,7 @@ def scenario(phone, case: Outgoing, references) -> None:
         says, never = STATES[state]
         # Of a long text only the end may be on the screen.
         short = (case.text,) if len(case.text) < 20 else ()
-        phone.look(references, name, (says, "Pat", *short), [CLOCK, times(state)], 75, never)
+        phone.look(references, name, (says, "Pat", *short), [CLOCK, *times(state)], 75, never)
 
     if case.fate in ("refused then retried", "no network"):
         look("failed")
@@ -97,8 +100,13 @@ def scenario(phone, case: Outgoing, references) -> None:
 
 
 def times(state):
-    """The time is to the left of the state, below a bubble of one line."""
-    return (0, 238, 396 if state == "sent" else 326, 32)
+    """The time is to the left of the state, below a bubble of one line.
+
+    A failure has no time, and all of its words count.
+    """
+    if state in ("failed", "not-delivered"):
+        return []
+    return [(0, 238, 396 if state == "sent" else 326, 32)]
 
 
 def given_fate(phone, fate):
