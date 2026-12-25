@@ -339,11 +339,14 @@ impl<'a, H: Hardware, D: Devices> Kernel<'a, H, D> {
             Syscall::PortRead => {
                 allow(rights.port)?;
                 self.check(me, x[0], x[1], true)?;
+                // Reports a missing link even for an empty buffer.
+                self.devices.port_read(&mut [])?;
                 self.read_port(me, x[0], x[1])
             }
             Syscall::PortWrite => {
                 allow(rights.port)?;
                 self.check(me, x[0], x[1], false)?;
+                self.devices.port_write(&[])?;
                 let sent = self.each_chunk(me, x[0], x[1], |this, _, chunk| {
                     this.devices.port_write(chunk)
                 })?;
@@ -615,6 +618,9 @@ impl<'a, H: Hardware, D: Devices> Kernel<'a, H, D> {
         const SIZE: u64 = size_of::<littleos_abi::InputEvent>() as u64;
         let len = max.checked_mul(SIZE).ok_or(Error::BadPointer)?;
         self.check(me, address, len, true)?;
+        if !self.devices.has_input() {
+            return Err(Error::Unavailable);
+        }
         let mut count = 0;
         while count < max {
             let event = match self.devices.input_read() {

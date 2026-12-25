@@ -1,0 +1,11 @@
+[package]
+name = "rt"
+description = "Entry point, heap and safe system calls for LittleOS programs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+littleos-abi = { path = "../../crates/abi" }
+littleos-proto = { path = "../../crates/proto" }

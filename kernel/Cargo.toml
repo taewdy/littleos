@@ -11,6 +11,9 @@ publish = false
 [features]
 # Debug text from the Log system call and user fault reports on serial.
 trace = []
+# Deliberate kernel faults after boot, for tests/kernel_boot.py only.
+probe-stack = []
+probe-text = []
 
 [dependencies]
 littleos-abi = { path = "../crates/abi" }

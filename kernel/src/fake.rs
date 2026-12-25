@@ -171,6 +171,9 @@ impl Devices for Phone {
             ..Events::default()
         }
     }
+    fn has_input(&self) -> bool {
+        self.input.is_some()
+    }
     fn input_read(&mut self) -> Result<Option<InputEvent>, Error> {
         Ok(self.input.as_mut().ok_or(Error::Unavailable)?.pop_front())
     }

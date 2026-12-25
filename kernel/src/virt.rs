@@ -1,5 +1,8 @@
-//! Single-core QEMU virt-11.1 with the MMU off and PL011 UART0 at reset.
+//! Registers of the single-core QEMU virt-11.1 board: PL011 UART0, GICv2,
+//! PL031 clock, virtio-mmio slots and the Arm generic timer.
 
+use core::arch::asm;
+use core::ops::Range;
 use core::ptr::{read_volatile, write_volatile};
 
 const UART0: usize = 0x0900_0000;
@@ -45,11 +48,130 @@ fn read_flags() -> u32 {
     unsafe { read_volatile(FLAGS as *const u32) }
 }
 
-/// Wait for interrupts, returning to sleep on any spurious wakeup.
+const DISTRIBUTOR: usize = 0x0800_0000;
+const CPU_INTERFACE: usize = 0x0801_0000;
+const CLOCK: usize = 0x0901_0000;
+pub(super) const VIRTIO: usize = 0x0a00_0000;
+pub(super) const VIRTIO_STRIDE: usize = 0x200;
+pub(super) const VIRTIO_SLOTS: usize = 32;
+/// Interrupt of the first slot. Shared peripheral 16 is interrupt ID 48.
+pub(super) const VIRTIO_INTERRUPT: u32 = 48;
+/// EL1 virtual timer, private peripheral 11.
+const TIMER_INTERRUPT: u32 = 27;
+
+/// Everything the kernel maps as device memory, in whole pages.
+pub(super) const REGISTERS: [Range<u64>; 5] = [
+    DISTRIBUTOR as u64..DISTRIBUTOR as u64 + 0x1000,
+    CPU_INTERFACE as u64..CPU_INTERFACE as u64 + 0x2000,
+    UART0 as u64..UART0 as u64 + 0x1000,
+    CLOCK as u64..CLOCK as u64 + 0x1000,
+    VIRTIO as u64..VIRTIO as u64 + (VIRTIO_SLOTS * VIRTIO_STRIDE) as u64,
+];
+
+fn gic_write(register: usize, value: u32) {
+    // SAFETY: Callers pass aligned GICv2 registers of this board.
+    unsafe { write_volatile(register as *mut u32, value) };
+}
+
+/// Route the timer and virtio interrupts to this CPU.
+pub(super) fn init_interrupts() {
+    const PRIORITY_MASK: usize = CPU_INTERFACE + 4;
+    // Every interrupt stays at reset priority 0 and level-triggered.
+    for id in core::iter::once(TIMER_INTERRUPT)
+        .chain(VIRTIO_INTERRUPT..VIRTIO_INTERRUPT + VIRTIO_SLOTS as u32)
+    {
+        let targets = DISTRIBUTOR + 0x800 + id as usize;
+        if id >= 32 {
+            // SAFETY: GICD_ITARGETSR is byte accessible.
+            unsafe { write_volatile(targets as *mut u8, 1) };
+        }
+        gic_write(DISTRIBUTOR + 0x100 + id as usize / 32 * 4, 1 << (id % 32));
+    }
+    gic_write(DISTRIBUTOR, 1);
+    gic_write(PRIORITY_MASK, 0xff);
+    gic_write(CPU_INTERFACE, 1);
+}
+
+/// An acknowledged interrupt. Dropping it lets the next one in.
+pub(super) struct Interrupt(u32);
+
+impl Interrupt {
+    pub(super) fn number(&self) -> u32 {
+        self.0 & 0x3ff
+    }
+}
+
+impl Drop for Interrupt {
+    fn drop(&mut self) {
+        gic_write(CPU_INTERFACE + 0x10, self.0);
+    }
+}
+
+pub(super) fn next_interrupt() -> Option<Interrupt> {
+    // SAFETY: Reading GICC_IAR acknowledges the interrupt, ended on drop.
+    let id = unsafe { read_volatile((CPU_INTERFACE + 0xc) as *const u32) };
+    // 1020 and above mean nothing is pending.
+    let interrupt = (id & 0x3ff < 1020).then_some(Interrupt(id))?;
+    if interrupt.number() == TIMER_INTERRUPT {
+        // Level triggered: quiet it before ending it.
+        set_alarm(None);
+    }
+    Some(interrupt)
+}
+
+/// Ticks per second of the generic timer.
+fn frequency() -> u128 {
+    let hertz: u64;
+    // SAFETY: Reads a constant register.
+    unsafe { asm!("mrs {}, cntfrq_el0", out(reg) hertz, options(nomem, nostack)) };
+    u128::from(hertz.max(1))
+}
+
+const NANOSECONDS: u128 = 1_000_000_000;
+
+pub(super) fn now() -> u64 {
+    let ticks: u64;
+    // SAFETY: Reads the counter. The barrier stops it being read early.
+    unsafe { asm!("isb", "mrs {}, cntvct_el0", out(reg) ticks, options(nomem, nostack)) };
+    (u128::from(ticks) * NANOSECONDS / frequency()) as u64
+}
+
+/// Interrupt at this time since boot, or not at all.
+pub(super) fn set_alarm(at: Option<u64>) {
+    let (ticks, enable) = match at {
+        // Rounded up, so the time has come when the interrupt arrives.
+        Some(at) => {
+            let ticks = (u128::from(at) * frequency()).div_ceil(NANOSECONDS);
+            (u64::try_from(ticks).unwrap_or(u64::MAX), 1_u64)
+        }
+        None => (0, 0),
+    };
+    // SAFETY: The kernel is the only user of the EL1 virtual timer.
+    unsafe {
+        asm!("msr cntv_cval_el0, {}", "msr cntv_ctl_el0, {}", "isb",
+            in(reg) ticks, in(reg) enable, options(nomem, nostack));
+    }
+}
+
+/// Unix seconds from the PL031.
+pub(super) fn wall_clock() -> u64 {
+    // SAFETY: The data register is readable at any time.
+    u64::from(unsafe { read_volatile(CLOCK as *const u32) })
+}
+
+/// Sleep until an interrupt is pending, even a masked one.
+pub(super) fn wait() {
+    // SAFETY: This kernel runs privileged on ARM64. WFI does not touch the
+    // stack or condition flags and may resume at any time. The barrier lets
+    // earlier memory and device writes finish first.
+    unsafe { asm!("dsb sy", "wfi", options(nostack, preserves_flags)) };
+}
+
+/// Stop for good. No interrupt source is left to end the sleep.
 pub(super) fn halt() -> ! {
+    set_alarm(None);
+    gic_write(CPU_INTERFACE, 0);
     loop {
-        // SAFETY: This kernel runs privileged on ARM64. WFI does not touch
-        // memory, the stack or condition flags and may resume at any time.
-        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)) };
+        wait();
     }
 }

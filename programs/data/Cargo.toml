@@ -1,0 +1,15 @@
+[package]
+name = "data"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "data"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+rt = { path = "../rt" }

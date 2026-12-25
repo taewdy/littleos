@@ -1,0 +1,3 @@
+# Relative to this workspace, where Cargo runs the linker.
+[target.aarch64-unknown-none-softfloat]
+rustflags = ["-Clink-arg=-Tprogram.ld", "-Clink-arg=-zmax-page-size=4096"]

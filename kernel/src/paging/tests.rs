@@ -21,8 +21,8 @@ fn nothing_is_writable_and_executable_and_kernel_pages_exclude_el0() {
             assert_eq!(ap & 1 == 1, user, "EL0 access {kind:?} {access:?}");
             assert_eq!(ap & 2 == 0, access == ReadWrite, "writable");
             let execute = access == Execute && kind != Device;
-            assert_eq!(pxn, !(execute && !user), "privileged execute");
-            assert_eq!(uxn, !(execute && user), "unprivileged execute");
+            assert_eq!(pxn, !execute || user, "privileged execute");
+            assert_eq!(uxn, !execute || !user, "unprivileged execute");
             assert_eq!(d >> 10 & 1, 1, "access flag");
             assert_eq!(d >> 11 & 1 == 1, user, "not global");
             // Attribute index 0 is device memory, 1 is normal memory.

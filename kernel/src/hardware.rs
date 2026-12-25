@@ -103,6 +103,7 @@ pub trait Devices {
     fn waiting(&self) -> Events;
     fn display(&self) -> Option<Display>;
     fn sectors(&self) -> Option<u64>;
+    fn has_input(&self) -> bool;
     fn input_read(&mut self) -> Result<Option<InputEvent>, Error>;
     fn port_read(&mut self, out: &mut [u8]) -> Result<usize, Error>;
     fn port_write(&mut self, data: &[u8]) -> Result<usize, Error>;

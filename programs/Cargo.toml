@@ -1,0 +1,14 @@
+# EL0 programs. Built for bare-metal ARM64, apart from hosted crates.
+[workspace]
+members = ["rt", "init", "data", "phone", "location", "ui", "selftest"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[profile.release]
+panic = "abort"
+opt-level = 2
