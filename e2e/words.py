@@ -23,7 +23,8 @@ function run([path, width, height]) {
   const request = $.VNRecognizeTextRequest.alloc.init
   request.recognitionLevel = 0
   request.usesLanguageCorrection = false
-  request.recognitionLanguages = $(['en-US', 'ko-KR'])
+  // With English first it cannot read a Korean screen. This way it reads both.
+  request.recognitionLanguages = $(['ko-KR', 'en-US'])
   const url = $.NSURL.fileURLWithPath(path)
   const handler = $.VNImageRequestHandler.alloc.initWithURLOptions(url, $({}))
   if (!handler.performRequestsError($([request]), null)) throw new Error('not readable')
