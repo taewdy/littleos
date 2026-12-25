@@ -61,48 +61,84 @@ fn code<T: PartialEq>(table: &[T], value: &T) -> u8 {
     table.iter().position(|v| v == value).unwrap_or(0xFF) as u8
 }
 
-impl Record {
-    pub fn encode(&self) -> Result<Vec<u8>, Fault> {
-        let mut w = Writer::new();
+fn put_contact(w: &mut Writer, contact: &Contact) {
+    w.raw(&[1]);
+    w.raw(&contact.id.to_le_bytes());
+    w.short_text(&contact.name, MAX_NAME_CHARS);
+    w.short_text(&contact.number, MAX_NUMBER_CHARS);
+}
+
+fn put_message(w: &mut Writer, message: &Message) {
+    w.raw(&[3]);
+    w.raw(&message.id.to_le_bytes());
+    w.short_text(&message.number, MAX_NUMBER_CHARS);
+    w.raw(&message.time.to_le_bytes());
+    w.raw(&[code(&STATES, &message.state)]);
+    w.long_text(&message.text, MAX_TEXT_CHARS);
+}
+
+fn put_call(w: &mut Writer, call: &CallRecord) {
+    w.raw(&[6]);
+    w.raw(&call.id.to_le_bytes());
+    w.short_text(&call.number, MAX_NUMBER_CHARS);
+    w.raw(&[code(&KINDS, &call.kind)]);
+    w.raw(&call.time.to_le_bytes());
+    w.raw(&call.seconds.to_le_bytes());
+    w.raw(&[call.unseen as u8]);
+}
+
+/// One record of a snapshot. Borrowed, because copying thousands of items on a
+/// fragmented heap is slow.
+pub enum Entry<'a> {
+    Contact(&'a Contact),
+    Message(&'a Message),
+    Call(&'a CallRecord),
+    /// Next ID, settings or sharing.
+    Fixed(Record),
+}
+
+impl Entry<'_> {
+    /// Exact, or for `Fixed` at least enough.
+    pub fn size(&self) -> usize {
         match self {
-            Self::Contact(contact) => {
-                w.raw(&[1]);
-                w.raw(&contact.id.to_le_bytes());
-                w.short_text(&contact.name, MAX_NAME_CHARS);
-                w.short_text(&contact.number, MAX_NUMBER_CHARS);
-            }
+            Self::Contact(contact) => contact_size(contact),
+            Self::Message(message) => message_size(message),
+            Self::Call(call) => call_size(call),
+            Self::Fixed(_) => MAX_FIXED,
+        }
+    }
+
+    pub fn put(&self, w: &mut Writer) {
+        match self {
+            Self::Contact(contact) => put_contact(w, contact),
+            Self::Message(message) => put_message(w, message),
+            Self::Call(call) => put_call(w, call),
+            Self::Fixed(record) => record.put(w),
+        }
+    }
+}
+
+impl Record {
+    pub fn put(&self, w: &mut Writer) {
+        match self {
+            Self::Contact(contact) => put_contact(w, contact),
+            Self::Message(message) => put_message(w, message),
+            Self::Call(call) => put_call(w, call),
             Self::DeleteContact(id) => {
                 w.raw(&[2]);
                 w.raw(&id.to_le_bytes());
             }
-            Self::Message(message) => {
-                w.raw(&[3]);
-                w.raw(&message.id.to_le_bytes());
-                w.short_text(&message.number, MAX_NUMBER_CHARS);
-                w.raw(&message.time.to_le_bytes());
-                w.raw(&[code(&STATES, &message.state)]);
-                w.long_text(&message.text, MAX_TEXT_CHARS);
-            }
             Self::MessageStates(state, ids) => {
                 w.raw(&[4, code(&STATES, state)]);
-                put_ids(&mut w, ids);
+                put_ids(w, ids);
             }
             Self::DeleteMessages(ids) => {
                 w.raw(&[5]);
-                put_ids(&mut w, ids);
-            }
-            Self::Call(call) => {
-                w.raw(&[6]);
-                w.raw(&call.id.to_le_bytes());
-                w.short_text(&call.number, MAX_NUMBER_CHARS);
-                w.raw(&[code(&KINDS, &call.kind)]);
-                w.raw(&call.time.to_le_bytes());
-                w.raw(&call.seconds.to_le_bytes());
-                w.raw(&[call.unseen as u8]);
+                put_ids(w, ids);
             }
             Self::DeleteCalls(ids) => {
                 w.raw(&[7]);
-                put_ids(&mut w, ids);
+                put_ids(w, ids);
             }
             Self::CallsSeen => w.raw(&[8]),
             Self::Settings(settings) => {
@@ -120,14 +156,13 @@ impl Record {
                 w.raw(&sharing.interval_minutes.to_le_bytes());
                 w.raw(&[sharing.last_sent.is_some() as u8]);
                 w.raw(&sharing.last_sent.unwrap_or(0).to_le_bytes());
-                put_ids(&mut w, &sharing.recipients);
+                put_ids(w, &sharing.recipients);
             }
             Self::NextId(id) => {
                 w.raw(&[11]);
                 w.raw(&id.to_le_bytes());
             }
         }
-        w.finish()
     }
 
     /// Checks structure only. The rules in `proto::check` may tighten later and

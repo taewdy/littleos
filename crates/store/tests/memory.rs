@@ -77,5 +77,5 @@ fn peak_heap_at_every_limit() {
     ask(&mut store, DataRequest::ListThreads { offset: 0 });
     let opening = PEAK.load(Relaxed) - base;
     println!("{count} messages, peak heap running {running}, after restart {opening}");
-    assert!(running.max(opening) < 8 << 20);
+    assert!(running.max(opening) < 7 << 20);
 }

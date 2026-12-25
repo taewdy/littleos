@@ -10,7 +10,7 @@
 //! removes the oldest calls. Reading, deleting, state changes, settings and
 //! sharing always fit.
 //!
-//! Heap: under 8 MiB at every limit at once, measured by `tests/memory.rs`.
+//! Heap: under 7 MiB at every limit at once, measured by `tests/memory.rs`.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -36,11 +36,10 @@ use littleos_abi::notify::{
 };
 use littleos_proto::{
     CallKind, CallRecord, Contact, DataReply, DataRequest, Fault, Id, MAX_CONTACTS, Message,
-    MessageState, Settings, Sharing, Thread, check, page,
+    MessageState, Settings, Sharing, Thread, Writer, check, page,
 };
 use record::Record;
 use state::State;
-use threads::Grouping;
 
 /// A notification to send after the reply. Every program that may read the
 /// changed data is told, including the one that changed it.
@@ -147,11 +146,9 @@ impl<D: Disk> Store<D> {
     /// Makes the records durable as one unit, then applies them. Replay uses the
     /// same `apply`, so memory equals what a restart would load.
     fn commit(&mut self, records: Vec<Record>) -> Result<(), Fault> {
-        let mut body = Vec::new();
-        for record in &records {
-            body.extend(record.encode()?);
-        }
-        self.journal.append(&body, &self.state)?;
+        let mut body = Writer::new();
+        records.iter().for_each(|record| record.put(&mut body));
+        self.journal.append(&body.finish()?, &self.state)?;
         for record in records {
             self.state.apply(record);
         }
@@ -250,7 +247,7 @@ impl<D: Disk> Store<D> {
     }
 
     fn list_threads(&self, offset: u32) -> DataReply {
-        let mut threads = Grouping::new(&self.state.messages).threads();
+        let mut threads = threads::threads(&self.state.messages);
         threads.sort_unstable_by_key(|t| Reverse((t.last.time, t.last.id)));
         DataReply::Threads {
             total: threads.len() as u32,
@@ -264,10 +261,7 @@ impl<D: Disk> Store<D> {
 
     /// Everything in the same thread as `number`, in ID order.
     fn thread(&self, number: &str) -> Vec<&Message> {
-        let grouping = Grouping::new(&self.state.messages);
-        let key = grouping.key(number);
-        let all = self.state.messages.iter();
-        all.filter(|m| grouping.key(&m.number) == key).collect()
+        threads::thread(&self.state.messages, number)
     }
 
     fn mark_read(&mut self, number: &str) -> Outcome {

@@ -10,7 +10,7 @@ use crate::state::State;
 use alloc::vec;
 use alloc::vec::Vec;
 use littleos_abi::SECTOR;
-use littleos_proto::Fault;
+use littleos_proto::{Fault, Writer};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DiskError;
@@ -425,25 +425,24 @@ impl<D: Disk> Journal<D> {
         let end = self.start(spare + 1);
         let mut at = self.start(spare) + 1;
         let mut frames = 0;
-        let mut body = Vec::with_capacity(SNAPSHOT_FRAME);
-        let mut records = state.snapshot();
-        loop {
-            let record = records.next().transpose()?;
-            let size = record.as_ref().map_or(SNAPSHOT_FRAME, Vec::len);
-            if HEADER + body.len() + size > SNAPSHOT_FRAME {
-                if at + frame_sectors(body.len()) > end {
-                    return Err(Fault::Full);
-                }
-                let header = frame_header(SNAPSHOT, generation, frames, &body);
-                write_frame(&mut self.disk, at, &header, &body).map_err(storage)?;
-                at += frame_sectors(body.len());
-                frames += 1;
-                body.clear();
+        let mut entries = state.snapshot().peekable();
+        while entries.peek().is_some() {
+            let mut body = Writer::with_capacity(SNAPSHOT_FRAME);
+            while let Some(entry) =
+                entries.next_if(|e| HEADER + body.len() + e.size() <= SNAPSHOT_FRAME)
+            {
+                entry.put(&mut body);
             }
-            match record {
-                Some(record) => body.extend(record),
-                None => break,
+            let body = body.finish()?;
+            // Neither can happen within the limits. Better an error than a loop
+            // or a snapshot that runs into the other region.
+            if body.is_empty() || at + frame_sectors(body.len()) > end {
+                return Err(Fault::Full);
             }
+            let header = frame_header(SNAPSHOT, generation, frames, &body);
+            write_frame(&mut self.disk, at, &header, &body).map_err(storage)?;
+            at += frame_sectors(body.len());
+            frames += 1;
         }
         self.disk.flush().map_err(storage)?;
         self.spare_marked = true;

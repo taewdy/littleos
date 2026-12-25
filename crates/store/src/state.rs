@@ -1,10 +1,10 @@
 //! Everything stored, in memory.
 use crate::journal::{Limits, OpenError};
-use crate::record::{self, Record};
+use crate::record::{self, Entry, Record};
 use alloc::string::String;
 use alloc::vec::Vec;
 use littleos_proto::{
-    CallRecord, Contact, Fault, Id, Language, MAX_CONTACTS, Message, Reader, Settings, Sharing,
+    CallRecord, Contact, Id, Language, MAX_CONTACTS, Message, Reader, Settings, Sharing,
 };
 
 pub const MAX_MESSAGES: usize = 10_000;
@@ -178,16 +178,16 @@ impl State {
     }
 
     /// Records that rebuild this state from nothing, one at a time.
-    pub fn snapshot(&self) -> impl Iterator<Item = Result<Vec<u8>, Fault>> {
+    pub fn snapshot(&self) -> impl Iterator<Item = Entry<'_>> {
         let fixed = [
             Record::NextId(self.next_id),
             Record::Settings(self.settings),
             Record::Sharing(self.sharing.clone()),
         ];
-        let contacts = self.contacts().cloned().map(Record::Contact);
-        let messages = self.messages.iter().cloned().map(Record::Message);
-        let calls = self.calls.iter().cloned().map(Record::Call);
-        let all = fixed.into_iter().chain(contacts).chain(messages);
-        all.chain(calls).map(|record| record.encode())
+        let contacts = self.contacts().map(Entry::Contact);
+        let messages = self.messages.iter().map(Entry::Message);
+        let calls = self.calls.iter().map(Entry::Call);
+        let all = fixed.into_iter().map(Entry::Fixed).chain(contacts);
+        all.chain(messages).chain(calls)
     }
 }

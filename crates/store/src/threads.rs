@@ -12,7 +12,8 @@
 //! Names, withheld senders and anything with `*` or `#` match only themselves.
 //! Other prefixes such as 00 and 011 are not interpreted, because the same digits
 //! mean different things in different countries.
-use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::String;
 use alloc::vec::Vec;
 use littleos_proto::{Message, MessageState};
 
@@ -42,73 +43,81 @@ fn national_part(number: &str) -> Option<&str> {
     digits.get(code..).filter(|n| n.len() >= MIN_NATIONAL)
 }
 
+/// Whether an international number with this national part is what `number`,
+/// a national one, stands for.
+fn fits(national: &str, number: &str) -> bool {
+    number == national || number.strip_prefix('0') == Some(national)
+}
+
+fn is_national(number: &str) -> bool {
+    number.len() >= MIN_NATIONAL && all_digits(number)
+}
+
+/// The messages in the same thread as `number`, in their given order.
+pub fn thread<'a>(messages: &'a [Message], number: &str) -> Vec<&'a Message> {
+    // The one international number that a national one stands for.
+    let full = |number: &str| {
+        let mut all = messages.iter().map(|m| m.number.as_str());
+        let mut fitting = all.by_ref().filter(|full| {
+            is_national(number) && national_part(full).is_some_and(|n| fits(n, number))
+        });
+        let first = fitting.next()?;
+        fitting.all(|other| other == first).then_some(first)
+    };
+    let key = full(number).unwrap_or(number);
+    // At most two national forms can belong to it. Each must stand for it alone.
+    let national = national_part(key).unwrap_or("");
+    let forms = [String::from(national), format!("0{national}")];
+    let joined = forms.each_ref().map(|form| full(form) == Some(key));
+    let ours = |n: &str| n == key || (0..2).any(|at| joined[at] && forms[at] == n);
+    messages.iter().filter(|m| ours(&m.number)).collect()
+}
+
 pub struct Group<'a> {
     pub number: &'a str,
     pub last: &'a Message,
     pub unread: u32,
 }
 
-pub struct Grouping<'a> {
-    messages: &'a [Message],
-    /// National part to the international number, or `None` if several share it.
-    international: BTreeMap<&'a str, Option<&'a str>>,
-}
-
-impl<'a> Grouping<'a> {
-    pub fn new(messages: &'a [Message]) -> Self {
-        let mut international = BTreeMap::new();
-        for message in messages {
-            let number = message.number.as_str();
-            if let Some(national) = national_part(number) {
-                international
-                    .entry(national)
-                    .and_modify(|known| {
-                        if *known != Some(number) {
-                            *known = None;
-                        }
-                    })
-                    .or_insert(Some(number));
-            }
-        }
-        Self {
-            messages,
-            international,
+/// One entry per conversation, in no useful order. Uses sorted lists because a
+/// map's many small nodes are slow to allocate on a fragmented program heap.
+pub fn threads(messages: &[Message]) -> Vec<Group<'_>> {
+    // National part and whole of each distinct international number.
+    let mut international = Vec::with_capacity(messages.len());
+    for number in messages.iter().map(|m| m.number.as_str()) {
+        if let Some(national) = national_part(number) {
+            international.push((national, number));
         }
     }
-
-    /// The number that names the thread `number` belongs to.
-    pub fn key<'b>(&self, number: &'b str) -> &'b str
-    where
-        'a: 'b,
-    {
-        if number.len() < MIN_NATIONAL || !all_digits(number) {
+    international.sort_unstable();
+    international.dedup();
+    let matching = |national: &str| {
+        let from = international.partition_point(|(n, _)| *n < national);
+        let count = international[from..].partition_point(|(n, _)| *n == national);
+        &international[from..from + count]
+    };
+    let key = |number| {
+        if !is_national(number) {
             return number;
         }
-        let whole = self.international.get(number);
-        let trimmed = number
-            .strip_prefix('0')
-            .and_then(|n| self.international.get(n));
-        match (whole, trimmed) {
-            (Some(Some(only)), None) | (None, Some(Some(only))) => only,
+        let trimmed = number.strip_prefix('0').map_or(&[][..], matching);
+        match (matching(number), trimmed) {
+            ([(_, only)], []) | ([], [(_, only)]) => only,
             _ => number,
         }
-    }
-
-    /// One entry per conversation, in no useful order.
-    pub fn threads(&self) -> Vec<Group<'a>> {
-        let mut groups: BTreeMap<&'a str, Group<'a>> = BTreeMap::new();
-        for message in self.messages {
-            let number = self.key(&message.number);
-            let group = groups.entry(number).or_insert(Group {
+    };
+    let mut all = Vec::with_capacity(messages.len());
+    all.extend(messages.iter().map(|m| (key(m.number.as_str()), m)));
+    all.sort_unstable_by_key(|(number, m)| (*number, m.time, m.id));
+    all.chunk_by(|a, b| a.0 == b.0)
+        .filter_map(|group| {
+            let (number, last) = *group.last()?;
+            let unread = |(_, m): &&(&str, &Message)| m.state == MessageState::ReceivedUnread;
+            Some(Group {
                 number,
-                last: message,
-                unread: 0,
-            });
-            if (message.time, message.id) > (group.last.time, group.last.id) {
-                group.last = message;
-            }
-            group.unread += (message.state == MessageState::ReceivedUnread) as u32;
-        }
-        groups.into_values().collect()
-    }
+                last,
+                unread: group.iter().filter(unread).count() as u32,
+            })
+        })
+        .collect()
 }
