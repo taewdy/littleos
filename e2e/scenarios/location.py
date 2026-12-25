@@ -56,14 +56,17 @@ def scenario(phone, case: Sharing, references) -> None:
         phone.record.wait("sms_submitted", 15)
         phone.settled(still_for=6, ignore=[CLOCK], timeout=20)
         # Nothing was sent, so nothing may be said to have been.
-        phone.look(references, "location-refused", ("Sharing is on", "Nothing sent yet", "didn't go through"),
-                   [CLOCK, LAST_SENT], never=("Last sent",))  # fmt: skip
+        # Whether it "didn't" or "may not have" gone through is up to the phone, as it
+        # cannot always know. That there was a problem has to be said.
+        phone.look(references, "location-refused",
+                   ("Sharing is on", "Nothing sent yet", "through", "will try again"),
+                   [CLOCK, (0, 300, 480, 120)], never=("Last sent",))  # fmt: skip
         phone.modem.on_send(report="delivered")
         mark = phone.record.mark()
         person.send_location_now()
         phone.record.wait("sms_sent", 15, since=mark)
         phone.says("sent after all", "Sharing is on", "Last sent",
-                   never=("Nothing sent", "didn't go through"))  # fmt: skip
+                   never=("Nothing sent", "through"))  # fmt: skip
         return
     number = case.contacts[case.chosen][1]
     message = given_position_sent(phone, number, case, 0)

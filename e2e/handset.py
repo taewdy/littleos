@@ -370,7 +370,7 @@ class Handset:
             self.drag((240, 600), (240, 480))
         raise AssertionError(f"No button says {label!r}")
 
-    def complaint(self, screen, says, never=()) -> str:
+    def complaint(self, screen, says=(), never=()) -> str:
         if not words.available():
             self.words_unchecked += 1
             return ""
