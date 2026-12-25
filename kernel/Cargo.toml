@@ -11,12 +11,16 @@ publish = false
 [features]
 # Debug text from the Log system call and user fault reports on serial.
 trace = []
+# Serial input 1 to 4 crashes data, phone, location or ui. For black-box
+# restart tests only. tools/build.py keeps it out of the shipped image.
+crash-test = []
 # Deliberate kernel faults after boot, for tests/kernel_boot.py only.
 probe-stack = []
 probe-text = []
 
 [dependencies]
 littleos-abi = { path = "../crates/abi" }
+littleos-virtio = { path = "../crates/virtio" }
 
 [[bin]]
 name = "littleos-kernel"
@@ -26,3 +30,9 @@ bench = false
 
 [profile.release]
 panic = "abort"
+
+# Optimised host tests, still with every check.
+[profile.test]
+opt-level = 2
+debug-assertions = true
+overflow-checks = true

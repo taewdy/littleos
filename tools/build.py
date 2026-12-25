@@ -1,10 +1,13 @@
 """Build one bootable kernel ELF with its EL0 programs embedded.
 
-Usage: python3 tools/build.py [--selftest] [--features a,b]
+Usage: python3 tools/build.py [--variant NAME] [--features a,b]
+                              [--target-dir DIR] [--output FILE]
 
 The normal image goes to kernel/target/aarch64-unknown-none-softfloat/release.
-Other variants go to a separate directory, so they never replace it. The last
-line printed is the image path.
+Other variants share a second build directory, so they never replace it.
+The crash variant is copied to littleos-kernel-crash beside it.
+Give each concurrent build its own --target-dir. The last line printed is the
+image path.
 """
 
 import argparse
@@ -16,6 +19,26 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = "aarch64-unknown-none-softfloat"
 PROGRAMS = ["init", "data", "phone", "location", "ui"]
+SERVICES = {name: name for name in PROGRAMS}
+# Which binary runs as each program.
+VARIANTS = {
+    "phone": SERVICES,
+    # Negative tests of the kernel boundary.
+    "selftest": {name: f"selftest-{name}" for name in PROGRAMS},
+    # Checks of each device from EL0, with the shipped init.
+    "devices": {
+        "init": "init",
+        "data": "devices-data",
+        "phone": "devices-phone",
+        "location": "selftest-location",
+        "ui": "devices-ui",
+    },
+    # The shipped services in a kernel that crashes them on request.
+    "crash": SERVICES,
+}
+CRASH_FEATURE = "crash-test"
+# kernel/src/crash.rs embeds this wherever the feature is on.
+CRASH_MARKER = b"LITTLEOS CRASH TEST IMAGE"
 
 
 def cargo(directory, target_dir, *arguments, **environment):
@@ -29,37 +52,58 @@ def cargo(directory, target_dir, *arguments, **environment):
     return target_dir / TARGET / "release"
 
 
-def build(selftest=False, features=()):
+def build(variant="phone", features=(), target_dir=None, output=None):
     """Return the path of the finished image."""
-    prefix = "selftest-" if selftest else ""
-    packages = ["selftest"] if selftest else PROGRAMS
+    binaries = VARIANTS[variant]
+    if variant == "crash":
+        features = sorted({*features, CRASH_FEATURE})
+    base = Path(target_dir).resolve() if target_dir else None
+    programs_dir = base / "programs" if base else ROOT / "programs/target"
+    kernel_dir = base / "kernel" if base else ROOT / "kernel/target"
     built = cargo(
         ROOT / "programs",
-        ROOT / "programs/target",
-        *(part for name in packages for part in ("-p", name)),
+        programs_dir,
+        *(part for binary in binaries.values() for part in ("--bin", binary)),
     )
-    name = "-".join(["selftest" if selftest else "phone", *sorted(features)])
-    embedded = ROOT / "programs/target/embedded" / name
+    name = "-".join([variant, *sorted(features)])
+    embedded = programs_dir / "embedded" / name
     embedded.mkdir(parents=True, exist_ok=True)
-    for program in PROGRAMS:
-        shutil.copyfile(built / f"{prefix}{program}", embedded / program)
-    target_dir = ROOT / "kernel/target"
+    for program, binary in binaries.items():
+        shutil.copyfile(built / binary, embedded / program)
+    shipped = kernel_dir / TARGET / "release"
     if name != "phone":
-        target_dir /= name
+        kernel_dir /= "variants"
     arguments = ["--features", ",".join(features)] if features else []
     release = cargo(
-        ROOT / "kernel", target_dir, *arguments, LITTLEOS_PROGRAMS=str(embedded)
+        ROOT / "kernel", kernel_dir, *arguments, LITTLEOS_PROGRAMS=str(embedded)
     )
-    return release / "littleos-kernel"
+    image = release / "littleos-kernel"
+    if (CRASH_MARKER in image.read_bytes()) != (CRASH_FEATURE in features):
+        raise SystemExit(f"{image}: wrong {CRASH_FEATURE} setting in the image")
+    if name != "phone" and not output:
+        # The next variant overwrites the build directory.
+        crash = shipped / "littleos-kernel-crash"
+        output = crash if variant == "crash" else embedded / "littleos-kernel"
+    if output:
+        output = Path(output).resolve()
+        output.parent.mkdir(parents=True, exist_ok=True)
+        # A running QEMU keeps the file it opened.
+        partial = output.with_name(output.name + ".partial")
+        shutil.copyfile(image, partial)
+        partial.replace(output)
+        image = output
+    return image
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--selftest", action="store_true")
+    parser.add_argument("--variant", choices=VARIANTS, default="phone")
     parser.add_argument("--features", default="", help="kernel Cargo features")
+    parser.add_argument("--target-dir", help="private directory for all build output")
+    parser.add_argument("--output", help="also copy the image to this file")
     options = parser.parse_args()
     features = [name for name in options.features.split(",") if name]
-    print(build(options.selftest, features))
+    print(build(options.variant, features, options.target_dir, options.output))
 
 
 if __name__ == "__main__":

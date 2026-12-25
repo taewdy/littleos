@@ -12,3 +12,9 @@ publish = false
 [profile.release]
 panic = "abort"
 opt-level = 2
+
+# Optimised host tests, still with every check.
+[profile.test]
+opt-level = 2
+debug-assertions = true
+overflow-checks = true

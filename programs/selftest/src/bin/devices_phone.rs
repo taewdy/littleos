@@ -1,0 +1,57 @@
+//! Echoes the modem port with every bit inverted. Crashes when the link drops
+//! after a long echo, to check that its successor can use the port.
+#![no_std]
+#![no_main]
+
+use rt::{Error, FOREVER};
+
+rt::program!(main, heap = 4096);
+
+fn main() -> i64 {
+    let mut buffer = [0; 3000];
+    let mut echoed = 0;
+    let mut up = false;
+    loop {
+        match rt::port_read(&mut buffer) {
+            Ok(0) => {}
+            Ok(count) => {
+                if !up {
+                    rt::log!("port in use");
+                    up = true;
+                }
+                buffer[..count].iter_mut().for_each(|b| *b = !*b);
+                if send(&buffer[..count]) {
+                    echoed += count;
+                } else {
+                    rt::log!("port ended");
+                    (up, echoed) = (false, 0);
+                }
+                continue;
+            }
+            Err(Error::Unavailable) if echoed > 100_000 => panic!("port down"),
+            Err(_) if up => {
+                rt::log!("port ended");
+                (up, echoed) = (false, 0);
+            }
+            Err(_) => {}
+        }
+        let _ = rt::receive(&mut [], FOREVER);
+    }
+}
+
+/// False if the link went away first.
+fn send(mut data: &[u8]) -> bool {
+    while !data.is_empty() {
+        match rt::port_write(data) {
+            Ok(count) => {
+                data = &data[count..];
+                if !data.is_empty() {
+                    // Full: sleep until the device has room again.
+                    let _ = rt::receive(&mut [], FOREVER);
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+    true
+}

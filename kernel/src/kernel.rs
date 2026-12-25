@@ -134,6 +134,9 @@ pub struct Kernel<'a, H, D> {
     tokens: u64,
     arrivals: u64,
     init_due: Option<u64>,
+    /// Programs to crash when they next start.
+    #[cfg(any(test, feature = "crash-test"))]
+    doomed: [bool; PROGRAMS],
 }
 
 /// What a system call leaves behind.
@@ -165,6 +168,8 @@ impl<'a, H: Hardware, D: Devices> Kernel<'a, H, D> {
             tokens: 0,
             arrivals: 0,
             init_due: None,
+            #[cfg(any(test, feature = "crash-test"))]
+            doomed: [false; PROGRAMS],
         }
     }
 
@@ -238,6 +243,23 @@ impl<'a, H: Hardware, D: Devices> Kernel<'a, H, D> {
             until = Some(until.unwrap_or(u64::MAX).min(self.slice_end));
         }
         Next::Run { until }
+    }
+
+    /// Make a program fault as soon as it is next in user mode, by resuming it
+    /// at an unmapped address. Ends any wait except one for a device.
+    /// If it is not running, this happens to its next instance.
+    #[cfg(any(test, feature = "crash-test"))]
+    pub fn crash(&mut self, program: Program) {
+        let index = program as usize;
+        match self.slots[index].state {
+            State::Free => {
+                self.doomed[index] = true;
+                return;
+            }
+            State::Ready | State::Operating { .. } => {}
+            _ => self.finish(index, Err(Error::TimedOut)),
+        }
+        self.slots[index].frame.pc = 0;
     }
 
     fn system_call(&mut self, me: usize, x: &[u64; 31]) -> Result<Outcome, Error> {
@@ -339,8 +361,10 @@ impl<'a, H: Hardware, D: Devices> Kernel<'a, H, D> {
             Syscall::PortRead => {
                 allow(rights.port)?;
                 self.check(me, x[0], x[1], true)?;
-                // Reports a missing link even for an empty buffer.
-                self.devices.port_read(&mut [])?;
+                if x[1] == 0 {
+                    // Still reports a missing link.
+                    self.devices.port_read(&mut [])?;
+                }
                 self.read_port(me, x[0], x[1])
             }
             Syscall::PortWrite => {
@@ -761,6 +785,10 @@ impl<'a, H: Hardware, D: Devices> Kernel<'a, H, D> {
             charged: before - self.frames.free_count(),
             ..EMPTY
         };
+        #[cfg(any(test, feature = "crash-test"))]
+        if core::mem::take(&mut self.doomed[index]) {
+            self.slots[index].frame.pc = 0;
+        }
         Ok(())
     }
 

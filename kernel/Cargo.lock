@@ -11,4 +11,9 @@ name = "littleos-kernel"
 version = "0.1.0"
 dependencies = [
  "littleos-abi",
+ "littleos-virtio",
 ]
+
+[[package]]
+name = "littleos-virtio"
+version = "0.1.0"

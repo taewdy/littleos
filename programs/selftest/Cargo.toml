@@ -42,3 +42,21 @@ name = "selftest-ui"
 path = "src/bin/ui.rs"
 test = false
 bench = false
+
+[[bin]]
+name = "devices-data"
+path = "src/bin/devices_data.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "devices-phone"
+path = "src/bin/devices_phone.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "devices-ui"
+path = "src/bin/devices_ui.rs"
+test = false
+bench = false

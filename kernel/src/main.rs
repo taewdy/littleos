@@ -1,6 +1,10 @@
 #![no_std]
 #![no_main]
 
+#[cfg(feature = "crash-test")]
+mod crash;
+mod devices;
+mod dma;
 mod entry;
 mod machine;
 mod virt;
@@ -32,8 +36,6 @@ static IMAGES: [&[u8]; PROGRAMS] = [
 
 type System = Kernel<'static, Virt, devices::Hub>;
 
-mod devices;
-
 struct Global(UnsafeCell<MaybeUninit<System>>);
 
 // SAFETY: One CPU runs the kernel with interrupts masked throughout, and the
@@ -62,12 +64,15 @@ extern "C" fn kernel_main() {
     let root = entry::map_kernel(&mut machine, &mut frames, ram_end).expect("kernel mappings");
     entry::enable_mmu(root);
     virt::init_interrupts();
-    let devices = devices::Hub::discover(&mut frames);
+    let devices = devices::Hub::discover(&mut machine, &mut frames);
 
     let mut system = Kernel::new(machine, devices, frames, root, IMAGES);
     system.boot().expect("init did not start");
     // SAFETY: Runs once, before any trap can come from user code.
     unsafe { (*SYSTEM.0.get()).write(system) };
+    // Before the greeting, so that a tester may write as soon as it appears.
+    #[cfg(feature = "crash-test")]
+    crash::enable();
     virt::write(b"Hello, LittleOS kernel!\n");
     #[cfg(any(feature = "probe-stack", feature = "probe-text"))]
     entry::probe();
@@ -110,6 +115,8 @@ fn run(system: &mut System, frame: &mut Frame) {
     loop {
         while let Some(interrupt) = virt::next_interrupt() {
             system.devices.interrupt(interrupt.number());
+            #[cfg(feature = "crash-test")]
+            crash::interrupt(system, interrupt.number());
         }
         match system.resume(frame) {
             Next::Run { until } => return virt::set_alarm(until),

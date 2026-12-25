@@ -73,20 +73,21 @@ fn gic_write(register: usize, value: u32) {
     unsafe { write_volatile(register as *mut u32, value) };
 }
 
-/// Route the timer and virtio interrupts to this CPU.
+/// Let an interrupt reach this CPU, or stop it. Every one stays at reset
+/// priority 0 and level-triggered.
+pub(super) fn allow_interrupt(id: u32, allow: bool) {
+    if id >= 32 {
+        // SAFETY: GICD_ITARGETSR is byte accessible.
+        unsafe { write_volatile((DISTRIBUTOR + 0x800 + id as usize) as *mut u8, 1) };
+    }
+    let bank = DISTRIBUTOR + if allow { 0x100 } else { 0x180 };
+    gic_write(bank + id as usize / 32 * 4, 1 << (id % 32));
+}
+
+/// Start the interrupt controller with only the timer allowed.
 pub(super) fn init_interrupts() {
     const PRIORITY_MASK: usize = CPU_INTERFACE + 4;
-    // Every interrupt stays at reset priority 0 and level-triggered.
-    for id in core::iter::once(TIMER_INTERRUPT)
-        .chain(VIRTIO_INTERRUPT..VIRTIO_INTERRUPT + VIRTIO_SLOTS as u32)
-    {
-        let targets = DISTRIBUTOR + 0x800 + id as usize;
-        if id >= 32 {
-            // SAFETY: GICD_ITARGETSR is byte accessible.
-            unsafe { write_volatile(targets as *mut u8, 1) };
-        }
-        gic_write(DISTRIBUTOR + 0x100 + id as usize / 32 * 4, 1 << (id % 32));
-    }
+    allow_interrupt(TIMER_INTERRUPT, true);
     gic_write(DISTRIBUTOR, 1);
     gic_write(PRIORITY_MASK, 0xff);
     gic_write(CPU_INTERFACE, 1);
@@ -117,6 +118,32 @@ pub(super) fn next_interrupt() -> Option<Interrupt> {
         set_alarm(None);
     }
     Some(interrupt)
+}
+
+/// PL011 receive, shared peripheral 1.
+#[cfg(feature = "crash-test")]
+pub(super) const UART_INTERRUPT: u32 = 33;
+
+/// Accept serial input, one interrupt per byte.
+#[cfg(feature = "crash-test")]
+pub(super) fn enable_input() {
+    const CONTROL: usize = UART0 + 0x30;
+    const INTERRUPT_MASK: usize = UART0 + 0x38;
+    // SAFETY: Aligned PL011 registers on the sole CPU. Adds receive enable to
+    // the settings from `init_console`, then allows the receive interrupt.
+    unsafe {
+        write_volatile(CONTROL as *mut u32, 1 << 9 | 1 << 8 | 1);
+        write_volatile(INTERRUPT_MASK as *mut u32, 1 << 4);
+    }
+    allow_interrupt(UART_INTERRUPT, true);
+}
+
+/// Next byte received, if any. Taking the last one ends the interrupt.
+#[cfg(feature = "crash-test")]
+pub(super) fn read_byte() -> Option<u8> {
+    const RX_EMPTY: u32 = 1 << 4;
+    // SAFETY: The data register is readable once the receiver is not empty.
+    (read_flags() & RX_EMPTY == 0).then(|| unsafe { read_volatile(UART0 as *const u32) } as u8)
 }
 
 /// Ticks per second of the generic timer.

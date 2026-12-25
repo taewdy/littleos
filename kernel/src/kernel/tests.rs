@@ -928,6 +928,51 @@ fn device_events_notify_their_owner_only() {
     assert_eq!(r.f.x[2], notify::PORT_CHANGED);
 }
 
+#[test]
+fn crash_hook_resumes_at_an_unmapped_address() {
+    let mut r = rig_with(Phone {
+        disk: Some(std::vec![0; 512]),
+        ..Phone::default()
+    });
+    let resumes_at_null = |r: &mut Rig, p| {
+        r.on(p);
+        assert_eq!(r.f.pc, 0, "{p:?}");
+        let root = r.k.slots[p as usize].root;
+        assert_eq!(paging::user_address(&r.k.hardware, root, 0, false), None);
+        r.kill(p);
+        assert_eq!(r.reap().unwrap().0, p as u32);
+        assert_eq!(r.call(Init, Syscall::Spawn, &[p as u64]), 0);
+        r.on(p);
+        assert_eq!(r.f.pc, CODE, "the next instance is unharmed");
+    };
+    // Ready, receiving, queued behind a deaf receiver, and holding up a caller.
+    r.k.crash(Location);
+    resumes_at_null(&mut r, Location);
+    r.issue(Location, Syscall::Receive, &[DATA, 8, FOREVER]);
+    r.k.crash(Location);
+    resumes_at_null(&mut r, Location);
+    r.issue(Ui, Syscall::Call, &[3, DATA, 1, DATA, 8, FOREVER]);
+    r.k.crash(Ui);
+    resumes_at_null(&mut r, Ui);
+    let _token = r.rendezvous(1);
+    r.k.crash(Phone_);
+    resumes_at_null(&mut r, Phone_);
+    assert_eq!(r.result(Ui), err(Error::PeerGone));
+    // The device finishes with the caller's buffer before the crash.
+    r.issue(Data, Syscall::BlockFlush, &[]);
+    r.k.crash(Data);
+    assert!(r.blocked(Data));
+    r.k.devices.complete(Device::Block, Ok(()));
+    resumes_at_null(&mut r, Data);
+    // Requests for a program that is not running wait, as one, for its next life.
+    r.kill(Ui);
+    r.k.crash(Ui);
+    r.k.crash(Ui);
+    assert_eq!(r.reap().unwrap().0, Ui as u32);
+    assert_eq!(r.call(Init, Syscall::Spawn, &[Ui as u64]), 0);
+    resumes_at_null(&mut r, Ui);
+}
+
 /// Random calls with hostile arguments: no panic, no escaped frame.
 #[test]
 fn random_system_calls_never_break_the_kernel() {
