@@ -107,6 +107,14 @@ class References:
 
     def __init__(self, folder: Path, approve: bool = False):
         self.folder, self.approve = folder, approve
+        self.used = set()
+
+    def matches(self, name, screen, ignore=(), tolerance=8) -> bool:
+        path = self.folder / f"{name}.png"
+        if not path.exists() or (self.approve and name not in self.used):
+            return False
+        approved = Screen.from_png(path.read_bytes()).without(ignore)
+        return approved.difference(screen.without(ignore), tolerance) == 0
 
     def check(
         self,
@@ -118,7 +126,9 @@ class References:
         allowed: int = 0,
     ):
         path = self.folder / f"{name}.png"
-        if self.approve:
+        # The same name must mean the same screen, even while collecting candidates.
+        first, _ = name not in self.used, self.used.add(name)
+        if self.approve and first:
             self.folder.mkdir(parents=True, exist_ok=True)
             path.write_bytes(screen.png())
             return

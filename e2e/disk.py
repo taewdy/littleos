@@ -95,3 +95,12 @@ def logged_disk(disk: Path, log: Path) -> list[str]:
         "-blockdev", f"driver=file,filename={names[1]},node-name=writes",
         "-blockdev", "driver=blklogwrites,file=image,log=writes,node-name=disk",
     ]  # fmt: skip
+
+
+def flip_bit(disk: bytes, sector: int, bit: int) -> bytes:
+    """Damage one sector as a failing chip might, leaving everything else alone."""
+    if not 0 <= bit < SECTOR * 8 or not 0 <= sector < len(disk) // SECTOR:
+        raise ValueError("Outside the disk")
+    out = bytearray(disk)
+    out[sector * SECTOR + bit // 8] ^= 1 << bit % 8
+    return bytes(out)
