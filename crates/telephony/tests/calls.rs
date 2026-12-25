@@ -315,6 +315,10 @@ fn a_collision_offers_the_incoming_call_if_dialling_failed() {
         let mut rig = setup("sent");
         rig.say("RING|+CLIP: \"+61491570157\",145");
         rig.say(refusal);
+        if refusal == "NO CARRIER" {
+            // It may be the caller who gave up, so the list decides.
+            rig.exchange("AT+CLCC", "+CLCC: 1,1,4,0,0,\"+61491570157\",145|OK");
+        }
         assert_eq!(
             rig.call(),
             CallState::Incoming {
@@ -323,6 +327,17 @@ fn a_collision_offers_the_incoming_call_if_dialling_failed() {
         );
         assert_eq!(rig.store.calls.len(), 1);
         assert_eq!(rig.store.calls[0].kind, CallKind::Outgoing);
+    }
+    // The caller gave up, and the number is not forgotten.
+    for (list, next) in [
+        ("+CLCC: 1,0,2,0,0,\"+61491570156\",145|OK", ""),
+        ("OK", "ATD+61491570156;\r"),
+    ] {
+        let mut rig = setup("sent");
+        rig.say("RING|+CLIP: \"+61491570157\",145|NO CARRIER");
+        rig.exchange("AT+CLCC", list);
+        assert_eq!(rig.written, next);
+        assert_eq!(name(&rig.call()), "dialing");
     }
     let mut rig = setup("sent");
     rig.say("RING|+CLIP: \"+61491570157\",145|OK");

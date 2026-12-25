@@ -314,6 +314,18 @@ fn after_a_restart_interrupted_messages_are_failed_not_resent() {
 }
 
 #[test]
+fn a_finished_message_that_reappears_as_sending_is_failed() {
+    let mut rig = Rig::ready();
+    let running = rig.send("x");
+    rig.store.messages.push(message(99, MessageState::Sending));
+    rig.phone.data_recovered(rig.now());
+    rig.run();
+    assert_eq!(rig.state(99), MessageState::Failed);
+    rig.take_part(1);
+    assert_eq!(rig.state(running), MessageState::Sent);
+}
+
+#[test]
 fn recovery_waits_for_the_data_service() {
     let store = Store {
         messages: (1..=20)
@@ -425,6 +437,33 @@ fn a_message_delivered_twice_is_stored_once() {
     rig.say(&cmt("Hello"));
     rig.exchange("AT+CNMA=1", "OK");
     assert_eq!(rig.texts(), ["Hello"]);
+}
+
+#[test]
+fn one_acknowledgement_settles_a_message_that_crossed_it() {
+    let mut rig = Rig::ready();
+    rig.say(&cmt("Hello"));
+    rig.expect("AT+CNMA=1");
+    // Delivered again before the modem saw that.
+    rig.say(&cmt("Hello"));
+    rig.store.fault = Some(Fault::Full);
+    rig.say("OK");
+    rig.say(&cmt("Next"));
+    assert!(!rig.written.contains("CNMA"), "Next is not stored");
+}
+
+#[test]
+fn an_old_delivery_is_not_acknowledged_in_place_of_a_new_one() {
+    let mut rig = Rig::ready();
+    rig.data_time = 20 * SECOND;
+    rig.say(&cmt("Hello"));
+    // The modem gave up waiting and delivers another one.
+    rig.say(&cmt("Next"));
+    rig.time += 20 * SECOND;
+    rig.data_works();
+    rig.run();
+    assert_eq!(rig.texts(), ["Hello"]);
+    assert!(!rig.written.contains("CNMA"), "Next is not stored");
 }
 
 #[test]

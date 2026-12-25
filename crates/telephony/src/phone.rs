@@ -262,6 +262,14 @@ impl Phone {
         self.settle();
     }
 
+    /// Call when the data service signals `HEALTH_CHANGED`. After a recovery it
+    /// may again hold messages as `Sending` that were finished long ago.
+    pub fn data_recovered(&mut self, now: Now) {
+        self.now = now;
+        self.recover_messages();
+        self.settle();
+    }
+
     pub fn data_reply(&mut self, reply: DataReply, now: Now) {
         self.now = now;
         self.on_data(reply);
@@ -493,6 +501,7 @@ impl Phone {
         }
         self.late_result_lost();
         self.calls_lost();
+        self.acknowledged(false);
         self.acknowledgements_lost();
     }
 
@@ -575,6 +584,7 @@ impl Phone {
     fn start_finished(&mut self) {
         let time = self.now.monotonic;
         self.session = Session::Ready;
+        self.redelivery_begins();
         self.refresh_at = time.saturating_add(REFRESH_EVERY);
         self.signal_at = time;
         self.routing_at = None;

@@ -127,6 +127,9 @@ pub struct Rig {
     pub replies: Vec<(u64, PhoneReply)>,
     pub notes: Vec<(Program, u64)>,
     token: u64,
+    /// How long the data service takes, and what it works on until when.
+    pub data_time: u64,
+    pub asked: Option<(u64, DataRequest)>,
 }
 
 impl Rig {
@@ -144,6 +147,8 @@ impl Rig {
             replies: vec![],
             notes: vec![],
             token: 0,
+            data_time: 0,
+            asked: None,
         };
         rig.run();
         rig
@@ -184,6 +189,10 @@ impl Rig {
                     assert!(!self.waiting.is_empty());
                     self.waiting.clear();
                 }
+                Action::Data(request) if self.data_time > 0 => {
+                    assert!(self.asked.is_none(), "one at a time");
+                    self.asked = Some((self.time + self.data_time, request));
+                }
                 Action::Data(request) => {
                     let reply = self.store.ask(request);
                     self.phone.data_reply(reply, self.now());
@@ -192,6 +201,18 @@ impl Rig {
                 Action::Notify { program, bits } => self.notes.push((program, bits)),
             }
         }
+    }
+
+    /// The data service finishes what is due.
+    pub fn data_works(&mut self) {
+        if let Some((_, request)) = self.asked.take_if(|(at, _)| *at <= self.time) {
+            let reply = self.store.ask(request);
+            self.phone.data_reply(reply, self.now());
+        }
+    }
+
+    pub fn last_token(&self) -> u64 {
+        self.token
     }
 
     fn port_takes(&mut self) {

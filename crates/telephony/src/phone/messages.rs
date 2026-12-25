@@ -18,6 +18,8 @@ use littleos_proto::{
 /// How long a message waits for a network before it fails.
 const NETWORK_WAIT: u64 = 30 * SECOND;
 const RETRY_AFTER: u64 = 5 * SECOND;
+/// After a new session an identical message counts as a repetition this long.
+const REDELIVERED_WITHIN: u64 = 60 * SECOND;
 /// Gives the modem time to notice that it was not acknowledged.
 const REDELIVER_AFTER: u64 = 10 * SECOND;
 /// All of them fit the first page of `ListSending`.
@@ -51,21 +53,31 @@ pub(super) struct Messages {
     waiting: VecDeque<Arrived>,
     storing: Option<Storing>,
     /// PDUs that were stored and may be delivered again. A whole message is
-    /// removed when the modem confirms its acknowledgement.
-    remembered: VecDeque<String>,
+    /// forgotten when the modem confirms its acknowledgement.
+    remembered: VecDeque<Stored>,
     /// The answer owed to the modem.
     owed: Option<Acknowledgement>,
-    /// The PDU whose acknowledgement is in flight.
-    acknowledging: Option<String>,
+    /// The one in flight.
+    acknowledging: Option<Acknowledgement>,
     /// Counts deliveries and sessions. An answer belongs to the latest delivery
     /// only: the modem starts no other before one is settled.
     delivery: u32,
+    /// The PDU of the latest delivery.
+    latest: String,
 }
 
 struct Acknowledgement {
     positive: bool,
-    /// What to forget once this is confirmed.
-    pdu: Option<String>,
+    pdu: String,
+    /// Once this is confirmed, the same PDU again is another message.
+    is_final: bool,
+}
+
+struct Stored {
+    pdu: String,
+    is_part: bool,
+    /// The modem delivers again soon after a new session or not at all.
+    until: Option<u64>,
 }
 
 /// A part that was submitted and has no result yet, although the modem was
@@ -207,7 +219,9 @@ impl Phone {
         {
             *cancelled = *sender == SENDER;
         }
-        let mut in_flight = 0;
+        // One that was given up may still go out.
+        let given_up = self.messages.late.as_ref().and_then(|l| l.failed.as_ref());
+        let mut in_flight = u32::from(given_up.is_some_and(|o| o.sender == SENDER));
         let mut kept = VecDeque::new();
         for mut outgoing in core::mem::take(&mut self.messages.outbox) {
             if outgoing.sender != SENDER {
@@ -309,21 +323,21 @@ impl Phone {
 
     pub(super) fn next_acknowledgement(&mut self) -> Option<(Purpose, Command)> {
         let owed = self.messages.owed.take()?;
-        self.messages.acknowledging = owed.pdu;
         let text = if owed.positive {
             "AT+CNMA=1"
         } else {
             "AT+CNMA=2"
         };
+        self.messages.acknowledging = Some(owed);
         Some((Purpose::Acknowledge, Command::new(text)))
     }
 
-    /// If the modem confirms it, an identical message is another message.
     pub(super) fn acknowledged(&mut self, confirmed: bool) {
-        if let Some(pdu) = self.messages.acknowledging.take()
+        if let Some(done) = self.messages.acknowledging.take()
             && confirmed
+            && done.is_final
         {
-            self.messages.remembered.retain(|p| *p != pdu);
+            self.messages.remembered.retain(|s| s.pdu != done.pdu);
         }
     }
 
@@ -469,8 +483,15 @@ impl Phone {
     // Receiving
 
     pub(super) fn received(&mut self, pdu: &str, length: usize) {
+        let crossed = |a: &Acknowledgement| a.pdu == pdu;
+        if self.messages.acknowledging.as_ref().is_some_and(crossed) {
+            // Sent again before the modem saw the acknowledgement, which
+            // settles it. A second one would be taken for the next message.
+            return;
+        }
         self.acknowledgements_lost();
         let m = &mut self.messages;
+        m.latest = pdu.into();
         // The modem sends one at a time. Any excess is not acknowledged and
         // so comes again.
         if m.waiting.len() < MAX_WAITING {
@@ -482,9 +503,14 @@ impl Phone {
         }
     }
 
-    fn acknowledge(&mut self, positive: bool, delivery: u32, pdu: Option<String>) {
+    /// `is_final` as in `Acknowledgement`.
+    fn acknowledge(&mut self, positive: bool, delivery: u32, is_final: bool) {
         if delivery == self.messages.delivery && self.session != Session::Down {
-            self.messages.owed = Some(Acknowledgement { positive, pdu });
+            self.messages.owed = Some(Acknowledgement {
+                positive,
+                pdu: self.messages.latest.clone(),
+                is_final,
+            });
         }
     }
 
@@ -504,18 +530,18 @@ impl Phone {
                 delivery,
             } = arrived;
             match pdu::decode(&pdu, length) {
-                None => self.acknowledge(false, delivery, None),
+                None => self.acknowledge(false, delivery, false),
                 Some(Incoming::Report(report)) => self.report(report, delivery),
                 Some(Incoming::Deliver(deliver)) => {
                     let is_part = deliver.concat.is_some();
-                    if self.messages.remembered.contains(&pdu) {
-                        self.acknowledge(true, delivery, (!is_part).then_some(pdu));
+                    if self.is_stored(&pdu) {
+                        self.acknowledge(true, delivery, !is_part);
                         continue;
                     }
                     let time = self.arrival_time(deliver.time);
                     let now = self.now.monotonic;
                     match self.messages.inbox.offer(deliver, time, now) {
-                        None => self.acknowledge(true, delivery, None),
+                        None => self.acknowledge(true, delivery, false),
                         Some((entry, index)) => {
                             self.messages.storing = Some(Storing {
                                 is_part,
@@ -528,6 +554,22 @@ impl Phone {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    fn is_stored(&self, pdu: &str) -> bool {
+        let time = self.now.monotonic;
+        let known = |s: &Stored| s.pdu == pdu && s.until.is_none_or(|at| time < at);
+        self.messages.remembered.iter().any(known)
+    }
+
+    /// What the modem still has from an earlier session comes now.
+    pub(super) fn redelivery_begins(&mut self) {
+        let until = self.now.monotonic.saturating_add(REDELIVERED_WITHIN);
+        for stored in &mut self.messages.remembered {
+            if !stored.is_part {
+                stored.until = Some(until);
             }
         }
     }
@@ -570,10 +612,13 @@ impl Phone {
             if m.remembered.len() == MAX_REMEMBERED {
                 m.remembered.pop_front();
             }
-            m.remembered.push_back(done.pdu.clone());
+            m.remembered.push_back(Stored {
+                pdu: done.pdu,
+                is_part: done.is_part,
+                until: None,
+            });
             m.inbox.stored(done.entry);
-            let forget = (!done.is_part).then_some(done.pdu);
-            self.acknowledge(true, done.delivery, forget);
+            self.acknowledge(true, done.delivery, !done.is_part);
             self.messages_changed();
         }
     }
@@ -628,7 +673,7 @@ impl Phone {
             number::same(&t.number, &report.recipient, home).then_some((t.id, part))
         });
         let Some((id, part)) = found else {
-            return self.acknowledge(true, delivery, None);
+            return self.acknowledge(true, delivery, false);
         };
         let state = match report.outcome {
             pdu::Outcome::Pending => None,
@@ -642,7 +687,7 @@ impl Phone {
         let sending = self.messages.outbox.iter().any(|o| o.id == id);
         match state {
             Some(state) if !sending => self.set_state(id, state, Some(delivery)),
-            _ => self.acknowledge(true, delivery, None),
+            _ => self.acknowledge(true, delivery, false),
         }
     }
 
@@ -766,7 +811,7 @@ impl Phone {
             Task::SetState(_, _, report) => {
                 if !transient {
                     if let Some(delivery) = report {
-                        self.acknowledge(true, delivery, None);
+                        self.acknowledge(true, delivery, false);
                     }
                     self.messages_changed();
                 } else if report.is_some() {

@@ -80,6 +80,9 @@ impl Service {
                 if bits & notify::PORT_CHANGED != 0 {
                     self.disconnect();
                 }
+                if bits & notify::HEALTH_CHANGED != 0 {
+                    self.phone.data_recovered(now());
+                }
             }
             Ok(Event::Call { from, token, body }) => match PhoneRequest::decode(body) {
                 Ok(request) => {

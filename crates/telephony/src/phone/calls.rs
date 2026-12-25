@@ -260,6 +260,10 @@ impl Phone {
                 ..
             } => {
                 self.end(EndReason::Local);
+                // The person is free for somebody who called meanwhile.
+                if let Some(caller) = self.calls.second.take_if(|s| !s.sent) {
+                    self.offer(caller.number);
+                }
                 return Ok(());
             }
             Phase::Outgoing {
@@ -692,6 +696,10 @@ impl Phone {
     }
 
     fn dialled(&mut self, outcome: Outcome) {
+        if outcome == Outcome::NoCarrier && self.calls.collision.is_some() {
+            // This may also mean that the caller gave up.
+            return self.dial_unsure();
+        }
         let collision = self.calls.collision.take();
         match outcome {
             // It never reached the modem, or may not have.
@@ -724,6 +732,8 @@ impl Phone {
             Outcome::Refused(Some(NO_SERVICE)) => self.end(EndReason::NetworkLost),
             _ => self.end_by_network(EndReason::Failed),
         }
+        // A caller who could not be rejected may be why. The list will tell.
+        self.calls.check = self.now.monotonic < self.calls.ignore_second_until;
         if let Some(number) = collision {
             self.offer(number);
         }
@@ -807,8 +817,8 @@ impl Phone {
                 } else if let Some(call) = waiting.first() {
                     self.calls.absences = 0;
                     self.ringing(Some(&call.number));
-                } else {
-                    self.absent(EndReason::Remote);
+                } else if self.absent(EndReason::Remote) {
+                    self.adopt(waiting, others);
                 }
                 return;
             }
@@ -817,6 +827,11 @@ impl Phone {
                     Progress::Waiting | Progress::Sent => return,
                     Progress::Unsure if others.iter().any(|c| !c.incoming) => {
                         *progress = Progress::Accepted;
+                    }
+                    // The modem refused it because of the caller.
+                    Progress::Unsure if self.calls.collision.is_some() && !waiting.is_empty() => {
+                        self.end(EndReason::Failed);
+                        return self.adopt(waiting, others);
                     }
                     // It did not go out.
                     Progress::Unsure => *progress = Progress::Waiting,
@@ -831,11 +846,14 @@ impl Phone {
             None if waits(&self.calls.phase) => {}
             None => {
                 let failed = matches!(self.calls.phase, Phase::Outgoing { .. });
-                self.absent(if failed {
+                let reason = if failed {
                     EndReason::Failed
                 } else {
                     EndReason::Remote
-                });
+                };
+                if self.absent(reason) {
+                    return self.adopt(waiting, others);
+                }
             }
             Some(call) => {
                 self.calls.absences = 0;
@@ -875,14 +893,18 @@ impl Phone {
         }
     }
 
-    fn absent(&mut self, reason: EndReason) {
+    /// True if that ends the call. One list may be older than the call.
+    fn absent(&mut self, reason: EndReason) -> bool {
         self.calls.absences += 1;
-        if self.calls.absences >= 2 {
+        let ended = self.calls.absences >= 2;
+        if ended {
             self.end_by_network(reason);
         }
+        ended
     }
 
-    /// Takes over a call that outlived a restart of this service.
+    /// Takes over a call that the modem has and this service does not know,
+    /// such as one that outlived a restart.
     fn adopt(&mut self, waiting: Vec<Listed>, others: Vec<Listed>) {
         let started = self.now.wall;
         if let Some(Listed {
