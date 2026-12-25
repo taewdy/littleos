@@ -76,6 +76,8 @@ Calls to emergency numbers go only to the simulator and say nothing about real e
 
 - **A long text may be split, or show one part twice, if power is lost while it arrives.** Coordinator's ruling of 25 December 2026: no text is ever lost, and a duplicate is preferred to a loss, as `docs/architecture/modem.md` says. After an abrupt restart in the middle of a message, `incoming_sms` therefore accepts one leftover incomplete message, marked with "…", that may share one part with the message after it. Until then it accepted only the whole text once. The whole text twice, a part repeated within one message, a missing part, or any repetition without a power cut still fails. The runner notes each case where this happened.
 
+- **No scenario covers a service that hangs during a call.** The interface carries one request at a time, so hanging up may then wait for the one in progress, by its own account up to 12 seconds. Testing it needs a way to stall a service in the crash-test image, which does not exist.
+
 ### Reading the screen
 
 Pictures are compared with approved ones in `references/`, leaving out the time of day. A missing one fails. `--approve` saves the current pictures and always exits 1, because approving is not testing. To collect candidates for review:
@@ -85,7 +87,7 @@ python3 run_phone.py --image ELF --approve --references results/candidates
 python3 sheet.py results/candidates
 ```
 
-[sheet.py](sheet.py) joins them into numbered sheets with an index. Look at every one before copying it to `references/`. While collecting, a picture used twice must already match itself. **No picture is approved yet, so a run without `--approve` fails.**
+[sheet.py](sheet.py) joins them into numbered sheets with an index. Look at every one before copying it to `references/`. While collecting, a picture used twice must already match itself. The pictures in `references/` were reviewed by the coordinator on 26 December 2026. They came from builds of 4ae40ab and 0f7a89f.
 
 Every picture must also say what the scenario claims, such as "Call ended", and must not say what would be untrue. [words.py](words.py) reads the screen with the text recognition of macOS for that. It applies while collecting too, so a picture of the wrong screen is never saved as a candidate, and an approved wrong picture still fails. On other systems the runner prints `WORDS NOT CHECKED` and collecting is refused.
 
