@@ -97,9 +97,9 @@ def scenario(phone, case: Incoming, references) -> None:
     if case.named:
         reader.window = NO_REPLY
     shown = read_conversation(phone, person, reader)
-    wanted = "".join(re.findall("[0-9]", case.text))
-    if shown != wanted:
-        raise AssertionError(f"The conversation shows {shown!r}, expected {wanted!r}")
+    wanted = acceptable(case)
+    if shown not in wanted:
+        raise AssertionError(f"The conversation shows {shown!r}, expected {' or '.join(wanted)}")
     if case.named:
         mark = phone.record.mark()
         # Neither the green key nor where the send button would be does anything.
@@ -107,6 +107,24 @@ def scenario(phone, case: Incoming, references) -> None:
         phone.touch(428, 688)
         phone.record.never("dial_attempt", 1, since=mark)
         phone.record.never("sms_submitted", 0, since=mark)
+
+
+def acceptable(case) -> list[str]:
+    """The digits of the whole text, in order.
+
+    A power cut may split a text into the parts from before and from after it. Each of
+    the two has to be in order, and no part may be missing or doubled.
+    """
+    from gsm import segment
+
+    pieces = segment(case.text)
+    orders = [range(1, len(pieces) + 1)]
+    if case.power_loss_after:
+        arrived = case.parts or orders[0]
+        before = sorted(set(arrived[: case.power_loss_after]))
+        orders.append([*before, *sorted(set(arrived) - set(before))])
+    texts = ("".join(pieces[at - 1] for at in order) for order in orders)
+    return list(dict.fromkeys("".join(re.findall("[0-9]", text)) for text in texts))
 
 
 def given_reader(phone, person, references):

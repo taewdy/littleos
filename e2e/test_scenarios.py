@@ -204,6 +204,16 @@ class Scenarios(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "still shows"):
             revoking.wait_until_not_shared(phone, 0.2)
 
+    def test_a_split_text_may_only_be_split_by_the_power_cut(self):
+        messages = incoming_sms.cases(HERE / "datasets/incoming_sms.json")
+        split = [c.name for c in messages if len(incoming_sms.acceptable(c)) > 1]
+        self.assertEqual(split, ["parts out of order, power lost after 1",
+                                 "parts out of order, power lost after 2"])  # fmt: skip
+        for case in messages:
+            for text in incoming_sms.acceptable(case):
+                # Every number once, so nothing is lost or doubled.
+                self.assertEqual(sorted(text), sorted("".join(re.findall("[0-9]", case.text))))
+
     def test_damage_needs_something_to_damage(self):
         disk = bytearray(8 * 512)
         disk[0:8], disk[512:520] = b"LittleOS", b"\xffREGION1"
