@@ -82,7 +82,9 @@ python3 sheet.py results/candidates
 
 [sheet.py](sheet.py) joins them into numbered sheets with an index. Look at every one before copying it to `references/`. While collecting, a picture used twice must already match itself. **No picture is approved yet, so a run without `--approve` fails.**
 
-[reading.py](reading.py) reads the digits of a message from the screen, scrolls through all of it and joins the pages. It learns the digits from a calibration message whose picture is approved like the others. The texts carry numbered words, so lost, repeated or swapped text shows. It does not read letters.
+Every picture must also say what the scenario claims, such as "Call ended", and must not say what would be untrue. [words.py](words.py) reads the screen with the text recognition of macOS for that. It applies while collecting too, so a picture of the wrong screen is never saved as a candidate, and an approved wrong picture still fails. On other systems the runner prints `WORDS NOT CHECKED` and collecting is refused.
+
+[reading.py](reading.py) reads the digits of a message from the screen, scrolls through all of it and joins the pages. It learns the digits from a calibration message whose picture is approved like the others. The texts carry numbered words, so lost, repeated or swapped text shows. 
 
 Killing QEMU does not lose writes that the guest forgot to flush. [disk.py](disk.py) therefore records writes with QEMU's blklogwrites driver and rebuilds the disk from flushed ones only.
 
