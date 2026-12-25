@@ -69,10 +69,12 @@ def check_kills(image, disk, rounds):
             assert acknowledged <= read <= acknowledged + 1, (acknowledged, read)
             if start == rounds - 1:
                 break
-            time.sleep(rng.uniform(0.1, 1))
-            machine.check_alive()
+            # By progress, not time, so that a slow host tests as much.
+            target = read + rng.randrange(20, 120)
+            machine.wait(lambda _: saved(machine) >= target, 300, "progress")
+            time.sleep(rng.uniform(0, 0.1))
         serial = machine.serial()
-        assert b"FAILED" not in serial, serial[-900:]
+        assert b"FAILED" not in serial and b"refused" not in serial, serial[-900:]
         acknowledged = max(read, saved(machine))
         image_bytes = disk.read_bytes()
         region = int.from_bytes(image_bytes[12:16], "little")

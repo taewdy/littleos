@@ -82,7 +82,8 @@ fn main() -> i64 {
         number: "0491570110".into(),
     };
     match ask(DataRequest::SaveContact { contact }) {
-        DataReply::Id(_) | DataReply::Fault(Fault::Full) => {}
+        DataReply::Id(_) => {}
+        DataReply::Fault(Fault::Full) => rt::log!("contact refused: full"),
         other => fail(format!("contact: {other:?}")),
     }
     rt::log!("check read {} starts {} in {} us", read, starts, took);
