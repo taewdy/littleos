@@ -79,7 +79,7 @@ def incoming(phone, person, case, references):
             raise AssertionError("The phone answered or declined by itself")
         return
     if case.plan == "decline":
-        person.end_call()
+        person.decline()
         phone.record.wait("rejected_by_phone", 8, number=case.number or "")
         phone.look(references, f"call-declined-{who}", ("Call declined", *caller), [CLOCK])
         return
@@ -120,8 +120,7 @@ def ended_at_once(phone, person, case):
         if time.monotonic() > deadline:
             raise AssertionError("The call never changed, so nothing was tested")
     mark = phone.record.mark()
-    # Not person.end_call(), which waits as people do for a call that comes in.
-    person.tap(240, 732) if person.by_touch else person.press("end")
+    person.end_call()
     phone.show("ended at once")
     phone.record.wait("ended_by_phone", 4, since=mark, number=case.number)
 

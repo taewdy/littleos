@@ -65,8 +65,8 @@ def home(phone, case, references):
     phone.record.wait("rang", 5)
     phone.settled()
     phone.modem.hang_up()
-    phone.settled()
-    person.end_call()
+    # A call that nobody took leaves only its count.
+    phone.says("missed", "Contacts", "1 missed")
     phone.modem.deliver_sms("+15550199", "Hello")
     phone.record.wait("sms_acknowledged", 20)
     phone.look(references, "home-missed-and-unread",

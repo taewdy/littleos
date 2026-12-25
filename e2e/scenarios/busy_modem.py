@@ -88,8 +88,6 @@ def text_in_flight(phone, person, case, references):
         measured(phone, "answer", lambda: person.press("call"),
                  "answered_by_phone", listens_at, mark)  # fmt: skip
         phone.says("answered", "In call", FRIEND)
-        # Keys do nothing for 0.4 s after a call screen changes.
-        time.sleep(0.6)
         measured(phone, "hang up", lambda: person.press("end"),
                  "ended_by_phone", listens_at, mark)  # fmt: skip
         phone.says("ended", "Call ended", FRIEND)
@@ -165,7 +163,6 @@ def hang_up_refused(phone, person, case, references):
     phone.record.wait("answered_by_phone", 10, since=mark)
     phone.says("in a call", "In call", FRIEND)
     phone.modem.refuse_hang_up = 1000 if never else 2
-    time.sleep(0.6)
     person.press("end")
     deadline = time.monotonic() + (20 if never else 30)
     while time.monotonic() < deadline and phone.modem.call:

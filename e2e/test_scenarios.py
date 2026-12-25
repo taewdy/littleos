@@ -91,9 +91,9 @@ class ScriptedPhone:
         if self.touches <= 2:
             return
         if y > 600:
-            self.press("call" if y == 678 else "end")
+            self.press("call" if y == 640 else "end")
         else:
-            self.press("123456789*0#"[(y - 306) // 92 * 3 + x // 160])
+            self.press("123456789*0#"[(y - 268) // 92 * 3 + x // 160])
 
     def first_picture(self):
         pass

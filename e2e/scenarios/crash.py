@@ -155,6 +155,5 @@ def then_phone_works(phone, person):
     phone.record.wait("sms_acknowledged", 30, since=mark)
     phone.modem.ring(SMS)
     phone.settled()
-    time.sleep(0.6)
-    person.end_call()
+    person.decline()
     phone.record.wait("rejected_by_phone", 10, since=mark)

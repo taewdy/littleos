@@ -113,12 +113,12 @@ class Person:
             self.row(0)
             for key in number:
                 at = "123456789*0#".index(key)
-                self.tap(80 + 160 * (at % 3), 306 + 92 * (at // 3))
+                self.tap(80 + 160 * (at % 3), 268 + 92 * (at // 3))
         else:
             self.press(*number)
 
     def call(self):
-        self.tap(180, 678) if self.by_touch else self.press("call")
+        self.tap(180, 640) if self.by_touch else self.press("call")
 
     def next_field(self):
         """From a contact's name to its number."""
@@ -169,15 +169,18 @@ class Person:
 
     # Calls. Buttons are stacked from the bottom, ending always lowest.
 
-    # Input is ignored for 400 ms after a call takes the screen, and nobody reacts
-    # to a new screen faster than that.
+    # Input is ignored for 400 ms after an incoming call takes the screen, and nobody
+    # reacts to it faster than that. Ending one's own call works at every moment.
 
     def answer(self):
         time.sleep(0.5)
         self.tap(240, 636) if self.by_touch else self.press("call")
 
-    def end_call(self):
+    def decline(self):
         time.sleep(0.5)
+        self.end_call()
+
+    def end_call(self):
         self.tap(240, 732) if self.by_touch else self.press("end")
 
 
