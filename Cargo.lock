@@ -16,3 +16,28 @@ version = "0.1.0"
 dependencies = [
  "littleos-abi",
 ]
+
+[[package]]
+name = "littleos-store"
+version = "0.1.0"
+dependencies = [
+ "littleos-proto",
+]
+
+[[package]]
+name = "littleos-telephony"
+version = "0.1.0"
+dependencies = [
+ "littleos-proto",
+]
+
+[[package]]
+name = "littleos-ui"
+version = "0.1.0"
+dependencies = [
+ "littleos-proto",
+]
+
+[[package]]
+name = "littleos-virtio"
+version = "0.1.0"
