@@ -2,14 +2,42 @@
 
 import argparse
 import re
+import signal
+import sys
 from pathlib import Path
 
 from handset import Handset
-from scenarios import dialling, incoming_sms
+from scenarios import (
+    busy_modem,
+    calls,
+    contacts,
+    crash,
+    damage,
+    dialling,
+    home_settings,
+    incoming_sms,
+    location,
+    outgoing_sms,
+    revoking,
+    threads,
+)
 from screen import References
 
 HERE = Path(__file__).parent
-SCENARIOS = {"dialling": dialling, "incoming_sms": incoming_sms}
+SCENARIOS = {
+    "dialling": dialling,
+    "calls": calls,
+    "contacts": contacts,
+    "outgoing_sms": outgoing_sms,
+    "incoming_sms": incoming_sms,
+    "home_settings": home_settings,
+    "location": location,
+    "busy_modem": busy_modem,
+    "revoking": revoking,
+    "damage": damage,
+    "threads": threads,
+    "crash": crash,
+}
 
 
 def main() -> int:
@@ -17,32 +45,53 @@ def main() -> int:
     parser.add_argument("--image", type=Path, required=True)
     parser.add_argument("--only", choices=SCENARIOS, action="append")
     parser.add_argument("--match", default="", help="run cases containing this text")
+    parser.add_argument("--references", type=Path, default=HERE / "references")
     parser.add_argument("--results", type=Path, default=HERE / "results/phone")
     parser.add_argument(
         "--approve",
         action="store_true",
         help="save this run's pictures as references. Look at each before committing",
     )
+    parser.add_argument(
+        "--crash-image",
+        type=Path,
+        help="the separate crash-test image. Without it the crash scenarios do not run",
+    )
     args = parser.parse_args()
+    # Leave through the context managers, or QEMU would go on without us.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    if args.crash_image and not args.crash_image.is_file():
+        parser.error(f"Missing image: {args.crash_image}")
     if not args.image.is_file():
         parser.error(f"Missing image: {args.image}")
-    references = References(HERE / "references", args.approve)
+    references = References(args.references, args.approve)
     failed = total = 0
     for group in args.only or SCENARIOS:
-        module = SCENARIOS[group]
+        module, image = SCENARIOS[group], args.image
+        if module is crash:
+            image = args.crash_image
+            if image is None:
+                print("NOT RUN crash: needs --crash-image", flush=True)
+                continue
         for case in module.cases(HERE / f"datasets/{group}.json"):
             if args.match not in case.name:
                 continue
             total += 1
             folder = args.results / group / re.sub(r"[^A-Za-z0-9]+", "-", case.name)
+            phone = Handset(image, folder)
             try:
-                with Handset(args.image, folder) as phone:
+                with phone:
                     module.scenario(phone, case, references)
             except (AssertionError, OSError) as error:
                 failed += 1
                 print(f"FAIL {group}: {case.name}: {error} (see {folder})", flush=True)
             else:
-                print(f"PASS {group}: {case.name}", flush=True)
+                resets = phone.simulator.resets
+                note = f" ({resets} QEMU reconnect worked around)" if resets else ""
+                print(f"PASS {group}: {case.name}{note}", flush=True)
+            for what, value in phone.measurements.items():
+                shown = f"{value:.2f} s" if isinstance(value, float) else value
+                print(f"     {what}: {shown}", flush=True)
     print(f"{total - failed}/{total} phone scenarios passed")
     # Approving is not testing, and running nothing proves nothing.
     return int(failed != 0 or total == 0 or args.approve)

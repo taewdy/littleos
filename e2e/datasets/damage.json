@@ -1,0 +1,22 @@
+[
+  {
+    "spot": "message",
+    "bit": 1
+  },
+  {
+    "spot": "contact",
+    "bit": 3
+  },
+  {
+    "spot": "disk header",
+    "bit": 5
+  },
+  {
+    "spot": "region header",
+    "bit": 60
+  },
+  {
+    "spot": "last change",
+    "bit": 300
+  }
+]

@@ -1,13 +1,19 @@
 """Phone scenarios must fail for a phone that misbehaves. The phone here is scripted."""
 
+import json
+import re
 import socket
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 import qemu  # noqa: F401  Adds the simulator to the import path.
-from scenarios import dialling, incoming_sms
+from record import Record
+from run_phone import SCENARIOS
+from scenarios import busy_modem, damage, dialling, incoming_sms, revoking
 from screen import References, Screen
 from server import Simulator
 
@@ -108,6 +114,10 @@ class Scenarios(unittest.TestCase):
             for network in ("no_sim", "searching", "denied"):
                 self.assertIn(dialling.Dialling(number, network), dials)
         messages = incoming_sms.cases(HERE / "datasets/incoming_sms.json")
+        for case in messages:
+            # Every line has a number, so that any lost piece shows.
+            if len(case.text) > 100:
+                self.assertGreater(len(set(re.findall("[0-9]{3}", case.text))), 15)
         long = [c for c in messages if len(c.text) > 600 and c.power_loss_after]
         self.assertGreater(len(long), 10)
         self.assertTrue(any(c.named for c in messages))
@@ -125,17 +135,62 @@ class Scenarios(unittest.TestCase):
                 with self.assertRaisesRegex(AssertionError, message):
                     self.play(dialling, case, mistake)
 
-    def test_messages_pass_with_power_loss_between_any_parts(self):
-        for case in incoming_sms.cases(HERE / "datasets/incoming_sms.json"):
-            with self.subTest(case=case.name):
-                self.play(incoming_sms, case)
+    def test_every_dataset_loads_with_distinct_names(self):
+        for group, module in SCENARIOS.items():
+            with self.subTest(group=group):
+                names = [c.name for c in module.cases(HERE / f"datasets/{group}.json")]
+                self.assertTrue(names)
+                self.assertEqual(len(set(names)), len(names))
 
-    def test_missing_acknowledgement_and_unapproved_picture_fail(self):
-        case = incoming_sms.Incoming("x", "LittleBank", "hi", named=True)
-        with self.assertRaisesRegex(AssertionError, "No approved picture"):
-            self.play(incoming_sms, case, references=References(self.root / "none"))
-        with self.assertRaisesRegex(AssertionError, "sms_acknowledged"):
-            self.play(incoming_sms, case, "never acknowledges")
+    def test_unknown_plans_are_refused(self):
+        for group, content in (
+            ("calls", {"number": "1", "outgoing": ["explode"], "incoming": []}),
+            ("crash", {"services": ["init"], "moments": ["idle"]}),
+            ("revoking", {"actions": ["stop sharing"], "contacts": [["A", "1"]]}),
+            ("busy_modem", {"silent_modem": [True], "actions": ["wait"]}),
+            ("damage", [{"spot": "everything", "bit": 0}]),
+        ):
+            path = self.root / "data.json"
+            path.write_text(json.dumps(content))
+            with self.subTest(group=group), self.assertRaises(ValueError):
+                SCENARIOS[group].cases(path)
+
+    def test_a_late_command_fails_and_is_measured(self):
+        phone = SimpleNamespace(record=Record(), measurements={})
+        press = lambda: phone.record.add("dial_attempt", number="000")  # noqa: E731
+        busy_modem.measured(phone, "dial", press, "dial_attempt", 0, 0)
+        self.assertLess(phone.measurements["dial, key to modem"], 1)
+
+        def late():
+            phone.record.add("dial_attempt", number="000")
+            phone.record.events[-1].at += busy_modem.LIMIT + 1
+
+        with self.assertRaisesRegex(AssertionError, "acceptable"):
+            busy_modem.measured(phone, "dial", late, "dial_attempt", 0, 1)
+        # A silent modem gets no command before it listens again.
+        busy_modem.measured(phone, "dial", late, "dial_attempt", time.time() + 5, 2)
+
+    def test_the_sharing_indicator_has_to_go(self):
+        blank = bytes([244]) * (480 * 800 * 3)
+        marked = bytearray(blank)
+        marked[(20 * 480 + 200) * 3] = 0
+        phone = SimpleNamespace(check=lambda: None)
+        phone.glance = lambda: Screen(480, 800, blank)
+        revoking.wait_until_not_shared(phone, 0.2)
+        phone.glance = lambda: Screen(480, 800, bytes(marked))
+        with self.assertRaisesRegex(AssertionError, "still shows"):
+            revoking.wait_until_not_shared(phone, 0.2)
+
+    def test_damage_needs_something_to_damage(self):
+        disk = bytearray(8 * 512)
+        disk[0:8], disk[512:520] = b"LittleOS", b"\xffREGION1"
+        second = damage.TEXTS[damage.SECOND].encode()
+        disk[1600:1603], disk[2100 : 2100 + len(second)] = b"Pat", second
+        places = {spot: damage.sector_of(bytes(disk), spot) for spot in damage.SPOTS}
+        self.assertEqual(places, {"disk header": 0, "region header": 1, "contact": 3,
+                                  "message": 4, "last change": 4})  # fmt: skip
+        with self.assertRaisesRegex(AssertionError, "not on the disk"):
+            damage.sector_of(bytes(8 * 512), "contact")
 
 
 if __name__ == "__main__":

@@ -1,8 +1,19 @@
 """MSG-001, REL-001: a received message is complete, and acknowledged only once safe."""
 
 import json
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, replace
 from pathlib import Path
+
+from person import CLOCK, HOME_CLOCK, KEYPAD, TOUCH, Person, ready
+from reading import NO_REPLY, Reader, read_conversation
+
+# Where the time is, below a message that ends near the bottom.
+TIMES = (0, 226, 130, 420)
+CALIBRATION = "+15550177", (
+    "0123456789 1357924680 0246813579 9876543210 "
+    "5061728394 1122334455 6677889900 8031469752"
+)
 
 
 @dataclass(frozen=True)
@@ -14,27 +25,31 @@ class Incoming:
     parts: tuple[int, ...] | None = None
     # Lose power as soon as this many parts are acknowledged. None keeps it on.
     power_loss_after: int | None = None
+    way: str = KEYPAD
 
 
 def cases(dataset: Path) -> list[Incoming]:
-    """Each message as listed, then again with a power cut between any two parts."""
+    """Each message as listed, then again with a power cut between any two parts.
+
+    `{n}` in a text is replaced by a different number at each repetition, so that
+    any piece that is lost or doubled shows.
+    """
     import qemu  # noqa: F401  Adds the simulator to the import path.
     from gsm import segment
 
     out = []
     for entry in json.loads(dataset.read_text(encoding="utf-8")):
-        text = entry.pop("text") * entry.pop("repeat", 1)
+        text, repeat = entry.pop("text"), entry.pop("repeat", 1)
+        text = "".join(text.replace("{n}", f"{n:03d}") for n in range(1, repeat + 1))
         parts = entry.pop("parts", None)
         message = Incoming(text=text, parts=tuple(parts) if parts else None, **entry)
-        count = len(parts or segment(text))
-        out.append(message)
-        for cut in range(1, count):
-            out.append(
-                Incoming(
-                    f"{message.name}, power lost after {cut} of {count}", message.sender,
-                    text, message.named, message.parts, cut,
-                )
-            )  # fmt: skip
+        count = len(segment(text))
+        out.append(replace(message, name=f"{message.name}, by keypad"))
+        out.append(replace(message, name=f"{message.name}, by touch", way=TOUCH))
+        for cut in range(1, len(parts or range(count))):
+            name = f"{message.name}, power lost after {cut}"
+            way = TOUCH if cut % 2 else KEYPAD
+            out.append(replace(message, name=name, power_loss_after=cut, way=way))
     if not out or len({case.name for case in out}) != len(out):
         raise ValueError("Expected messages with distinct names")
     return out
@@ -44,10 +59,15 @@ def scenario(phone, case: Incoming, references) -> None:
     """Given a phone that is ready for messages
     When the network delivers the message, and power may be lost between parts
     Then every part is acknowledged exactly once
-    And the whole text is shown, from the named sender or number.
+    And the message is listed under the named sender or number
+    And opening it and scrolling through shows every digit of the text, in order
+    And a named sender offers no reply.
     """
-    given_ready(phone)
-    before = phone.show("home")
+    ready(phone)
+    person = Person(phone, case.way)
+    reader = given_reader(phone, person, references)
+    phone.look(references, "home-nothing-new", [CLOCK, HOME_CLOCK])
+    mark = phone.record.mark()
     ids = phone.modem.deliver_sms(
         case.sender,
         case.text,
@@ -55,24 +75,50 @@ def scenario(phone, case: Incoming, references) -> None:
         named=case.named,
     )
     if case.power_loss_after:
-        phone.record.wait("sms_acknowledged", 30, id=ids[case.power_loss_after - 1])
+        acknowledged = ids[case.power_loss_after - 1]
+        phone.record.wait("sms_acknowledged", 30, id=acknowledged)
         # Only flushed writes survive, so an early acknowledgement loses text.
         phone.cut_power_losing_unflushed_writes()
-        given_ready(phone)
+        ready(phone)
     for part in ids:
         phone.record.wait("sms_acknowledged", 30, id=part)
-    done = [event.id for event in phone.record.find("sms_acknowledged")]
+    done = [event.id for event in phone.record.find("sms_acknowledged", since=mark)]
     if done != ids:
         raise AssertionError(f"Acknowledged parts {done}, expected {ids}")
-    phone.changed_from(before)
-    screen = phone.show("message arrived")
-    # A split message after a power cut is allowed, lost text is not, so each
-    # outcome has its own approved picture.
-    slug = "".join(c if c.isalnum() else "-" for c in case.name)
-    references.check(f"incoming-{slug}", screen, phone.results)
+    person.open("messages")
+    phone.show("listed")
+    person.row(1)
+    phone.show("opened")
+    if case.named and case.power_loss_after is None:
+        slug = re.sub("[^A-Za-z0-9]+", "-", case.name.split(",")[0])
+        phone.look(references, f"incoming-{slug}-{case.way}", [CLOCK, TIMES])
+    if case.named:
+        reader.window = NO_REPLY
+    shown = read_conversation(phone, person, reader)
+    wanted = "".join(re.findall("[0-9]", case.text))
+    if shown != wanted:
+        raise AssertionError(f"The conversation shows {shown!r}, expected {wanted!r}")
+    if case.named:
+        mark = phone.record.mark()
+        # Neither the green key nor where the send button would be does anything.
+        phone.press("2", "call", "select")
+        phone.touch(428, 688)
+        phone.record.never("dial_attempt", 1, since=mark)
+        phone.record.never("sms_submitted", 0, since=mark)
 
 
-def given_ready(phone):
-    mark = phone.record.mark()
-    phone.switch_on()
-    phone.record.wait("command", 20, since=mark, text="AT+CLCC")
+def given_reader(phone, person, references):
+    """Learn how digits look from a message whose picture a person has approved."""
+    # By keypad for both, since on-screen keys would leave too little room.
+    # Preparing the tester is not part of what the person has to manage.
+    setter, (number, text) = Person(phone, KEYPAD), CALIBRATION
+    phone.modem.deliver_sms(number, text)
+    phone.record.wait("sms_acknowledged", 30)
+    setter.open("messages")
+    setter.row(1)
+    time_line = (0, 340, 240, 40)
+    screen = phone.look(references, "calibration", [CLOCK, time_line])
+    reader = Reader(person.way)
+    reader.learn(screen, text.replace(" ", ""))
+    setter.back(2)
+    return reader

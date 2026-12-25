@@ -1,0 +1,4 @@
+{
+  "silent_modem": [false, true],
+  "actions": ["answer and end", "dial", "dial and cancel"]
+}

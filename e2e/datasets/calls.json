@@ -1,0 +1,13 @@
+{
+  "number": "15550100",
+  "outgoing": ["answer", "busy", "refuse", "ignore"],
+  "incoming": [
+    {"name": "incoming-answer-and-end", "plan": "answer and end", "number": "+15550100"},
+    {"name": "incoming-answer-and-be-left", "plan": "answer and be left", "number": "+15550100"},
+    {"name": "incoming-decline", "plan": "decline", "number": "+15550100"},
+    {"name": "incoming-miss", "plan": "miss", "number": "+15550100"},
+    {"name": "incoming-network-lost", "plan": "lose network", "number": "+15550100"},
+    {"name": "incoming-hidden-decline", "plan": "decline", "number": null},
+    {"name": "incoming-hidden-answer", "plan": "answer and end", "number": null}
+  ]
+}

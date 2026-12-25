@@ -1,0 +1,4 @@
+{
+  "services": ["data", "phone", "location", "ui"],
+  "moments": ["idle", "in a call", "sending", "sharing"]
+}
