@@ -56,6 +56,7 @@ fn name(state: &CallState) -> String {
         CallState::Ringing { .. } => "ringing".into(),
         CallState::Incoming { .. } => "incoming".into(),
         CallState::Active { .. } => "active".into(),
+        CallState::Ending { .. } => "ending".into(),
         CallState::Ended { reason, .. } => format!("{reason:?}"),
     }
 }

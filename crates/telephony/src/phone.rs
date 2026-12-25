@@ -302,6 +302,8 @@ impl Phone {
                 self.retry_sms(token, id)?;
                 return Ok(None);
             }
+            // Until the queue can be cancelled.
+            PhoneRequest::CancelQueued => return Err(Fault::Unavailable),
             PhoneRequest::Position => {
                 if self.session == Session::Down {
                     return Err(Fault::Unavailable);
