@@ -86,7 +86,8 @@ pub struct Events {
 
 /// Phone devices. Any of them may be absent.
 pub trait Devices {
-    /// Collect completions after an interrupt.
+    /// Collect completions after an interrupt and restart broken devices.
+    /// Only call this with no interrupt in progress.
     fn poll(&mut self) -> Events;
     /// Start one operation. `Busy` while an earlier one is in flight on that
     /// device. A write calls `fill(offset, chunk)` until it has every byte.

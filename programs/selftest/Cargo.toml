@@ -60,3 +60,15 @@ name = "devices-ui"
 path = "src/bin/devices_ui.rs"
 test = false
 bench = false
+
+[[bin]]
+name = "faults-data"
+path = "src/bin/faults_data.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "faults-ui"
+path = "src/bin/faults_ui.rs"
+test = false
+bench = false

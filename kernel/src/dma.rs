@@ -3,9 +3,10 @@
 use crate::virt;
 use core::arch::asm;
 use core::ptr::{read_volatile, write_volatile};
+use littleos_kernel::devices::{Board, SLOTS};
 use littleos_kernel::frames::{FRAME, Frames};
 use littleos_kernel::hardware::Physical;
-use littleos_virtio::{Barrier, Dma, Mmio, OutOfBounds, Wait};
+use littleos_virtio::{Barrier, Dma, Mmio, OutOfBounds};
 
 /// The registers of one virtio-mmio slot.
 pub(super) struct Slot(usize);
@@ -13,13 +14,22 @@ pub(super) struct Slot(usize);
 impl Slot {
     /// Each slot must have at most one owner that writes to it.
     pub(super) fn new(index: usize) -> Self {
-        assert!(index < virt::VIRTIO_SLOTS);
+        assert!(index < SLOTS);
         Slot(virt::VIRTIO + index * virt::VIRTIO_STRIDE)
     }
     fn at<T>(&self, offset: usize) -> *mut T {
         assert!(offset + size_of::<T>() <= virt::VIRTIO_STRIDE);
         assert!(offset.is_multiple_of(size_of::<T>()));
         (self.0 + offset) as *mut T
+    }
+    #[cfg(feature = "fault-devices")]
+    fn index(&self) -> usize {
+        (self.0 - virt::VIRTIO) / virt::VIRTIO_STRIDE
+    }
+    #[cfg(feature = "fault-devices")]
+    fn device_type(&self) -> u32 {
+        // SAFETY: As for every access below.
+        u32::from_le(unsafe { read_volatile(self.at(8)) })
     }
 }
 
@@ -28,9 +38,16 @@ impl Slot {
 impl Mmio for Slot {
     fn read32(&self, offset: usize) -> u32 {
         // SAFETY: See above.
-        u32::from_le(unsafe { read_volatile(self.at(offset)) })
+        let value = u32::from_le(unsafe { read_volatile(self.at(offset)) });
+        #[cfg(feature = "fault-devices")]
+        let value = crate::faults::read(self.device_type(), offset, value);
+        value
     }
     fn write32(&mut self, offset: usize, value: u32) {
+        #[cfg(feature = "fault-devices")]
+        if !crate::faults::write(self.index(), self.device_type(), offset, value) {
+            return;
+        }
         // SAFETY: See above.
         unsafe { write_volatile(self.at(offset), value.to_le()) };
     }
@@ -67,9 +84,6 @@ impl Shared {
             memory.zero_frame(address + index * FRAME);
         }
         Some(Shared { address, size })
-    }
-    pub(super) fn address(&self) -> u64 {
-        self.address
     }
     fn at(&self, offset: usize, len: usize) -> Result<*mut u8, OutOfBounds> {
         let end = offset.checked_add(len).ok_or(OutOfBounds)?;
@@ -171,23 +185,23 @@ impl Barrier for Fence {
     }
 }
 
-/// Sleeps between looks at a device, for a limited time.
-pub(super) struct Patience(u64);
+/// The phone's device slots, for the driver logic.
+pub(super) struct Slots;
 
-impl Patience {
-    pub(super) fn new(nanoseconds: u64) -> Self {
-        Patience(virt::now().saturating_add(nanoseconds))
+impl Board for Slots {
+    type Registers = Slot;
+    type Shared = Shared;
+    type Fence = Fence;
+    fn registers(&self, slot: usize) -> Slot {
+        Slot::new(slot)
     }
-}
-
-impl Wait for Patience {
-    fn wait(&mut self) -> bool {
-        if virt::now() >= self.0 {
-            return false;
-        }
-        virt::set_alarm(Some(self.0));
-        // The device's interrupt or the alarm ends this, both left pending.
-        virt::wait();
-        true
+    fn fence(&self) -> Fence {
+        Fence
+    }
+    fn allow(&mut self, slot: usize, allow: bool) {
+        virt::allow_interrupt(virt::VIRTIO_INTERRUPT + slot as u32, allow);
+    }
+    fn now(&self) -> u64 {
+        virt::now()
     }
 }

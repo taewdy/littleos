@@ -6,7 +6,9 @@
 3. The device image checks disk, modem port, display and input from EL0, with
    this script as the outside world.
 4. The crash-test image must crash and restart each service on request.
-5. Images with a deliberate kernel fault must print one diagnostic and stop.
+5. The fault image disturbs the disk and display underneath their drivers. The
+   rest of the phone must keep running, and the devices must come back.
+6. Images with a deliberate kernel fault must print one diagnostic and stop.
 """
 
 import json
@@ -24,6 +26,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 from build import build  # noqa: E402
 
+IDLE_LIMIT = 0.5
 GREETING = b"Hello, LittleOS kernel!\n"
 RESULTS = ROOT / "target/kernel/qemu"
 
@@ -84,7 +87,8 @@ class Machine:
             time.sleep(0.05)
 
     def idle(self):
-        """CPU seconds used in two seconds of waiting."""
+        """CPU seconds used in two seconds of waiting, once things settle."""
+        time.sleep(2)
         before = cpu_seconds(self.vm.pid)
         time.sleep(2)
         self.check_alive()
@@ -126,8 +130,8 @@ def check_normal(image):
         assert taken <= {"SVC", "IRQ"}, taken
         assert not guest_errors(trace), guest_errors(trace)[:5]
         # Every service is asleep, so the emulated CPU must be too.
-        assert busy < 0.5, f"idle guest used {busy:.2f} s of CPU in 2 s"
-        print(f"PASS normal image, {memory} MiB, idle CPU {busy / 2:.0%}")
+        assert busy < IDLE_LIMIT, f"idle guest used {busy:.2f} s of CPU in 2 s"
+        print(f"PASS normal image, {memory} MiB, idle CPU {busy / 2:.1%}")
 
 
 def expected_tests():
@@ -268,7 +272,7 @@ def check_input_flood(control, machine, modem):
     assert wanted.items() <= last.items(), last
 
 
-def check_picture(path):
+def check_picture(path, box=True):
     header = b"P6\n480 800\n255\n"
     picture = path.read_bytes()
     assert picture.startswith(header), picture[:20]
@@ -276,7 +280,7 @@ def check_picture(path):
     wanted = bytearray()
     for y in range(800):
         for x in range(480):
-            inside = 100 <= x < 150 and 200 <= y < 260
+            inside = box and 100 <= x < 150 and 200 <= y < 260
             wanted += b"\xff\xff\xff" if inside else bytes((x // 2, y // 4, 0x55))
     assert pixels == bytes(wanted), "screen differs from what was drawn"
 
@@ -357,7 +361,7 @@ def check_devices(image):
             check_input_flood(control, machine, scratch / "modem")
             print("PASS input: no key stuck and latest position known after a flood")
             busy = machine.idle()
-            assert busy < 0.5, f"idle guest used {busy:.2f} s of CPU in 2 s"
+            assert busy < IDLE_LIMIT, f"idle guest used {busy:.2f} s of CPU in 2 s"
         assert not guest_errors(machine.trace()), guest_errors(machine.trace())[:5]
         assert b"FAILED" not in machine.serial()
         # What the guest wrote is in the file, and nothing around it changed.
@@ -385,13 +389,143 @@ def check_crash(image):
             expected = count - (count >= 5)
             aborts = machine.trace().count("[Prefetch Abort]")
             assert aborts == expected, f"{aborts} aborts after {count} bytes"
-        assert machine.idle() < 0.5
+        assert machine.idle() < IDLE_LIMIT
     taken = re.findall(r"Taking exception \d+ \[([^\]]+)\] on CPU 0\n(.*)", machine.trace())
-    assert {kind for kind, _ in taken} == {"SVC", "IRQ", "Prefetch Abort"}, set(taken)
+    kinds = {kind for kind, _ in taken}
+    # An idle guest may take every interrupt while it sleeps, without a trap.
+    assert kinds | {"IRQ"} == {"SVC", "IRQ", "Prefetch Abort"}, set(taken)
     assert {origin for _, origin in taken} == {"...from EL0 to EL1"}, set(taken)
     assert not guest_errors(machine.trace()), guest_errors(machine.trace())[:5]
     assert machine.serial() == GREETING, machine.serial()
     print("PASS crash-test image: 12 crashes, 12 restarts, serial unchanged")
+
+
+REPORT = re.compile(
+    r"(disk|screen) (?:Ok\(\(\)\)|Err\((\w+)\)) (true|false) took (\d+) late (\d+)"
+)
+
+
+def reports(serial):
+    """(device, error or "", milliseconds it took, milliseconds late) each time."""
+    found = REPORT.findall(serial.decode(errors="replace"))
+    assert all(intact == "true" for _, _, intact, _, _ in found), "wrong disk data"
+    return [(name, error, int(took), int(late)) for name, error, _, took, late in found]
+
+
+def fault_devices(scratch):
+    disk = scratch / "disk.img"
+    disk.write_bytes(b"".join(bytes([n * 7 & 255]) * 512 for n in range(2048)))
+    return [
+        *("-drive", f"if=none,id=disk,format=raw,file={disk}"),
+        *("-device", "virtio-blk-device,drive=disk,id=blk"),
+        *("-device", "virtio-gpu-device,xres=480,yres=800"),
+        *("-qmp", f"unix:{scratch}/qmp,server=on,wait=off"),
+    ]
+
+
+def check_faults(image):
+    """Break one device at a time. The other one's owner shows whether the phone
+    still runs, and must never be held up for long."""
+    with tempfile.TemporaryDirectory(prefix="los") as scratch:
+        scratch = Path(scratch)
+        with Machine(image, "faults", devices=fault_devices(scratch)) as machine:
+
+            def disturb(byte, device, enough, seconds, what):
+                """Send a byte, then collect reports until `enough` of them.
+                Return the device's own and the others' longest delay in ms."""
+                start = len(machine.serial())
+                machine.vm.stdin.write(byte)
+                machine.vm.stdin.flush()
+
+                def parts(serial):
+                    all_of_them = reports(serial[start:])
+                    mine = [r for r in all_of_them if r[0] == device]
+                    return mine, [r for r in all_of_them if r[0] != device]
+
+                machine.wait(lambda s: enough(*parts(s)), seconds, what)
+                mine, others = parts(machine.serial())
+                assert not any(error for _, error, _, _ in others), others
+                return mine, max((took + late for _, _, took, late in others), default=0)
+
+            def twice(what, attempt):
+                # A stall caused by recovery comes every time, one caused by a
+                # busy host does not. The kernel once waited a whole second.
+                delay = min(attempt() for _ in range(2))
+                assert delay < 500, f"{what} held up the rest for {delay} ms"
+                return delay
+
+            def recovered(mine, others):
+                return (
+                    any(error for _, error, _, _ in mine)
+                    and [error for _, error, _, _ in mine[-3:]] == [""] * 3
+                    and len(others) >= 10
+                )
+
+            def failed(mine, _):
+                return any(error for _, error, _, _ in mine)
+
+            def works(mine, _):
+                return any(not error for _, error, _, _ in mine)
+
+            def gone(mine, others):
+                errors = [error for _, error, _, _ in mine]
+                return "Unavailable" in errors and len(others) >= 10
+
+            machine.wait(lambda s: len(reports(s)) >= 10, 20, "reports")
+            control = Control(scratch / "qmp")
+            for device, corrupt, silence in (
+                ("screen", b"g", b"G"),
+                ("disk", b"b", b"B"),
+            ):
+
+                def reset():
+                    mine, delay = disturb(corrupt, device, recovered, 20, "reset")
+                    errors = [error for _, error, _, _ in mine if error]
+                    assert errors == ["Io"], mine
+                    return delay
+
+                def silent():
+                    mine, delay = disturb(silence, device, failed, 30, "timeout")
+                    error, took = next((e, t) for _, e, t, _ in mine if e)
+                    assert error == "Io" and 4990 <= took < 7000, mine
+                    _, after = disturb(b"r", device, works, 30, "end of silence")
+                    return max(delay, after)
+
+                delay = twice("a reset", reset)
+                print(f"PASS {device}: comes back after a reset, others late {delay} ms")
+                delay = twice("a timeout", silent)
+                print(f"PASS {device}: gives up after 5 s, others late {delay} ms")
+            control.send("screendump", filename=str(scratch / "screen.ppm"))
+            check_picture(scratch / "screen.ppm", box=False)
+
+            disturb(b"K", "disk", gone, 30, "end of the disk")
+            start = len(machine.serial())
+            machine.wait(
+                lambda s: sum(r[0] == "screen" for r in reports(s[start:])) >= 20,
+                20,
+                "life without a disk",
+            )
+            print("PASS disk: given up when its interrupt never ends, the rest runs on")
+
+
+def check_small_disk(image):
+    """A disk the kernel cannot use must not be able to disturb it."""
+    with tempfile.TemporaryDirectory(prefix="los") as scratch:
+        scratch = Path(scratch)
+        with Machine(image, "small-disk", devices=fault_devices(scratch)) as machine:
+            machine.wait(lambda s: len(reports(s)) >= 10, 20, "reports")
+            control = Control(scratch / "qmp")
+            start = len(machine.serial())
+            for size in (2 << 20, 3 << 20):
+                control.send("block_resize", device="disk", size=size)
+            machine.wait(
+                lambda s: sum(r[0] == "screen" for r in reports(s[start:])) >= 20,
+                20,
+                "life after a resize",
+            )
+            found = reports(machine.serial())
+            assert {e for name, e, _, _ in found if name == "disk"} == {"Unavailable"}
+        print("PASS disk: an unusable one is refused and cannot interrupt")
 
 
 def check_probe(feature, image, pattern):
@@ -408,6 +542,8 @@ def main():
     check_selftest(build("selftest", ["trace"]))
     check_devices(build("devices", ["trace"]))
     check_crash(build("crash"))
+    check_faults(build("faults", ["trace"]))
+    check_small_disk(build("faults", ["trace", "fault-small-disk"]))
     fault = r"Kernel fault: synchronous from EL1 esr={} elr=0x\w+ far=0x\w+"
     check_probe("probe-stack", build(features=["probe-stack"]), fault.format("0x960000\\w\\w"))
     check_probe("probe-text", build(features=["probe-text"]), fault.format("0x9600004f"))

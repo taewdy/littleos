@@ -4,6 +4,7 @@
 use core::arch::asm;
 use core::ops::Range;
 use core::ptr::{read_volatile, write_volatile};
+use littleos_kernel::devices::SLOTS;
 
 const UART0: usize = 0x0900_0000;
 const FLAGS: usize = UART0 + 0x18;
@@ -53,7 +54,6 @@ const CPU_INTERFACE: usize = 0x0801_0000;
 const CLOCK: usize = 0x0901_0000;
 pub(super) const VIRTIO: usize = 0x0a00_0000;
 pub(super) const VIRTIO_STRIDE: usize = 0x200;
-pub(super) const VIRTIO_SLOTS: usize = 32;
 /// Interrupt of the first slot. Shared peripheral 16 is interrupt ID 48.
 pub(super) const VIRTIO_INTERRUPT: u32 = 48;
 /// EL1 virtual timer, private peripheral 11.
@@ -65,7 +65,7 @@ pub(super) const REGISTERS: [Range<u64>; 5] = [
     CPU_INTERFACE as u64..CPU_INTERFACE as u64 + 0x2000,
     UART0 as u64..UART0 as u64 + 0x1000,
     CLOCK as u64..CLOCK as u64 + 0x1000,
-    VIRTIO as u64..VIRTIO as u64 + (VIRTIO_SLOTS * VIRTIO_STRIDE) as u64,
+    VIRTIO as u64..VIRTIO as u64 + (SLOTS * VIRTIO_STRIDE) as u64,
 ];
 
 fn gic_write(register: usize, value: u32) {
@@ -121,11 +121,11 @@ pub(super) fn next_interrupt() -> Option<Interrupt> {
 }
 
 /// PL011 receive, shared peripheral 1.
-#[cfg(feature = "crash-test")]
+#[cfg(any(feature = "crash-test", feature = "fault-devices"))]
 pub(super) const UART_INTERRUPT: u32 = 33;
 
 /// Accept serial input, one interrupt per byte.
-#[cfg(feature = "crash-test")]
+#[cfg(any(feature = "crash-test", feature = "fault-devices"))]
 pub(super) fn enable_input() {
     const CONTROL: usize = UART0 + 0x30;
     const INTERRUPT_MASK: usize = UART0 + 0x38;
@@ -139,7 +139,7 @@ pub(super) fn enable_input() {
 }
 
 /// Next byte received, if any. Taking the last one ends the interrupt.
-#[cfg(feature = "crash-test")]
+#[cfg(any(feature = "crash-test", feature = "fault-devices"))]
 pub(super) fn read_byte() -> Option<u8> {
     const RX_EMPTY: u32 = 1 << 4;
     // SAFETY: The data register is readable once the receiver is not empty.

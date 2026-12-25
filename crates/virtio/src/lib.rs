@@ -77,6 +77,37 @@ pub trait Wait {
     fn wait(&mut self) -> bool;
 }
 
+/// What recovery needs from any driver.
+pub trait Driver {
+    /// Resets the device and starts again. Polls briefly for the reset but
+    /// never waits for the answer to a request.
+    fn restart(&mut self) -> Result<(), Error>;
+    /// Resets the device and leaves it off, so that it interrupts no more. A
+    /// device that ignores even this is still marked as failed.
+    fn stop(&mut self);
+    /// Requests the device has completed so far, wrapping. An interrupt that
+    /// leaves this unchanged did not come from finished work.
+    fn completions(&self) -> u32;
+}
+
+macro_rules! drivers {
+    ($($driver:ty),*) => {$(
+        impl<M: Mmio, D: Dma, B: Barrier> Driver for $driver {
+            fn restart(&mut self) -> Result<(), Error> {
+                <$driver>::restart(self)
+            }
+            fn stop(&mut self) {
+                let _ = self.core.reset();
+            }
+            fn completions(&self) -> u32 {
+                self.core.completions
+            }
+        }
+    )*};
+}
+
+drivers!(block::Block<M, D, B>, gpu::Gpu<M, D, B>, input::Input<M, D, B>, serial::Serial<M, D, B>);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     /// No usable modern virtio device of the expected type at this address.

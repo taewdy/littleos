@@ -89,9 +89,9 @@ extern "C" fn main() -> ! {
         GPU.memory(),
         Fence,
         FRAMEBUFFER.address(),
-        &mut irq.wait_for(gpu_slot),
     )
     .unwrap();
+    gpu.wait_until_set_up(&mut irq.wait_for(gpu_slot)).unwrap();
     say!("GPU {:?}", gpu.display_info());
     let mut disk = Block::new(Registers(disk_slot), BLOCK.memory(), Fence).unwrap();
     say!(
@@ -205,7 +205,7 @@ extern "C" fn main() -> ! {
                 "wrap" => disk_wrap(&mut disk, &mut irq, disk_slot),
                 "restart" => {
                     disk.restart().unwrap();
-                    gpu.restart(&mut irq.wait_for(gpu_slot)).unwrap();
+                    gpu.restart().unwrap();
                     for (_, device) in inputs.iter_mut().flatten() {
                         device.restart().unwrap();
                     }

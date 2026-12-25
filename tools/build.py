@@ -33,12 +33,24 @@ VARIANTS = {
         "location": "selftest-location",
         "ui": "devices-ui",
     },
+    # Steady use of disk and display, in a kernel that can disturb both.
+    "faults": {
+        "init": "init",
+        "data": "faults-data",
+        "phone": "devices-phone",
+        "location": "selftest-location",
+        "ui": "faults-ui",
+    },
     # The shipped services in a kernel that crashes them on request.
     "crash": SERVICES,
 }
 CRASH_FEATURE = "crash-test"
-# kernel/src/crash.rs embeds this wherever the feature is on.
-CRASH_MARKER = b"LITTLEOS CRASH TEST IMAGE"
+FAULT_FEATURE = "fault-devices"
+# The kernel embeds these wherever the feature is on.
+MARKERS = {
+    CRASH_FEATURE: b"LITTLEOS CRASH TEST IMAGE",
+    FAULT_FEATURE: b"LITTLEOS DEVICE FAULT IMAGE",
+}
 
 
 def cargo(directory, target_dir, *arguments, **environment):
@@ -57,6 +69,8 @@ def build(variant="phone", features=(), target_dir=None, output=None):
     binaries = VARIANTS[variant]
     if variant == "crash":
         features = sorted({*features, CRASH_FEATURE})
+    if variant == "faults":
+        features = sorted({*features, FAULT_FEATURE})
     base = Path(target_dir).resolve() if target_dir else None
     programs_dir = base / "programs" if base else ROOT / "programs/target"
     kernel_dir = base / "kernel" if base else ROOT / "kernel/target"
@@ -78,8 +92,10 @@ def build(variant="phone", features=(), target_dir=None, output=None):
         ROOT / "kernel", kernel_dir, *arguments, LITTLEOS_PROGRAMS=str(embedded)
     )
     image = release / "littleos-kernel"
-    if (CRASH_MARKER in image.read_bytes()) != (CRASH_FEATURE in features):
-        raise SystemExit(f"{image}: wrong {CRASH_FEATURE} setting in the image")
+    contents = image.read_bytes()
+    for feature, marker in MARKERS.items():
+        if (marker in contents) != (feature in features):
+            raise SystemExit(f"{image}: wrong {feature} setting in the image")
     if name != "phone" and not output:
         # The next variant overwrites the build directory.
         crash = shipped / "littleos-kernel-crash"

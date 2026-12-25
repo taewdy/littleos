@@ -72,7 +72,7 @@ impl AxisRange {
 }
 
 pub struct Input<M, D, B> {
-    core: Core<M, D, B>,
+    pub(crate) core: Core<M, D, B>,
     queue: Queue<RING_SIZE>,
     size: [u32; 2],
     kind: Kind,
@@ -244,7 +244,7 @@ impl<M: Mmio, D: Dma, B: Barrier> Input<M, D, B> {
         let mut count = 0;
         // Buffers are offered again only afterwards, so this is bounded.
         while self.count < BUFFERED {
-            let Some((slot, written)) = self.queue.complete(&self.core)? else {
+            let Some((slot, written)) = self.queue.complete(&mut self.core)? else {
                 break;
             };
             returned[count] = slot;

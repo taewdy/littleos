@@ -104,11 +104,21 @@ struct Flush {
     presenting: bool,
 }
 
+/// The command under way while the display is being set up.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Setup {
+    Describe,
+    Create,
+    Attach,
+    Show,
+}
+
 pub struct Gpu<M, D, B> {
-    core: Core<M, D, B>,
+    pub(crate) core: Core<M, D, B>,
     queue: Queue<1>,
     framebuffer: u64,
     display: DisplayInfo,
+    setup: Option<Setup>,
     active: Option<Flush>,
     waiting: Option<Rect>,
     /// Flushes finished so far. The active one is `finished + 1`.
@@ -119,15 +129,10 @@ pub struct Gpu<M, D, B> {
 
 impl<M: Mmio, D: Dma, B: Barrier> Gpu<M, D, B> {
     /// Starts the display showing `framebuffer`, the physical address of
-    /// [`FRAMEBUFFER_BYTES`] of memory that stays reserved for good. Nothing
-    /// is visible until the first flush.
-    pub fn new<W: Wait>(
-        mmio: M,
-        dma: D,
-        barrier: B,
-        framebuffer: u64,
-        wait: &mut W,
-    ) -> Result<Self, Error> {
+    /// [`FRAMEBUFFER_BYTES`] of memory that stays reserved for good. Setting
+    /// it up continues in [`Self::handle_interrupt`]. Nothing is visible until
+    /// the first flush, which may be requested at once.
+    pub fn new(mmio: M, dma: D, barrier: B, framebuffer: u64) -> Result<Self, Error> {
         if !framebuffer.is_multiple_of(DMA_ALIGN as u64)
             || framebuffer.checked_add(FRAMEBUFFER_BYTES as u64).is_none()
         {
@@ -138,18 +143,20 @@ impl<M: Mmio, D: Dma, B: Barrier> Gpu<M, D, B> {
             queue: Queue::new(0, 0, RING_SIZE as u16, 2),
             framebuffer,
             display: DisplayInfo::default(),
+            setup: None,
             active: None,
             waiting: None,
             finished: 0,
             failures: 0,
         };
-        gpu.restart(wait)?;
+        gpu.restart()?;
         Ok(gpu)
     }
 
-    /// Resets the device and sets the display up again. Unfinished flushes
-    /// fail. Flush the whole display afterwards.
-    pub fn restart<W: Wait>(&mut self, wait: &mut W) -> Result<(), Error> {
+    /// Resets the device and begins to set the display up again, without
+    /// waiting. Unfinished flushes fail. Request a flush of the whole display
+    /// afterwards, because the device lost the picture.
+    pub fn restart(&mut self) -> Result<(), Error> {
         self.core.reset()?;
         if self.active.take().is_some() {
             self.record(false);
@@ -157,70 +164,95 @@ impl<M: Mmio, D: Dma, B: Barrier> Gpu<M, D, B> {
         if self.waiting.take().is_some() {
             self.record(false);
         }
-        self.start(wait).inspect_err(|_| self.core.fail())
+        self.start().inspect_err(|_| self.core.fail())
     }
 
-    fn start<W: Wait>(&mut self, wait: &mut W) -> Result<(), Error> {
+    fn start(&mut self) -> Result<(), Error> {
         self.core.negotiate(0)?;
         if self.core.read_config(|m| m.read32(CONFIG + 8))? == 0 {
             return Err(Error::Unsupported);
         }
         self.core.configure(&mut self.queue)?;
         self.core.start();
-
-        let written = self.run(GET_DISPLAY_INFO, &[], OK_DISPLAY_INFO, wait)?;
-        let mut mode = [0; 24];
-        if written < HEADER + mode.len() {
-            return Err(Error::Failed);
-        }
-        self.core.dma.read(RESPONSE + HEADER, &mut mode)?;
-        self.display = DisplayInfo {
-            width: word(&mode, 2),
-            height: word(&mode, 3),
-            enabled: word(&mode, 4) != 0,
-        };
-
-        let create = [RESOURCE, FORMAT_B8G8R8X8, WIDTH, HEIGHT];
-        self.run(RESOURCE_CREATE_2D, &create, OK_NO_DATA, wait)?;
-        let attach = [
-            RESOURCE,
-            1, // one contiguous piece
-            self.framebuffer as u32,
-            (self.framebuffer >> 32) as u32,
-            FRAMEBUFFER_BYTES as u32,
-            0,
-        ];
-        self.run(RESOURCE_ATTACH_BACKING, &attach, OK_NO_DATA, wait)?;
-        let Rect {
-            x,
-            y,
-            width,
-            height,
-        } = Rect::FULL;
-        let scanout = [x, y, width, height, 0, RESOURCE];
-        self.run(SET_SCANOUT, &scanout, OK_NO_DATA, wait)?;
-        Ok(())
+        self.set_up(Setup::Describe)
     }
 
-    /// Sends one setup command and waits for its answer.
-    fn run<W: Wait>(
-        &mut self,
-        command: u32,
-        body: &[u32],
-        expected: u32,
-        wait: &mut W,
-    ) -> Result<usize, Error> {
-        self.send(command, body)?;
-        loop {
-            self.core.interrupt()?;
-            if let Some((_, written)) = self.queue.complete(&self.core)? {
-                self.check_response(written, expected)?;
-                return Ok(written as usize);
+    /// Sends the command for one step of the setup.
+    fn set_up(&mut self, step: Setup) -> Result<(), Error> {
+        self.setup = Some(step);
+        match step {
+            Setup::Describe => self.send(GET_DISPLAY_INFO, &[]),
+            Setup::Create => {
+                let create = [RESOURCE, FORMAT_B8G8R8X8, WIDTH, HEIGHT];
+                self.send(RESOURCE_CREATE_2D, &create)
             }
-            if !wait.wait() {
+            Setup::Attach => {
+                let attach = [
+                    RESOURCE,
+                    1, // one contiguous piece
+                    self.framebuffer as u32,
+                    (self.framebuffer >> 32) as u32,
+                    FRAMEBUFFER_BYTES as u32,
+                    0,
+                ];
+                self.send(RESOURCE_ATTACH_BACKING, &attach)
+            }
+            Setup::Show => {
+                let Rect {
+                    x,
+                    y,
+                    width,
+                    height,
+                } = Rect::FULL;
+                self.send(SET_SCANOUT, &[x, y, width, height, 0, RESOURCE])
+            }
+        }
+    }
+
+    /// Checks the answer to one step and goes on to the next.
+    fn finish_step(&mut self, step: Setup, written: u32) -> Result<(), Error> {
+        let next = match step {
+            Setup::Describe => {
+                self.check_response(written, OK_DISPLAY_INFO)?;
+                let mut mode = [0; 24];
+                if (written as usize) < HEADER + mode.len() {
+                    return Err(Error::Failed);
+                }
+                self.core.dma.read(RESPONSE + HEADER, &mut mode)?;
+                self.display = DisplayInfo {
+                    width: word(&mode, 2),
+                    height: word(&mode, 3),
+                    enabled: word(&mode, 4) != 0,
+                };
+                return self.set_up(Setup::Create);
+            }
+            Setup::Create => Some(Setup::Attach),
+            Setup::Attach => Some(Setup::Show),
+            Setup::Show => None,
+        };
+        self.check_response(written, OK_NO_DATA)?;
+        if let Some(next) = next {
+            return self.set_up(next);
+        }
+        self.setup = None;
+        match self.waiting.take() {
+            Some(rect) => self.begin(rect),
+            None => Ok(()),
+        }
+    }
+
+    /// Waits for the setup that `new` or `restart` began, and says why it
+    /// failed. Not needed if interrupts are served.
+    pub fn wait_until_set_up<W: Wait>(&mut self, wait: &mut W) -> Result<(), Error> {
+        while self.setup.is_some() {
+            let bits = self.core.interrupt()?;
+            let step = self.setup;
+            self.advance(bits).inspect_err(|_| self.core.fail())?;
+            if self.setup == step && !wait.wait() {
                 return Err(Error::TimedOut);
             }
         }
+        Ok(())
     }
 
     pub fn display_info(&self) -> DisplayInfo {
@@ -228,15 +260,16 @@ impl<M: Mmio, D: Dma, B: Barrier> Gpu<M, D, B> {
     }
 
     /// Presents a rectangle without waiting. Requests made while an earlier
-    /// flush is running share one ticket and one merged rectangle.
+    /// flush is running, or the display is being set up, share one ticket and
+    /// one merged rectangle.
     pub fn request_flush(&mut self, rect: Rect) -> Result<Ticket, Error> {
         self.core.ready()?;
         if !rect.is_inside() {
             return Err(Error::BadArgument);
         }
-        if self.active.is_some() {
+        if self.setup.is_some() || self.active.is_some() {
             self.waiting = Some(self.waiting.map_or(rect, |w| w.union(rect)));
-            return Ok(Ticket(self.finished + 2));
+            return Ok(Ticket(self.finished + 1 + u64::from(self.active.is_some())));
         }
         let result = self.begin(rect);
         self.core.guard(result)?;
@@ -258,7 +291,7 @@ impl<M: Mmio, D: Dma, B: Barrier> Gpu<M, D, B> {
         })
     }
 
-    /// Acknowledges the interrupt and moves the current flush along.
+    /// Acknowledges the interrupt and moves the setup or current flush along.
     pub fn handle_interrupt(&mut self) -> Result<Events, Error> {
         let bits = self.core.interrupt()?;
         let result = self.advance(bits);
@@ -276,9 +309,13 @@ impl<M: Mmio, D: Dma, B: Barrier> Gpu<M, D, B> {
         }
         // One completion at most: only one command is ever outstanding, and
         // the next one raises its own interrupt.
-        let Some((_, written)) = self.queue.complete(&self.core)? else {
+        let Some((_, written)) = self.queue.complete(&mut self.core)? else {
             return Ok(events);
         };
+        if let Some(step) = self.setup {
+            self.finish_step(step, written)?;
+            return Ok(events);
+        }
         let flush = self.active.ok_or(Error::Failed)?;
         let accepted = match self.check_response(written, OK_NO_DATA) {
             Ok(()) => true,

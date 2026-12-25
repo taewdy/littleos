@@ -1,24 +1,29 @@
 //! Finds the phone's virtio devices and presents them to the kernel logic.
 //!
-//! A driver that fails is reset a few times, then given up. Its shared memory
-//! is never reused, because the device might still write to it.
+//! An interrupt handler never resets a device: it silences the line, marks the
+//! device as broken and leaves the reset to [`Devices::poll`], which the kernel
+//! calls with no interrupt in progress. Resets do not wait for an answer.
+//!
+//! A driver that keeps failing is given up. Its shared memory is never reused,
+//! because the device might still write to it.
 
-use crate::dma::{Fence, Patience, Shared, Slot};
-use crate::virt;
+use crate::hardware::{Device, Devices, Display, Events, Operation};
+use crate::input::Queue;
 use littleos_abi::{Error, InputEvent, SECTOR};
-use littleos_kernel::frames::Frames;
-use littleos_kernel::hardware::{Device, Devices, Display, Events, Operation, Physical};
-use littleos_kernel::input::Queue;
 use littleos_virtio::block::{self, Block, Token};
 use littleos_virtio::gpu::{self, Gpu, Rect, Ticket};
 use littleos_virtio::input::{self, Input};
 use littleos_virtio::serial::{self, Serial};
-use littleos_virtio::{DeviceType, Error as Fault, probe};
+use littleos_virtio::{Barrier, DeviceType, Dma, Driver, Error as Fault, Mmio, probe};
 
+/// Device slots of the board.
+pub const SLOTS: usize = 32;
 const INPUTS: usize = 4;
+/// More resets than this end a device for good.
 const RESETS: u32 = 8;
-/// Longest the kernel sleeps while the display starts.
-const DISPLAY_START: u64 = 1_000_000_000;
+/// Interrupts without finished work, within this time, that mean a stuck line.
+const STRIKES: u32 = 64;
+const STRIKE_TIME: u64 = 100_000_000;
 
 const EVERYTHING: Rect = Rect {
     x: 0,
@@ -27,39 +32,138 @@ const EVERYTHING: Rect = Rect {
     height: gpu::HEIGHT,
 };
 
-/// A running driver and the interrupt it owns.
-struct Driver<T> {
-    device: T,
-    interrupt: u32,
+/// The hardware behind the devices.
+pub trait Board {
+    type Registers: Mmio;
+    type Shared: Dma;
+    type Fence: Barrier;
+    fn registers(&self, slot: usize) -> Self::Registers;
+    fn fence(&self) -> Self::Fence;
+    /// Let the interrupt of a slot through, or silence it.
+    fn allow(&mut self, slot: usize, allow: bool);
+    /// Nanoseconds since boot.
+    fn now(&self) -> u64;
+}
+
+/// Decides whether a faulty device deserves another reset.
+struct Health {
     resets: u32,
 }
 
-impl<T> Driver<T> {
-    fn start(slot: usize, device: Result<T, Fault>) -> Option<Self> {
-        let interrupt = virt::VIRTIO_INTERRUPT + slot as u32;
-        let device = device.ok()?;
-        virt::allow_interrupt(interrupt, true);
-        Some(Driver {
+impl Health {
+    fn may_reset(&mut self) -> bool {
+        self.resets += 1;
+        self.resets <= RESETS
+    }
+}
+
+/// Notices an interrupt line that fires although the device finished nothing.
+struct Line {
+    completions: u32,
+    strikes: u32,
+    since: u64,
+}
+
+impl Line {
+    fn new(completions: u32) -> Self {
+        Line {
+            completions,
+            strikes: 0,
+            since: 0,
+        }
+    }
+
+    /// Call after serving each interrupt.
+    fn is_stuck(&mut self, completions: u32, now: u64) -> bool {
+        if completions != self.completions || now.saturating_sub(self.since) > STRIKE_TIME {
+            (self.completions, self.strikes, self.since) = (completions, 0, now);
+        }
+        self.strikes += 1;
+        self.strikes > STRIKES
+    }
+}
+
+/// A running driver and the slot it owns.
+struct Unit<T> {
+    device: T,
+    slot: usize,
+    /// Its line is silent, or soon will be, until the next reset.
+    broken: bool,
+    health: Health,
+    line: Line,
+}
+
+impl<T: Driver> Unit<T> {
+    /// Accept a new device, or make sure it stays quiet.
+    fn start(
+        board: &mut impl Board,
+        slot: usize,
+        device: Result<T, Fault>,
+        check: impl FnOnce(&T) -> Result<(), Fault>,
+    ) -> Option<Self> {
+        let mut device = device.ok()?;
+        if check(&device).is_err() {
+            device.stop();
+            return None;
+        }
+        board.allow(slot, true);
+        Some(Unit {
+            line: Line::new(device.completions()),
             device,
-            interrupt,
-            resets: 0,
+            slot,
+            broken: false,
+            health: Health { resets: 0 },
         })
     }
 }
 
-/// Reset a driver, or drop it for good.
-fn recover<T>(driver: &mut Option<Driver<T>>, reset: impl FnOnce(&mut T) -> Result<(), Fault>) {
-    if let Some(live) = driver {
-        live.resets += 1;
-        if live.resets > RESETS || reset(&mut live.device).is_err() {
-            virt::allow_interrupt(live.interrupt, false);
-            *driver = None;
-        }
+/// The system call interface promises this transfer size.
+fn is_usable<M: Mmio, D: Dma, B: Barrier>(disk: &Block<M, D, B>) -> Result<(), Fault> {
+    if disk.max_transfer() == block::MAX_TRANSFER {
+        Ok(())
+    } else {
+        Err(Fault::Unsupported)
     }
 }
 
-fn is_from<T>(driver: &Option<Driver<T>>, interrupt: u32) -> bool {
-    driver.as_ref().is_some_and(|d| d.interrupt == interrupt)
+/// Reset a broken device, or give it up for good.
+fn revive<T: Driver>(
+    board: &mut impl Board,
+    unit: &mut Option<Unit<T>>,
+    prepare: impl FnOnce(&mut T) -> Result<(), Fault>,
+) {
+    let Some(live) = unit else { return };
+    let restarted = live.health.may_reset()
+        && live
+            .device
+            .restart()
+            .and_then(|()| prepare(&mut live.device))
+            .is_ok();
+    if restarted {
+        live.broken = false;
+        live.line = Line::new(live.device.completions());
+        board.allow(live.slot, true);
+    } else {
+        live.device.stop();
+        board.allow(live.slot, false);
+        *unit = None;
+    }
+}
+
+fn is_from<T>(unit: &Option<Unit<T>>, slot: usize) -> bool {
+    unit.as_ref().is_some_and(|u| u.slot == slot)
+}
+
+fn is_broken<T>(unit: &Option<Unit<T>>) -> bool {
+    unit.as_ref().is_some_and(|u| u.broken)
+}
+
+/// After an interrupt was served: may the next one come?
+fn is_sound<T: Driver>(unit: &mut Option<Unit<T>>, now: u64) -> bool {
+    unit.as_mut().is_some_and(|u| {
+        u.broken |= u.line.is_stuck(u.device.completions(), now);
+        !u.broken
+    })
 }
 
 fn error(fault: Fault) -> Error {
@@ -70,26 +174,39 @@ fn error(fault: Fault) -> Error {
     }
 }
 
-pub(super) struct Hub {
-    block: Option<Driver<Block<Slot, Shared, Fence>>>,
+type Disk<B> =
+    Option<Unit<Block<<B as Board>::Registers, <B as Board>::Shared, <B as Board>::Fence>>>;
+type Screen<B> =
+    Option<Unit<Gpu<<B as Board>::Registers, <B as Board>::Shared, <B as Board>::Fence>>>;
+type Keys<B> =
+    Option<Unit<Input<<B as Board>::Registers, <B as Board>::Shared, <B as Board>::Fence>>>;
+type Port<B> =
+    Option<Unit<Serial<<B as Board>::Registers, <B as Board>::Shared, <B as Board>::Fence>>>;
+
+pub struct Hub<B: Board> {
+    board: B,
+    block: Disk<B>,
     /// In flight.
     transfer: Option<Token>,
     /// Completed read whose bytes are still wanted.
     finished: Option<Token>,
-    gpu: Option<Driver<Gpu<Slot, Shared, Fence>>>,
+    gpu: Screen<B>,
     framebuffer: u64,
     present: Option<Ticket>,
-    inputs: [Option<Driver<Input<Slot, Shared, Fence>>>; INPUTS],
+    inputs: [Keys<B>; INPUTS],
     /// Emptied from the devices at each interrupt, because they drop events
     /// when their own buffers fill up.
     keys: Queue,
-    port: Option<Driver<Serial<Slot, Shared, Fence>>>,
+    port: Port<B>,
     events: Events,
 }
 
-impl Hub {
-    pub(super) fn discover(memory: &mut impl Physical, frames: &mut Frames) -> Self {
+impl<B: Board> Hub<B> {
+    /// `shared` provides memory that is never freed. The display's setup goes
+    /// on in its interrupts after this returns.
+    pub fn discover(board: B, mut shared: impl FnMut(usize) -> Option<B::Shared>) -> Self {
         let mut hub = Hub {
+            board,
             block: None,
             transfer: None,
             finished: None,
@@ -101,26 +218,26 @@ impl Hub {
             port: None,
             events: Events::default(),
         };
-        for index in 0..virt::VIRTIO_SLOTS {
-            let slot = Slot::new(index);
-            let Ok(Some(kind)) = probe(&slot) else {
+        for slot in 0..SLOTS {
+            let registers = hub.board.registers(slot);
+            let Ok(Some(kind)) = probe(&registers) else {
                 continue;
             };
-            let mut shared = |size| Shared::new(memory, frames, size);
+            let fence = hub.board.fence();
             match kind {
                 DeviceType::Block if hub.block.is_none() => {
                     let Some(dma) = shared(block::DMA_BYTES) else {
                         continue;
                     };
-                    hub.block = Driver::start(index, Block::new(slot, dma, Fence))
-                        // The system call interface promises this transfer size.
-                        .filter(|d| d.device.max_transfer() == block::MAX_TRANSFER);
+                    let device = Block::new(registers, dma, fence);
+                    hub.block = Unit::start(&mut hub.board, slot, device, is_usable);
                 }
                 DeviceType::Serial if hub.port.is_none() => {
                     let Some(dma) = shared(serial::DMA_BYTES) else {
                         continue;
                     };
-                    hub.port = Driver::start(index, Serial::new(slot, dma, Fence));
+                    let device = Serial::new(registers, dma, fence);
+                    hub.port = Unit::start(&mut hub.board, slot, device, |_| Ok(()));
                 }
                 DeviceType::Gpu if hub.gpu.is_none() => {
                     let (Some(dma), Some(screen)) =
@@ -128,24 +245,17 @@ impl Hub {
                     else {
                         continue;
                     };
-                    let interrupt = virt::VIRTIO_INTERRUPT + index as u32;
-                    // Its setup commands are answered by interrupt.
-                    virt::allow_interrupt(interrupt, true);
-                    let mut patience = Patience::new(DISPLAY_START);
-                    let device = Gpu::new(slot, dma, Fence, screen.address(), &mut patience);
-                    hub.gpu = Driver::start(index, device);
-                    hub.framebuffer = screen.address();
-                    if hub.gpu.is_none() {
-                        virt::allow_interrupt(interrupt, false);
-                    }
+                    hub.framebuffer = screen.physical_address();
+                    let device = Gpu::new(registers, dma, fence, hub.framebuffer);
+                    hub.gpu = Unit::start(&mut hub.board, slot, device, |_| Ok(()));
                 }
                 DeviceType::Input => {
                     let free = hub.inputs.iter_mut().find(|input| input.is_none());
                     let (Some(free), Some(dma)) = (free, shared(input::DMA_BYTES)) else {
                         continue;
                     };
-                    let device = Input::new(slot, dma, Fence, gpu::WIDTH, gpu::HEIGHT);
-                    *free = Driver::start(index, device);
+                    let device = Input::new(registers, dma, fence, gpu::WIDTH, gpu::HEIGHT);
+                    *free = Unit::start(&mut hub.board, slot, device, |_| Ok(()));
                 }
                 _ => {}
             }
@@ -153,54 +263,57 @@ impl Hub {
         hub
     }
 
-    /// Serve the device behind this interrupt, if it is one of ours.
-    pub(super) fn interrupt(&mut self, number: u32) {
-        if is_from(&self.block, number) {
+    /// Serve the device in this slot. Its line is silenced if nobody owns it or
+    /// it needs a reset, which the next [`Devices::poll`] does.
+    pub fn interrupt(&mut self, slot: usize) {
+        let now = self.board.now();
+        let sound = if is_from(&self.block, slot) {
             self.serve_block();
-        } else if is_from(&self.gpu, number) {
+            is_sound(&mut self.block, now)
+        } else if is_from(&self.gpu, slot) {
             self.serve_gpu();
-        } else if is_from(&self.port, number) {
+            is_sound(&mut self.gpu, now)
+        } else if is_from(&self.port, slot) {
             self.serve_port();
-        }
-        for input in &mut self.inputs {
-            if !is_from(input, number) {
-                continue;
+            is_sound(&mut self.port, now)
+        } else if let Some(input) = self.inputs.iter_mut().find(|i| is_from(i, slot)) {
+            if let Some(unit) = input {
+                unit.broken |= drain(&mut unit.device, &mut self.keys).is_err();
             }
-            if let Some(driver) = input
-                && drain(&mut driver.device, &mut self.keys).is_err()
-            {
-                recover(input, |device| device.restart());
-            }
-        }
+            is_sound(input, now)
+        } else {
+            false
+        };
+        // Any interrupt repeats this until the events are read, so an owner that
+        // missed it still catches up.
         self.events.input |= !self.keys.is_empty();
+        if !sound {
+            self.board.allow(slot, false);
+        }
     }
 
     fn serve_block(&mut self) {
-        let Some(driver) = &mut self.block else {
+        let Some(unit) = &mut self.block else {
             return;
         };
-        let served = driver.device.handle_interrupt();
+        unit.broken |= unit.device.handle_interrupt().is_err();
         // A failed driver reports every request as failed.
         if let Some(token) = self.transfer
-            && let Some(result) = driver.device.poll(token)
+            && let Some(result) = unit.device.poll(token)
         {
             self.transfer = None;
             self.finished = Some(token);
             self.events.block = Some(result.map_err(|_| Error::Io));
         }
-        if served.is_err() {
-            self.finished = None;
-            recover(&mut self.block, |device| device.restart());
-        }
     }
 
     fn serve_gpu(&mut self) {
-        let Some(driver) = &mut self.gpu else {
+        let Some(unit) = &mut self.gpu else {
             return;
         };
-        let served = driver.device.handle_interrupt();
+        let served = unit.device.handle_interrupt();
         if let Some(ticket) = self.present
-            && let Some(result) = driver.device.poll_flush(ticket)
+            && let Some(result) = unit.device.poll_flush(ticket)
         {
             self.present = None;
             self.events.display = Some(result.map_err(|_| Error::Io));
@@ -209,48 +322,62 @@ impl Hub {
             Ok(events) => {
                 if events.display_changed {
                     // Best effort: a resized window needs the picture again.
-                    let _ = driver.device.request_flush(EVERYTHING);
+                    let _ = unit.device.request_flush(EVERYTHING);
                 }
             }
-            Err(_) => self.reset_gpu(),
+            Err(_) => unit.broken = true,
         }
     }
 
-    fn reset_gpu(&mut self) {
-        self.present = None;
-        recover(&mut self.gpu, |device| {
-            device.restart(&mut Patience::new(DISPLAY_START))?;
-            // The device lost the picture.
-            device.request_flush(EVERYTHING).map(drop)
-        });
-    }
-
     fn serve_port(&mut self) {
-        let Some(driver) = &mut self.port else {
+        let Some(unit) = &mut self.port else {
             return;
         };
-        match driver.device.handle_interrupt() {
+        match unit.device.handle_interrupt() {
             Ok(events) => {
                 self.events.port_readable |= events.readable;
                 self.events.port_writable |= events.writable;
                 self.events.port_changed |= events.changed;
-                // Buffers the host kept when it closed the port come back
-                // only through a reset.
-                if events.changed
-                    && !driver.device.link_up()
-                    && driver.device.lost_transmit_buffers() > 0
-                    && driver.device.restart().is_err()
-                {
-                    self.reset_port();
-                }
             }
-            Err(_) => self.reset_port(),
+            Err(_) => unit.broken = true,
         }
     }
 
-    fn reset_port(&mut self) {
-        self.events.port_changed = true;
-        recover(&mut self.port, |device| device.restart());
+    /// Reset whatever is broken. Its owner is told that its request failed.
+    fn recover(&mut self) {
+        if is_broken(&self.block) {
+            self.finished = None;
+            if self.transfer.take().is_some() {
+                self.events.block = Some(Err(Error::Io));
+            }
+            revive(&mut self.board, &mut self.block, |disk| is_usable(disk));
+        }
+        if is_broken(&self.gpu) {
+            if self.present.take().is_some() {
+                self.events.display = Some(Err(Error::Io));
+            }
+            // The device lost the picture.
+            let repaint = |gpu: &mut Gpu<_, _, _>| gpu.request_flush(EVERYTHING).map(drop);
+            revive(&mut self.board, &mut self.gpu, repaint);
+        }
+        for input in &mut self.inputs {
+            if is_broken(input) {
+                revive(&mut self.board, input, |_| Ok(()));
+            }
+        }
+        if let Some(unit) = &mut self.port
+            && !unit.broken
+            && !unit.device.link_up()
+            && unit.device.lost_transmit_buffers() > 0
+        {
+            // Buffers the host kept when it closed the port come back only
+            // through a reset. That is no fault of the device.
+            unit.broken = unit.device.restart().is_err();
+        }
+        if is_broken(&self.port) {
+            self.events.port_changed = true;
+            revive(&mut self.board, &mut self.port, |_| Ok(()));
+        }
     }
 
     fn begin(
@@ -265,14 +392,14 @@ impl Hub {
             height,
         } = operation
         {
-            let driver = self.gpu.as_mut().ok_or(Fault::NotFound)?;
+            let unit = self.gpu.as_mut().ok_or(Fault::NotFound)?;
             let rect = Rect {
                 x,
                 y,
                 width,
                 height,
             };
-            self.present = Some(driver.device.request_flush(rect)?);
+            self.present = Some(unit.device.request_flush(rect)?);
             return Ok(());
         }
         let device = &mut self.block.as_mut().ok_or(Fault::NotFound)?.device;
@@ -302,7 +429,10 @@ impl Hub {
 
 /// Move everything the device has into the queue. Devices hand over whole
 /// reports, so reports from two of them do not mix.
-fn drain(device: &mut Input<Slot, Shared, Fence>, keys: &mut Queue) -> Result<(), Fault> {
+fn drain<M: Mmio, D: Dma, B: Barrier>(
+    device: &mut Input<M, D, B>,
+    keys: &mut Queue,
+) -> Result<(), Fault> {
     device.handle_interrupt()?;
     let mut events = [input::Event::default(); 32];
     // A flooding device gets another turn at its next interrupt.
@@ -322,8 +452,9 @@ fn drain(device: &mut Input<Slot, Shared, Fence>, keys: &mut Queue) -> Result<()
     Ok(())
 }
 
-impl Devices for Hub {
+impl<B: Board> Devices for Hub<B> {
     fn poll(&mut self) -> Events {
+        self.recover();
         core::mem::take(&mut self.events)
     }
 
@@ -346,11 +477,10 @@ impl Devices for Hub {
     }
 
     fn read_data(&mut self, offset: usize, out: &mut [u8]) -> Result<(), Error> {
-        let (Some(driver), Some(token)) = (&self.block, self.finished) else {
+        let (Some(unit), Some(token)) = (&self.block, self.finished) else {
             return Err(Error::Io);
         };
-        driver
-            .device
+        unit.device
             .copy_out(token, offset, out)
             .map_err(|_| Error::Io)
     }
@@ -359,10 +489,14 @@ impl Devices for Hub {
         match device {
             Device::Block => {
                 (self.transfer, self.finished) = (None, None);
-                recover(&mut self.block, |device| device.restart());
+                self.block.iter_mut().for_each(|unit| unit.broken = true);
             }
-            Device::Display => self.reset_gpu(),
+            Device::Display => {
+                self.present = None;
+                self.gpu.iter_mut().for_each(|unit| unit.broken = true);
+            }
         }
+        self.recover();
     }
 
     fn waiting(&self) -> Events {
@@ -401,32 +535,35 @@ impl Devices for Hub {
     }
 
     fn port_read(&mut self, out: &mut [u8]) -> Result<usize, Error> {
-        let driver = self.port.as_mut().ok_or(Error::Unavailable)?;
-        match driver.device.read(out) {
+        let unit = self.port.as_mut().ok_or(Error::Unavailable)?;
+        match unit.device.read(out) {
             // Bytes that arrived before the host hung up can still be read.
-            Ok(0) if !driver.device.link_up() => Err(Error::Unavailable),
+            Ok(0) if !unit.device.link_up() => Err(Error::Unavailable),
             Ok(count) => Ok(count),
             Err(_) => {
-                self.reset_port();
+                unit.broken = true;
                 Err(Error::Unavailable)
             }
         }
     }
 
     fn port_write(&mut self, data: &[u8]) -> Result<usize, Error> {
-        let driver = self.port.as_mut().ok_or(Error::Unavailable)?;
-        if !driver.device.link_up() {
+        let unit = self.port.as_mut().ok_or(Error::Unavailable)?;
+        if !unit.device.link_up() {
             return Err(Error::Unavailable);
         }
         if data.is_empty() {
             return Ok(0);
         }
-        match driver.device.write(data) {
+        match unit.device.write(data) {
             Ok(count) => Ok(count),
             Err(_) => {
-                self.reset_port();
+                unit.broken = true;
                 Err(Error::Unavailable)
             }
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

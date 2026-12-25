@@ -14,6 +14,10 @@ trace = []
 # Serial input 1 to 4 crashes data, phone, location or ui. For black-box
 # restart tests only. tools/build.py keeps it out of the shipped image.
 crash-test = []
+# Serial input makes the disk or display misbehave, see src/faults.rs. Also
+# never in the shipped image.
+fault-devices = []
+fault-small-disk = ["fault-devices"]
 # Deliberate kernel faults after boot, for tests/kernel_boot.py only.
 probe-stack = []
 probe-text = []

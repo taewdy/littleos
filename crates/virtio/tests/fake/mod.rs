@@ -1,11 +1,13 @@
 //! Device side of virtio-mmio, written from the virtio 1.4 specification.
 //! Tests decide when and how the device answers, including wrongly.
-#![allow(dead_code)]
+#![allow(dead_code, unused_imports)]
 
 use littleos_virtio::{Barrier, Dma, Mmio, OutOfBounds, Wait};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
+// The kernel's `no_std` tests include this file too.
+use std::{panic, vec, vec::Vec};
 
 pub const DMA_BASE: u64 = 0x1_4000_0000;
 pub const VERSION_1: u64 = 1 << 32;
@@ -54,6 +56,8 @@ pub struct World {
     pub status: u32,
     pub status_history: Vec<u32>,
     pub reset_stuck: bool,
+    /// Acknowledging an interrupt has no effect.
+    pub line_stuck: bool,
     pub resets: u32,
     pub interrupt: u32,
     pub generation: u32,
@@ -91,6 +95,7 @@ impl Fake {
             status: 0,
             status_history: vec![],
             reset_stuck: false,
+            line_stuck: false,
             resets: 0,
             interrupt: 0,
             generation: 0,
@@ -380,8 +385,10 @@ impl Mmio for FakeMmio {
                     w.notified.push(value);
                 }
                 0x064 => {
-                    assert_eq!(value & !3, 0);
-                    w.interrupt &= !value;
+                    assert_eq!(value & !w.interrupt, 0, "acknowledged what was not raised");
+                    if !w.line_stuck {
+                        w.interrupt &= !value;
+                    }
                 }
                 0x070 => {
                     w.status_history.push(value);

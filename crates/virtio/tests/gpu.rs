@@ -54,13 +54,8 @@ fn open_with(
         }
     };
     let mut wait = Pump { limit: 20, step };
-    let result = Gpu::new(
-        fake.mmio(),
-        fake.dma(),
-        fake.barrier(),
-        FRAMEBUFFER,
-        &mut wait,
-    );
+    let result = Gpu::new(fake.mmio(), fake.dma(), fake.barrier(), FRAMEBUFFER)
+        .and_then(|mut gpu| gpu.wait_until_set_up(&mut wait).map(|()| gpu));
     (result, log.into_inner())
 }
 fn open() -> (Fake, Driver) {
@@ -128,15 +123,9 @@ fn setup_fails_on_any_bad_reply() {
         limit: 3,
         step: || (),
     };
-    let result = Gpu::new(
-        fake.mmio(),
-        fake.dma(),
-        fake.barrier(),
-        FRAMEBUFFER,
-        &mut silent,
-    );
-    assert_eq!(result.err(), Some(Error::TimedOut));
-    let result = Gpu::new(fake.mmio(), fake.dma(), fake.barrier(), 4097, &mut silent);
+    let mut gpu = Gpu::new(fake.mmio(), fake.dma(), fake.barrier(), FRAMEBUFFER).unwrap();
+    assert_eq!(gpu.wait_until_set_up(&mut silent), Err(Error::TimedOut));
+    let result = Gpu::new(fake.mmio(), fake.dma(), fake.barrier(), 4097);
     assert_eq!(result.err(), Some(Error::BadMemory));
 }
 
@@ -322,7 +311,7 @@ fn a_nonsense_reply_or_ring_stops_the_driver_and_restart_recovers() {
             }
         };
         let mut wait = Pump { limit: 20, step };
-        driver.restart(&mut wait).unwrap();
+        driver.restart().unwrap();
         assert!(matches!(driver.poll_flush(active), Some(Err(_))));
         assert!(matches!(driver.poll_flush(queued), Some(Err(_))));
         driver.flush_blocking(FULL, &mut wait).unwrap();
@@ -361,5 +350,67 @@ fn hostile_replies_never_panic() {
             fake.push_raw(0, random.below(5) as u32, random.below(500) as u32);
             let _ = driver.handle_interrupt();
         }
+    }
+}
+
+fn serve_one(fake: &Fake, driver: &mut Driver) -> u32 {
+    let chain = fake.take(0).expect("a command");
+    fake.finish(0, &chain, &good_reply(&chain));
+    driver.handle_interrupt().unwrap();
+    assert!(fake.owned() == 0);
+    word(&chain.out, 0)
+}
+
+/// A restart happens while other programs wait for the CPU.
+#[test]
+fn restart_returns_at_once_and_interrupts_finish_the_setup() {
+    let (fake, mut driver) = open();
+    let old = driver.request_flush(FULL).unwrap();
+    driver.restart().unwrap();
+    assert!(matches!(driver.poll_flush(old), Some(Err(_))));
+    let small = Rect {
+        x: 3,
+        y: 4,
+        width: 5,
+        height: 6,
+    };
+    let early = driver.request_flush(small).unwrap();
+    assert_eq!(serve_one(&fake, &mut driver), 0x100);
+    assert_eq!(driver.request_flush(FULL), Ok(early), "merged");
+    for expected in [0x101, 0x106, 0x103] {
+        assert_eq!(driver.poll_flush(early), None);
+        assert_eq!(serve_one(&fake, &mut driver), expected);
+    }
+    let transfer = fake.take(0).unwrap();
+    assert_eq!(word(&transfer.out, 0), 0x105);
+    assert_eq!(words(&transfer.out[24..40]), [0, 0, 480, 800]);
+    let next = driver.request_flush(small).unwrap();
+    assert_ne!(next, early, "the first one is already on its way");
+    fake.finish(0, &transfer, &header(0x1100));
+    driver.handle_interrupt().unwrap();
+    assert_eq!(driver.poll_flush(early), None);
+    assert_eq!(serve_one(&fake, &mut driver), 0x104);
+    assert_eq!(driver.poll_flush(early), Some(Ok(())));
+    assert_eq!(driver.poll_flush(next), None);
+    assert_eq!(serve_one(&fake, &mut driver), 0x105);
+    assert_eq!(serve_one(&fake, &mut driver), 0x104);
+    assert_eq!(driver.poll_flush(next), Some(Ok(())));
+}
+
+#[test]
+fn a_failed_setup_fails_the_flush_that_waits_for_it() {
+    for step in 0..4 {
+        let (fake, mut driver) = open();
+        driver.restart().unwrap();
+        let ticket = driver.request_flush(FULL).unwrap();
+        for _ in 0..step {
+            serve_one(&fake, &mut driver);
+        }
+        let chain = fake.take(0).unwrap();
+        fake.finish(0, &chain, &header(0x1200));
+        assert_eq!(driver.handle_interrupt(), Err(Error::Failed));
+        assert_eq!(driver.poll_flush(ticket), Some(Err(Error::Failed)));
+        driver.restart().unwrap();
+        assert!(matches!(driver.poll_flush(ticket), Some(Err(_))));
     }
 }

@@ -35,7 +35,6 @@ const FAILED: u32 = 128;
 const FEATURE_VERSION_1: u64 = 1 << 32;
 /// Interrupt bit for a configuration change.
 pub(crate) const CONFIG_CHANGED: u32 = 2;
-const KNOWN_INTERRUPTS: u32 = 3;
 
 const RESET_POLLS: u32 = 100_000;
 const CONFIG_RETRIES: u32 = 16;
@@ -72,6 +71,8 @@ pub(crate) struct Core<M, D, B> {
     pub dma: D,
     pub barrier: B,
     failed: bool,
+    /// Requests the device has completed, wrapping.
+    pub completions: u32,
 }
 
 impl<M: Mmio, D: Dma, B: Barrier> Core<M, D, B> {
@@ -97,6 +98,7 @@ impl<M: Mmio, D: Dma, B: Barrier> Core<M, D, B> {
             dma,
             barrier,
             failed: true,
+            completions: 0,
         })
     }
 
@@ -206,9 +208,10 @@ impl<M: Mmio, D: Dma, B: Barrier> Core<M, D, B> {
     }
 
     /// Reads and acknowledges the interrupt. Acknowledging before the rings
-    /// are examined means a later completion always raises a new one.
+    /// are examined means a later completion always raises a new one. Bits
+    /// without a meaning are acknowledged too, or the line would stay high.
     pub fn interrupt(&mut self) -> Result<u32, Error> {
-        let bits = self.mmio.read32(INTERRUPT_STATUS) & KNOWN_INTERRUPTS;
+        let bits = self.mmio.read32(INTERRUPT_STATUS);
         if bits != 0 {
             self.mmio.write32(INTERRUPT_ACK, bits);
             self.barrier.full();

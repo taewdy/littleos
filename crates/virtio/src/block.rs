@@ -80,7 +80,7 @@ impl Slot {
 }
 
 pub struct Block<M, D, B> {
-    core: Core<M, D, B>,
+    pub(crate) core: Core<M, D, B>,
     queue: Queue<SLOTS>,
     slots: [Slot; SLOTS],
     capacity: u64,
@@ -227,7 +227,7 @@ impl<M: Mmio, D: Dma, B: Barrier> Block<M, D, B> {
         }
         let mut finished = false;
         // Nothing is submitted here, so this ends after at most SLOTS turns.
-        while let Some((index, written)) = self.queue.complete(&self.core)? {
+        while let Some((index, written)) = self.queue.complete(&mut self.core)? {
             finished = true;
             let slot = &mut self.slots[index];
             let State::InFlight { abandoned } = slot.state else {

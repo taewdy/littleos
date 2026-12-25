@@ -30,17 +30,20 @@ fn main() -> i64 {
     loop {
         loop {
             let count = rt::input_read(&mut events).unwrap_or(0);
+            let mut more = count == events.len();
             for event in &events[..count] {
                 rt::log!("input {} {} {}", event.kind, event.code, event.value);
                 if (event.kind, event.code, event.value) == (1, 88, 1) {
                     let resume = |event| matches!(event, Ok(Event::Notified(bits)) if bits & notify::CALLS_CHANGED != 0);
                     while !resume(rt::receive(&mut [], FOREVER)) {}
+                    // Those notifications may have been about input.
+                    more = true;
                 }
                 if (event.kind, event.code, event.value) == (1, 1, 1) {
                     panic!("deliberate");
                 }
             }
-            if count < events.len() {
+            if !more {
                 break;
             }
         }

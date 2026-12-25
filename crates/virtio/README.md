@@ -11,7 +11,7 @@ Results here are from an emulator. They are not evidence about any handset.
 | `Mmio` | One transport's 0x200-byte window, mapped as device memory. Each call is one access of exactly that width. The 8 and 16-bit calls exist because the specification requires them for narrow configuration fields. |
 | `Dma` | One physically contiguous region, normal cacheable memory, aligned to `DMA_ALIGN` (4096). Accesses are volatile and bounds-checked. `read16` and `write16` must be single copies. |
 | `Barrier` | `release` = `dmb oshst`, `acquire` = `dmb oshld`, `full` = `dsb osh`. |
-| `Wait` | Used by blocking helpers and `Gpu::new`. Sleep until the device may have progressed and return true, or return false once your deadline has passed. |
+| `Wait` | Used by the blocking helpers only. Never wait while an interrupt is being served. Sleep until the device may have progressed and return true, or return false once your deadline has passed. |
 
 | Driver | DMA region | Also needed |
 | --- | --- | --- |
@@ -26,7 +26,7 @@ Give every device its own region and never reuse it for anything else, even afte
 
 1. QEMU `virt` has 32 transports at `0x0a000000`, 0x200 apart, with interrupts SPI 16 to 47 (GIC IDs 48 to 79), described as edge triggered. Call `probe` on each. `Ok(None)` is an empty slot. The order of devices is not fixed, so tell keyboard and tablet apart with `Input::kind`.
 2. Construct the drivers, then enable their interrupts. A constructor may leave an interrupt pending; that is harmless.
-3. On an interrupt, call that driver's `handle_interrupt`. It reads and acknowledges the device before looking at the rings, so later completions always raise a new interrupt. End the interrupt at the GIC as usual. Calling it without an interrupt is harmless.
+3. On an interrupt, call that driver's `handle_interrupt`. It reads and acknowledges the device before looking at the rings, so later completions always raise a new interrupt. End the interrupt at the GIC as usual. Calling it without an interrupt is harmless. Bits the driver does not know are acknowledged as well, so that the line falls.
 4. Serialise all calls to one driver, for example by masking interrupts.
 
 | Result of `handle_interrupt` | Kernel action |
@@ -35,7 +35,9 @@ Give every device its own region and never reuse it for anything else, even afte
 | `Gpu`: `flushed` | `poll_flush` outstanding tickets |
 | `Input`: true | Notify `INPUT` |
 | `Serial`: `readable`, `writable`, `changed` | Notify `PORT_READABLE`, `PORT_WRITABLE`, `PORT_CHANGED` |
-| `Err(Failed)` | Call `restart` |
+| `Err(Failed)` | Call `restart`, after ending the interrupt |
+
+No `restart` waits for an answer to a request. It only polls briefly for the reset itself, up to 100,000 reads. The `Driver` trait covers what recovery needs from any driver: `restart`, `stop`, which leaves the device reset and quiet, and `completions`, which tells a busy device from a line that fires for nothing.
 
 ### Block
 
@@ -47,7 +49,7 @@ Release a token exactly when finished with it, including when the calling proces
 
 ### GPU
 
-`request_flush` never blocks. Requests made during a flush are merged into one following flush and share its ticket. Rectangles outside 480 x 800 are refused, so user values can be passed straight in. Pixels are `0x00RRGGBB`. After `restart`, flush the whole display.
+`new` and `restart` only begin to set the display up; `handle_interrupt` does the rest. `request_flush` never blocks and may be called before that is done. Requests made during a flush are merged into one following flush and share its ticket. Rectangles outside 480 x 800 are refused, so user values can be passed straight in. Pixels are `0x00RRGGBB`. After `restart`, flush the whole display.
 
 ### Input
 

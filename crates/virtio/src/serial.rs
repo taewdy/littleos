@@ -133,7 +133,7 @@ impl Received {
 }
 
 pub struct Serial<M, D, B> {
-    core: Core<M, D, B>,
+    pub(crate) core: Core<M, D, B>,
     control_receive: Queue<INCOMING>,
     control_send: Queue<OUTGOING>,
     ports: [Port; MAX_PORTS],
@@ -233,7 +233,7 @@ impl<M: Mmio, D: Dma, B: Barrier> Serial<M, D, B> {
         let mut returned = [0; INCOMING];
         let mut count = 0;
         // Buffers are offered again only afterwards, so this is bounded.
-        while let Some((slot, written)) = self.control_receive.complete(&self.core)? {
+        while let Some((slot, written)) = self.control_receive.complete(&mut self.core)? {
             returned[count] = slot;
             count += 1;
             let mut bytes = [0; INCOMING_BYTES];
@@ -251,13 +251,13 @@ impl<M: Mmio, D: Dma, B: Barrier> Serial<M, D, B> {
         if count > 0 {
             self.core.notify(self.control_receive.index());
         }
-        while self.control_send.complete(&self.core)?.is_some() {}
+        while self.control_send.complete(&mut self.core)?.is_some() {}
         self.send_owed()?;
 
         if let Some(number) = self.modem {
             let port = &mut self.ports[number];
             let mut freed = false;
-            while let Some((slot, _)) = port.transmit.complete(&self.core)? {
+            while let Some((slot, _)) = port.transmit.complete(&mut self.core)? {
                 port.lost[slot] = false;
                 freed = true;
             }
@@ -392,7 +392,7 @@ impl<M: Mmio, D: Dma, B: Barrier> Serial<M, D, B> {
                 if was_open && !port.host_open && self.modem == Some(number) {
                     // Everything the device returned at close is already in
                     // the ring, because it sends this message afterwards.
-                    while let Some((slot, _)) = port.transmit.complete(&self.core)? {
+                    while let Some((slot, _)) = port.transmit.complete(&mut self.core)? {
                         port.lost[slot] = false;
                     }
                     port.note_lost();
@@ -413,7 +413,11 @@ impl<M: Mmio, D: Dma, B: Barrier> Serial<M, D, B> {
 
     /// Posts every receive buffer, dropping bytes from an earlier plug-in.
     fn prepare_receive(&mut self, number: usize) -> Result<(), Error> {
-        while self.ports[number].receive.complete(&self.core)?.is_some() {}
+        while self.ports[number]
+            .receive
+            .complete(&mut self.core)?
+            .is_some()
+        {}
         for slot in 0..BUFFERS {
             if !self.ports[number].receive.is_owned(slot) {
                 self.offer_receive(number, slot)?;
@@ -426,7 +430,7 @@ impl<M: Mmio, D: Dma, B: Barrier> Serial<M, D, B> {
     /// Collects received buffers. Empty ones go straight back.
     fn receive(&mut self, number: usize) -> Result<(), Error> {
         let mut empty = [false; BUFFERS];
-        while let Some((slot, written)) = self.ports[number].receive.complete(&self.core)? {
+        while let Some((slot, written)) = self.ports[number].receive.complete(&mut self.core)? {
             if written == 0 {
                 empty[slot] = true;
             } else {

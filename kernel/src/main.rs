@@ -3,9 +3,10 @@
 
 #[cfg(feature = "crash-test")]
 mod crash;
-mod devices;
 mod dma;
 mod entry;
+#[cfg(feature = "fault-devices")]
+mod faults;
 mod machine;
 mod virt;
 
@@ -13,6 +14,7 @@ use core::cell::UnsafeCell;
 use core::fmt::Write;
 use core::mem::MaybeUninit;
 use core::panic::PanicInfo;
+use littleos_kernel::devices::{Hub, SLOTS};
 use littleos_kernel::frames::{FRAME, Frames, words};
 use littleos_kernel::kernel::{Frame, Kernel, Next, PROGRAMS, Trap};
 use littleos_kernel::paging::USER_START;
@@ -34,7 +36,7 @@ static IMAGES: [&[u8]; PROGRAMS] = [
     program!("ui"),
 ];
 
-type System = Kernel<'static, Virt, devices::Hub>;
+type System = Kernel<'static, Virt, Hub<dma::Slots>>;
 
 struct Global(UnsafeCell<MaybeUninit<System>>);
 
@@ -64,7 +66,9 @@ extern "C" fn kernel_main() {
     let root = entry::map_kernel(&mut machine, &mut frames, ram_end).expect("kernel mappings");
     entry::enable_mmu(root);
     virt::init_interrupts();
-    let devices = devices::Hub::discover(&mut machine, &mut frames);
+    let devices = Hub::discover(dma::Slots, |size| {
+        dma::Shared::new(&mut machine, &mut frames, size)
+    });
 
     let mut system = Kernel::new(machine, devices, frames, root, IMAGES);
     system.boot().expect("init did not start");
@@ -73,6 +77,8 @@ extern "C" fn kernel_main() {
     // Before the greeting, so that a tester may write as soon as it appears.
     #[cfg(feature = "crash-test")]
     crash::enable();
+    #[cfg(feature = "fault-devices")]
+    faults::enable();
     virt::write(b"Hello, LittleOS kernel!\n");
     #[cfg(any(feature = "probe-stack", feature = "probe-text"))]
     entry::probe();
@@ -110,23 +116,41 @@ extern "C" fn first(frame: &mut Frame) {
     run(unsafe { (*SYSTEM.0.get()).assume_init_mut() }, frame);
 }
 
+/// Interrupts served before programs and recovery get a turn, so that a device
+/// that never stops interrupting cannot keep the kernel to itself.
+const TURN: usize = 64;
+
 /// Sleep until some process can run and load its registers.
 fn run(system: &mut System, frame: &mut Frame) {
     loop {
-        while let Some(interrupt) = virt::next_interrupt() {
-            system.devices.interrupt(interrupt.number());
-            #[cfg(feature = "crash-test")]
-            crash::interrupt(system, interrupt.number());
+        for _ in 0..TURN {
+            let Some(interrupt) = virt::next_interrupt() else {
+                break;
+            };
+            serve(system, interrupt.number());
+            // Dropping `interrupt` ends it. Until then no other one, not even
+            // the timer, would end a sleep, so nothing in `serve` may wait.
         }
         match system.resume(frame) {
             Next::Run { until } => return virt::set_alarm(until),
             Next::Idle { until } => {
                 virt::set_alarm(until);
-                // Interrupts stay masked, but a pending one still ends the wait.
                 virt::wait();
             }
         }
     }
+}
+
+fn serve(system: &mut System, number: u32) {
+    if let Some(slot) = number.checked_sub(virt::VIRTIO_INTERRUPT)
+        && (slot as usize) < SLOTS
+    {
+        system.devices.interrupt(slot as usize);
+    }
+    #[cfg(feature = "crash-test")]
+    crash::interrupt(system, number);
+    #[cfg(feature = "fault-devices")]
+    faults::interrupt(number);
 }
 
 struct Console;

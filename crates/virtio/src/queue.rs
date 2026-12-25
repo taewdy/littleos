@@ -139,7 +139,7 @@ impl<const SLOTS: usize> Queue<SLOTS> {
     /// Takes one completion: the slot and how many bytes the device wrote.
     pub fn complete<M: Mmio, D: Dma, B: Barrier>(
         &mut self,
-        core: &Core<M, D, B>,
+        core: &mut Core<M, D, B>,
     ) -> Result<Option<(usize, u32)>, Error> {
         let device = self.areas()[2];
         let waiting = core.dma.read16(device + 2)?.wrapping_sub(self.used);
@@ -164,6 +164,7 @@ impl<const SLOTS: usize> Queue<SLOTS> {
             Some(limit) if id.is_multiple_of(chain) && len <= limit => {
                 self.owned[slot] = None;
                 self.used = self.used.wrapping_add(1);
+                core.completions = core.completions.wrapping_add(1);
                 Ok(Some((slot, len)))
             }
             _ => Err(Error::Failed),

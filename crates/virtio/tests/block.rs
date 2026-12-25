@@ -2,7 +2,7 @@
 mod fake;
 use fake::{Chain, DMA_BASE, Fake, FakeBarrier, FakeDma, FakeMmio, Pump, Random};
 use littleos_virtio::block::{Block, DMA_BYTES, MAX_TRANSFER, SECTOR, SLOTS, Token};
-use littleos_virtio::{DeviceType, Error, probe};
+use littleos_virtio::{DeviceType, Driver as _, Error, probe};
 
 const SIZE_MAX: u64 = 1 << 1;
 const RO: u64 = 1 << 5;
@@ -524,4 +524,42 @@ fn hostile_used_rings_never_panic() {
         let _ = driver.submit_flush();
         assert!(driver.restart().is_ok() && driver.submit_flush().is_ok());
     }
+}
+
+/// The line stays high until every bit is acknowledged, known or not.
+#[test]
+fn unknown_interrupt_bits_are_acknowledged_and_ignored() {
+    let (fake, mut driver) = open(FLUSH, 64);
+    for bits in [4, 1 << 31, 0xffff_fff9] {
+        fake.with(|w| w.interrupt = bits);
+        assert_eq!(driver.handle_interrupt(), Ok(false));
+        fake.with(|w| assert_eq!(w.interrupt, 0, "line still high"));
+    }
+}
+
+/// Lets the kernel tell a line that fires for nothing from a busy device.
+#[test]
+fn completions_count_only_real_work() {
+    let (fake, mut driver) = open(FLUSH, 64);
+    let before = driver.completions();
+    fake.config_change();
+    driver.handle_interrupt().unwrap();
+    driver.handle_interrupt().unwrap();
+    assert_eq!(driver.completions(), before);
+    driver.submit_flush().unwrap();
+    driver.submit_flush().unwrap();
+    serve(&fake, &mut []);
+    driver.handle_interrupt().unwrap();
+    assert_eq!(driver.completions(), before + 2);
+}
+
+#[test]
+fn a_stopped_disk_is_reset_and_refuses_work_until_restarted() {
+    let (fake, mut driver) = open(FLUSH, 64);
+    let resets = fake.with(|w| w.resets);
+    driver.stop();
+    fake.with(|w| assert_eq!((w.status, w.resets), (0, resets + 1)));
+    assert_eq!(driver.submit_flush(), Err(Error::Failed));
+    driver.restart().unwrap();
+    driver.submit_flush().unwrap();
 }

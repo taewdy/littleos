@@ -30,17 +30,21 @@ Hello, LittleOS kernel!
 | Self-test | `--variant selftest --features trace` | Hostile programs: forbidden calls, bad pointers, writes to code, executing data, stack overflow, token reuse, timeouts, 100 restarts holding 4 MiB each, a runaway loop, init crashing |
 | Devices | `--variant devices --features trace` | Disk contents seen from the host, modem echo and hang-ups, exact screen pixels, key and touch events, an input flood |
 | Crash test | `--variant crash` | Serial bytes `1` to `4` crash data, phone, location or ui. The build fails if the shipped image contains this |
+| Device faults | `--variant faults --features trace`, also with `fault-small-disk` | Disk and display disturbed underneath their real drivers: a reset request, no answer at all, an interrupt that never ends, a disk the kernel refuses. The rest of the phone must keep running. The build fails if the shipped image contains this |
 | Fault probes | `--features probe-stack` or `probe-text` | A kernel fault prints one line and stops |
 
 ## How it works
 
 - **Layout.** [entry.rs](src/entry.rs) holds the vectors and turns on the MMU. The kernel is identity mapped in the lower half of a 39-bit address space and closed to EL0. Programs live in the upper half. No page is both writable and executable. Unmapped pages lie below the kernel stack and every user stack.
 - **Memory.** RAM size comes from the device tree QEMU puts at the start of RAM, parsed as untrusted input. Pages are zeroed before a program gets them. The kernel panics if a dead process does not return exactly the frames it was given.
-- **Control flow.** The kernel runs with interrupts masked and never blocks, so there is one kernel stack and no locking. [kernel.rs](src/kernel.rs) is a state machine that saves a trap, changes states and picks the next program. Turns are 10 ms and round robin. There is no periodic tick: when nothing can run, the CPU sleeps until the next deadline or interrupt.
+- **Control flow.** The kernel runs with interrupts masked and never blocks, so there is one kernel stack and no locking. [kernel.rs](src/kernel.rs) is a state machine that saves a trap, changes states and picks the next program. Turns are 10 ms and round robin. There is no periodic tick: when nothing can run, the CPU sleeps until the next deadline or interrupt. Nothing sleeps while an interrupt is being served, because no other one arrives until it ends.
 - **User pointers.** The kernel never dereferences one. It walks the caller's tables and copies through its own mapping.
-- **Devices.** [devices.rs](src/devices.rs) connects the [virtio library](../crates/virtio/README.md) to the system calls. A broken device is reset up to eight times, then reported as `Unavailable`. A disk or display request that takes over 5 seconds fails with `Io`.
+- **Devices.** [devices.rs](src/devices.rs) connects the [virtio library](../crates/virtio/README.md) to the system calls. An interrupt handler only marks a broken device. The reset follows once the interrupt has ended, and does not wait for the device beyond a short, bounded check that the reset took effect. The owner's request fails with `Io`, and after a display reset the kernel shows the picture again.
+  - A disk or display request that takes over 5 seconds fails with `Io` and resets the device.
+  - An interrupt with no owner is turned off. One that fires over 64 times in 100 ms with no finished work counts as a fault.
+  - After eight resets the device is reported as `Unavailable` until the next boot.
 
-All logic apart from registers and raw memory is safe code in the library half of this crate, tested on the host against fake memory and devices.
+All logic apart from registers and raw memory is safe code in the library half of this crate, tested on the host against fake memory and devices. In QEMU, resets and timeouts are tested for the disk and display; those of the modem port and input devices are tested on the host only.
 
 ## Behaviour the ABI leaves open
 
@@ -58,6 +62,7 @@ All logic apart from registers and raw memory is safe code in the library half o
 
 - The board's addresses are fixed in [virt.rs](src/virt.rs). Only RAM size is discovered.
 - Virtio drivers run in the kernel and the board has no IOMMU, so a malicious device could write anywhere.
+- A device that keeps finishing work without pause can still take most of the CPU. Only interrupts without finished work are limited.
 - There is no way to kill a program that loops forever. Others keep running, but it uses its turns.
 - A program gets all its memory when it starts and cannot ask for more.
 - Loading a program and copying a message happen with interrupts masked.
