@@ -383,7 +383,7 @@ impl Services {
                 self.notes |= notify::MESSAGES_CHANGED;
                 PhoneReply::Queued(*id)
             }
-            PhoneRequest::Position => panic!("not for the interface"),
+            PhoneRequest::Position | PhoneRequest::CancelQueued => panic!("not for the interface"),
         }
     }
 

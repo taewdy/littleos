@@ -559,6 +559,7 @@ impl App {
                 (_, CallState::Ringing { .. }) => "ringing",
                 (_, CallState::Incoming { .. }) => "incoming",
                 (_, CallState::Active { .. }) => "active",
+                (_, CallState::Ending { .. }) => "ending",
                 _ => "ended",
             }
         } else if self.locked {

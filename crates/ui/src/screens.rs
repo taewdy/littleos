@@ -1381,6 +1381,10 @@ impl<'a> Ui<'a> {
                     self.s(if ringing { S::Ringing } else { S::Calling }),
                 )
             }
+            (None, CallState::Ending { number }) => {
+                pair.push((Act::HangUp, Some(Icon::EndCall), S::Ending, Style::Red));
+                (number, S::Ending.get(lang))
+            }
             (None, CallState::Incoming { number }) => {
                 let answering = app.waiting(|p| *p == Purpose::Answer);
                 let answer = if answering { S::Answering } else { S::Answer };
