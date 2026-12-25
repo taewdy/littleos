@@ -1,9 +1,10 @@
 //! Echoes the modem port with every bit inverted. Crashes when the link drops
-//! after a long echo, to check that its successor can use the port.
+//! after a long echo, to check that its successor can use the port. A lone `!`
+//! also tells Ui to resume.
 #![no_std]
 #![no_main]
 
-use rt::{Error, FOREVER};
+use rt::{Error, FOREVER, Program, notify};
 
 rt::program!(main, heap = 4096);
 
@@ -18,6 +19,9 @@ fn main() -> i64 {
                 if !up {
                     rt::log!("port in use");
                     up = true;
+                }
+                if buffer[..count] == *b"!" {
+                    let _ = rt::notify(Program::Ui, notify::CALLS_CHANGED);
                 }
                 buffer[..count].iter_mut().for_each(|b| *b = !*b);
                 if send(&buffer[..count]) {

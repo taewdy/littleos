@@ -236,23 +236,29 @@ def hang_up_mid_transfer(path):
             pass
 
 
-def check_input_flood(control, machine, seen):
+def check_input_flood(control, machine, modem):
     """Far more events than fit while Ui is busy: the end state must be right."""
     control.key("a", True)
-    seen(1, b"input 1 30 1")
+    machine.wait(lambda s: b"input 1 30 1" in s, 20, "key")
     start = len(machine.serial())
     control.key("f12", True)
+    machine.wait(lambda s: b"input 1 88 1" in s[start:], 20, "pause")
     control.touch(5, 5, True)
-    for _ in range(8):
-        for n in range(100):
+    # Batches fit in the device's own buffers, which QEMU does not wait for.
+    for _ in range(20):
+        for n in range(40):
             events = control.touch_events(n * 7, n * 11, True)
             control.write("input-send-event", events=events)
         control.stream.flush()
-        for _ in range(100):
+        for _ in range(40):
             control.finish()
+        time.sleep(0.02)
     control.touch(16384, 16384, False)
     control.key("a", False)
     control.key("f12", False)
+    with connect(modem) as link:
+        link.sendall(b"!")
+        assert link.recv(1) == bytes([0xFF ^ ord("!")])
     machine.wait(lambda s: s[start:].count(b"input 1 88 0") == 1, 30, "catch-up")
     lines = machine.serial()[start:].decode().splitlines()
     got = [line[6:].split() for line in lines if line.startswith("input ")]
@@ -348,7 +354,7 @@ def check_devices(image):
                 assert touch == wanted.split(","), got
             print("PASS display and input: exact pixels and events, across a restart")
             seen(3, b"painted")
-            check_input_flood(control, machine, seen)
+            check_input_flood(control, machine, scratch / "modem")
             print("PASS input: no key stuck and latest position known after a flood")
             busy = machine.idle()
             assert busy < 0.5, f"idle guest used {busy:.2f} s of CPU in 2 s"

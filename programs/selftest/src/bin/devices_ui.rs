@@ -1,5 +1,5 @@
 //! Paints a pattern, then reports input events. Esc makes it crash and F12
-//! makes it ignore input for three seconds.
+//! makes it ignore input until Phone passes on the host's word to resume.
 #![no_std]
 #![no_main]
 
@@ -33,8 +33,8 @@ fn main() -> i64 {
             for event in &events[..count] {
                 rt::log!("input {} {} {}", event.kind, event.code, event.value);
                 if (event.kind, event.code, event.value) == (1, 88, 1) {
-                    let end = rt::monotonic() + rt::millis(3000);
-                    while rt::monotonic() < end {}
+                    let resume = |event| matches!(event, Ok(Event::Notified(bits)) if bits & notify::CALLS_CHANGED != 0);
+                    while !resume(rt::receive(&mut [], FOREVER)) {}
                 }
                 if (event.kind, event.code, event.value) == (1, 1, 1) {
                     panic!("deliberate");
