@@ -5,7 +5,8 @@
 2. The self-test image runs hostile programs that report over serial.
 3. The device image checks disk, modem port, display and input from EL0, with
    this script as the outside world.
-4. The crash-test image must crash and restart each service on request.
+4. The crash-test image must crash or hang each service on request, and start
+   it again. With the disk silent, one hangs in the middle of a disk request.
 5. The fault image disturbs the disk and display underneath their drivers. The
    rest of the phone must keep running, and the devices must come back.
 6. Images with a deliberate kernel fault must print one diagnostic and stop.
@@ -141,7 +142,8 @@ def expected_tests():
     table = source[source.index("UI_CASES") : source.index("];")]
     names = re.findall(r'^\s*\("([a-z-]+)"', table, re.M)
     assert len(names) > 20
-    return ["init-limits", *names, "churn", "runaway-preempted", "init-restarted"]
+    return ["init-limits", *names, "churn", "runaway-preempted",
+            "runaway-1-ended", "runaway-2-ended", "init-restarted"]  # fmt: skip
 
 
 def check_selftest(image):
@@ -394,7 +396,12 @@ def check_crash(image):
             expected = count - (count >= 5)
             aborts = machine.trace().count("[Prefetch Abort]")
             assert aborts == expected, f"{aborts} aborts after {count} bytes"
-        assert machine.idle() < IDLE_LIMIT
+        # The others make a service loop, which is no fault.
+        machine.vm.stdin.write(b"5678")
+        machine.vm.stdin.flush()
+        time.sleep(sum(TURN_LIMITS.values()) + 5)
+        assert machine.trace().count("[Prefetch Abort]") == expected
+        assert machine.idle() < IDLE_LIMIT, "something still loops"
     taken = re.findall(r"Taking exception \d+ \[([^\]]+)\] on CPU 0\n(.*)", machine.trace())
     kinds = {kind for kind, _ in taken}
     # An idle guest may take every interrupt while it sleeps, without a trap.
@@ -402,7 +409,97 @@ def check_crash(image):
     assert {origin for _, origin in taken} == {"...from EL0 to EL1"}, set(taken)
     assert not guest_errors(machine.trace()), guest_errors(machine.trace())[:5]
     assert machine.serial() == GREETING, machine.serial()
-    print("PASS crash-test image: 12 crashes, 12 restarts, serial unchanged")
+    print("PASS crash-test image: 12 crashes, 12 restarts, 4 loops, serial unchanged")
+
+
+def limits():
+    """Seconds of CPU time each service may use, from the manifest."""
+    source = (ROOT / "crates/abi/src/manifest.rs").read_text()
+    table = source[source.index("pub const fn manifest") :]
+    usual = re.search(r"turn_limit: (\d+) \* SECOND", source)[1]
+    out = {}
+    for name, body in re.findall(r"Program::(\w+) => Manifest \{(.*?)\n        \}", table, re.S):
+        own = re.search(r"turn_limit: (\d+) \* SECOND", body)
+        out[name] = int(own[1] if own else usual)
+    assert list(out) == ["Init", "Data", "Phone", "Location", "Ui"], out
+    return {number: out[name] for number, name in enumerate(out) if number}
+
+
+TURN_LIMITS = limits()
+
+
+def check_hang(image):
+    """A service that loops is ended after its limit and comes back. If it loops
+    again at once, it waits twice as long for its next life."""
+
+    def ends(serial, number):
+        return serial.count(b"init: ExitInfo { program: %d, reason: 2, code: 1 }" % number)
+
+    def starts(serial, number):
+        return serial.count(b"user start: program=%d\n" % number)
+
+    with Machine(image, "hang") as machine:
+        machine.wait(lambda s: starts(s, 4) == 1, 15)
+        time.sleep(2)
+        for number, limit in TURN_LIMITS.items():
+            pauses = []
+            for round in (1, 2, 3):
+                started = time.monotonic()
+                machine.vm.stdin.write(b"%d" % (4 + number))
+                machine.vm.stdin.flush()
+                machine.wait(lambda s: ends(s, number) == round, limit * 3 + 5, "no end")
+                ended = time.monotonic()
+                # A busy host makes it later, but nothing makes it earlier.
+                assert ended - started >= limit * 0.9, f"{number} ended too soon"
+                machine.wait(lambda s: starts(s, number) == round + 1, 10, "no restart")
+                pauses.append(time.monotonic() - ended)
+            assert pauses[2] > 0.3, f"no growing pause: {pauses}"
+        serial = machine.serial()
+        assert machine.idle() < IDLE_LIMIT
+    # Nobody but the four was ended, not even those who called them.
+    assert serial.count(b"ExitInfo") == 12, serial
+    assert not guest_errors(machine.trace()), guest_errors(machine.trace())[:5]
+    print("PASS crash-test image with trace: 12 loops ended and restarted, with growing pauses")
+
+
+def check_hang_in_flight(image):
+    """Data loops while the disk still owes it an answer, or is about to give one."""
+    with tempfile.TemporaryDirectory(prefix="los") as scratch:
+        scratch = Path(scratch)
+        with Machine(image, "hang-in-flight", devices=fault_devices(scratch)) as machine:
+
+            def send(data):
+                start = len(machine.serial())
+                machine.vm.stdin.write(data)
+                machine.vm.stdin.flush()
+                return start
+
+            def works(serial, start):
+                """Ended, started again, and the disk serves its next life."""
+                new = serial[start:]
+                at = new.find(b"user start: program=1\n")
+                return (
+                    b"init: ExitInfo { program: 1, reason: 2" in new[: max(at, 0)]
+                    and [r[1] for r in reports(new[at:]) if r[0] == "disk"][-3:] == [""] * 3
+                )
+
+            machine.wait(lambda s: len(reports(s)) >= 10, 20)
+            # The disk goes silent, so its request is under way until the kernel
+            # gives up after 5 seconds. Only then does Data get to loop.
+            start = send(b"B")
+            asked = time.monotonic()
+            time.sleep(0.5)
+            send(b"5")
+            time.sleep(0.5)
+            send(b"r")
+            machine.wait(lambda s: works(s, start), 40, "disk lost")
+            took = time.monotonic() - asked
+            assert took > 5 + TURN_LIMITS[1] * 0.9, f"only {took:.1f} s"
+            # And at any moment of its steady work.
+            start = send(b"5")
+            machine.wait(lambda s: works(s, start), 40, "disk lost")
+        assert not guest_errors(machine.trace()), guest_errors(machine.trace())[:5]
+    print("PASS device-fault image: data loops with a disk request under way, disk usable")
 
 
 REPORT = re.compile(
@@ -547,6 +644,10 @@ def main():
     check_selftest(build("selftest", ["trace"]))
     check_devices(build("devices", ["trace"]))
     check_crash(build("crash"))
+    # Not where the tester expects the image without trace.
+    traced = ROOT / "programs/target/embedded/crash-trace-image"
+    check_hang(build("crash", ["trace"], output=traced))
+    check_hang_in_flight(build("faults", ["trace", "crash-test"]))
     check_faults(build("faults", ["trace"]))
     check_small_disk(build("faults", ["trace", "fault-small-disk"]))
     fault = r"Kernel fault: synchronous from EL1 esr={} elr=0x\w+ far=0x\w+"

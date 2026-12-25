@@ -533,7 +533,7 @@ fn timeouts_fire_at_the_deadline_and_not_before() {
     r.k.hardware.time = deadline - 1;
     assert!(matches!(r.k.resume(&mut r.f), Next::Idle { .. }));
     r.k.hardware.time = deadline;
-    assert_eq!(r.k.resume(&mut r.f), Next::Run { until: None });
+    assert!(matches!(r.k.resume(&mut r.f), Next::Run { .. }));
     assert_eq!(r.f.x[0] as i64, err(Error::TimedOut));
     // A call past its deadline makes its token useless.
     r.issue(Ui, Syscall::Call, &[2, DATA, 1, DATA, 8, 1000]);
@@ -630,6 +630,8 @@ fn restarts_return_every_frame() {
             assert_eq!(r.call(Init, Syscall::Spawn, &[p as u64]), 0);
         }
         assert_eq!(r.k.free_frames(), before, "round {i}");
+        // Init has to come back now and then.
+        r.call(Init, Syscall::Receive, &[DATA, 8, 1]);
     }
 }
 
@@ -699,8 +701,295 @@ fn round_robin_shares_the_cpu_and_stops_ticking_when_alone() {
     for p in [Data, Phone_, Location, Init] {
         r.issue(p, Syscall::Receive, &[DATA, 8, FOREVER]);
     }
-    assert_eq!(r.k.resume(&mut r.f), Next::Run { until: None });
+    // No slices for one program, only a look now and then whether it is stuck.
+    let lap = r.k.hardware.time + LAP;
+    assert_eq!(r.k.resume(&mut r.f), Next::Run { until: Some(lap) });
     assert_eq!(r.k.current(), Some(Ui));
+}
+
+// Programs that stop answering
+
+fn turn(p: Program) -> u64 {
+    manifest(p).turn_limit
+}
+fn hold(p: Program) -> u64 {
+    manifest(p).hold_limit
+}
+
+impl Rig {
+    /// Everyone but these sleeps in `Receive`.
+    fn asleep_except(&mut self, awake: &[Program]) {
+        for p in Program::ALL {
+            if !awake.contains(&p) {
+                self.issue(p, Syscall::Receive, &[DATA, 64, FOREVER]);
+            }
+        }
+    }
+    /// Lets this much time pass, with the alarms the kernel asked for.
+    fn pass(&mut self, time: u64) {
+        let end = self.k.hardware.time + time;
+        loop {
+            let next = self.k.resume(&mut self.f);
+            let (Next::Run { until } | Next::Idle { until }) = next;
+            let now = self.k.hardware.time;
+            let at = until.unwrap_or(end).clamp(now, end);
+            self.k.hardware.time = at;
+            if matches!(next, Next::Run { .. }) {
+                let f = self.f;
+                self.k.trap(&f, Trap::Interrupt);
+            }
+            if at == end {
+                self.k.resume(&mut self.f);
+                return;
+            }
+        }
+    }
+    fn alive(&self, p: Program) -> bool {
+        self.k.slots[p as usize].state != State::Free
+    }
+}
+
+#[test]
+fn a_loop_is_ended_at_its_limit_and_reported() {
+    for p in [Data, Phone_, Location, Ui] {
+        let mut r = rig();
+        r.asleep_except(&[p]);
+        assert_eq!(
+            r.call(p, Syscall::Receive, &[DATA, 8, 1]),
+            err(Error::TimedOut)
+        );
+        r.pass(turn(p) - 1_000_000);
+        assert!(r.alive(p), "{p:?}");
+        let before = r.k.free_frames();
+        r.pass(1_000_000);
+        assert!(!r.alive(p), "{p:?}");
+        assert!(r.k.free_frames() > before);
+        // Init sleeps in `Receive` and is told.
+        assert_eq!(r.result(Init), 0);
+        assert_eq!(r.f.x[2], notify::CHILD_EXITED);
+        assert_eq!(r.reap(), Some((p as u32, ended::STUCK, ended::TURN)));
+        assert_eq!(r.call(Init, Syscall::Spawn, &[p as u64]), 0);
+        r.issue(Init, Syscall::Receive, &[DATA, 8, FOREVER]);
+        // The next one has a clean record.
+        r.pass(turn(p) - 1_000_000);
+        assert!(r.alive(p), "{p:?}");
+    }
+}
+
+#[test]
+fn an_init_that_loops_is_replaced() {
+    let mut r = rig();
+    r.asleep_except(&[Init]);
+    r.pass(turn(Init));
+    assert!(!r.alive(Init));
+    r.pass(INIT_RESTART);
+    assert!(r.alive(Init));
+}
+
+#[test]
+fn looking_without_waiting_is_not_coming_back() {
+    let mut r = rig();
+    r.asleep_except(&[Phone_]);
+    // It has already had turns while the others went to sleep.
+    r.call(Phone_, Syscall::Receive, &[DATA, 8, 1]);
+    let polls = turn(Phone_) / SLICE;
+    for i in 0..polls {
+        assert!(r.alive(Phone_), "{i}");
+        let poll = r.call(Phone_, Syscall::Receive, &[DATA, 8, 0]);
+        assert_eq!(poll, err(Error::TimedOut));
+        r.pass(SLICE);
+    }
+    assert!(!r.alive(Phone_));
+    // One that is handed something each time goes on for ever.
+    let mut r = rig();
+    r.asleep_except(&[Phone_, Data]);
+    for _ in 0..3 * polls {
+        r.call(Data, Syscall::Notify, &[2, 1 << 16]);
+        assert_eq!(r.call(Phone_, Syscall::Receive, &[DATA, 8, 0]), 0);
+        r.call(Data, Syscall::Receive, &[DATA, 8, 1]);
+        r.pass(SLICE);
+    }
+    assert!(r.alive(Phone_) && r.alive(Data));
+}
+
+#[test]
+fn other_programs_and_devices_do_not_use_up_a_turn() {
+    let mut r = rig_with(Phone {
+        disk: Some(std::vec![0; 512]),
+        ..Phone::default()
+    });
+    r.asleep_except(&[Data, Location, Phone_]);
+    // Location waits for Phone, and Data for the disk, longer than their limits.
+    // Phone comes back in time, but does not answer yet.
+    r.issue(Location, Syscall::Call, &[2, DATA, 1, DATA, 8, FOREVER]);
+    let slow = hold(Phone_).min(OPERATION_TIMEOUT) - 100_000_000;
+    let mut waited = 0;
+    while waited < 3 * turn(Location).max(hold(Location)) {
+        r.issue(Phone_, Syscall::Receive, &[DATA, 8, FOREVER]);
+        assert_eq!(r.result(Phone_), 1);
+        let token = r.f.x[2];
+        r.issue(Phone_, Syscall::Receive, &[DATA, 8, slow]);
+        r.issue(Data, Syscall::BlockFlush, &[]);
+        r.pass(slow);
+        r.k.devices.complete(Device::Block, Ok(()));
+        assert_eq!(r.result(Data), 0);
+        assert_eq!(r.result(Phone_), err(Error::TimedOut));
+        assert_eq!(r.call(Phone_, Syscall::Reply, &[token, DATA, 1]), 0);
+        assert_eq!(r.result(Location), 1);
+        r.issue(Location, Syscall::Call, &[2, DATA, 1, DATA, 8, FOREVER]);
+        waited += slow;
+    }
+    for p in Program::ALL {
+        assert!(r.alive(p), "{p:?}");
+    }
+}
+
+#[test]
+fn a_slow_disk_is_not_blamed_on_the_program_that_holds_a_call() {
+    let mut r = rig_with(Phone {
+        disk: Some(std::vec![0; 512]),
+        ..Phone::default()
+    });
+    r.asleep_except(&[Data, Ui]);
+    r.issue(Data, Syscall::Receive, &[DATA, 8, FOREVER]);
+    r.issue(Ui, Syscall::Call, &[1, DATA, 1, DATA, 8, FOREVER]);
+    assert_eq!(r.result(Data), 1);
+    let token = r.f.x[2];
+    for _ in 0..3 {
+        r.issue(Data, Syscall::BlockFlush, &[]);
+        r.pass(OPERATION_TIMEOUT - SLICE);
+        assert!(r.alive(Data));
+        r.k.devices.complete(Device::Block, Ok(()));
+        assert_eq!(r.result(Data), 0);
+    }
+    assert_eq!(r.call(Data, Syscall::Reply, &[token, DATA, 1]), 0);
+    assert_eq!(r.result(Ui), 1);
+}
+
+#[test]
+fn a_call_that_is_never_answered_ends_its_holder_only() {
+    let mut r = rig();
+    // Ui waits for Location, which waits for Phone, which sleeps.
+    r.asleep_except(&[Ui, Location, Phone_]);
+    r.issue(Location, Syscall::Receive, &[DATA, 8, FOREVER]);
+    r.issue(Phone_, Syscall::Receive, &[DATA, 8, FOREVER]);
+    r.issue(Ui, Syscall::Call, &[3, DATA, 1, DATA, 8, FOREVER]);
+    assert_eq!(r.result(Location), 1);
+    r.issue(Location, Syscall::Call, &[2, DATA, 1, DATA, 8, FOREVER]);
+    assert_eq!(r.result(Phone_), 1);
+    r.issue(Phone_, Syscall::Receive, &[DATA, 8, FOREVER]);
+    let start = r.k.hardware.time;
+    // The CPU sleeps through to the limit: no polling.
+    let latest = start + hold(Phone_);
+    let Next::Idle { until: Some(until) } = r.k.resume(&mut r.f) else {
+        panic!("not asleep");
+    };
+    assert!(until <= latest && until + SLICE > latest);
+    r.pass(hold(Phone_) - SLICE);
+    assert!(r.alive(Phone_));
+    r.pass(SLICE);
+    assert!(!r.alive(Phone_));
+    assert_eq!(r.result(Location), err(Error::PeerGone));
+    assert_eq!(r.result(Init), 0);
+    assert_eq!(r.reap(), Some((2, ended::STUCK, ended::HOLD)));
+    assert!(r.alive(Location) && r.alive(Ui));
+}
+
+#[test]
+fn a_caller_that_gives_up_does_not_excuse_the_holder() {
+    let mut r = rig();
+    r.asleep_except(&[Ui, Phone_]);
+    r.issue(Phone_, Syscall::Receive, &[DATA, 8, FOREVER]);
+    r.issue(Ui, Syscall::Call, &[2, DATA, 1, DATA, 8, 1000]);
+    assert_eq!(r.result(Phone_), 1);
+    r.issue(Phone_, Syscall::Receive, &[DATA, 8, FOREVER]);
+    r.pass(1000);
+    assert_eq!(r.result(Ui), err(Error::TimedOut));
+    r.issue(Ui, Syscall::Receive, &[DATA, 8, FOREVER]);
+    r.pass(hold(Phone_));
+    assert!(!r.alive(Phone_));
+    // Answering late is still answering.
+    let mut r = rig();
+    r.asleep_except(&[Ui, Phone_]);
+    r.issue(Phone_, Syscall::Receive, &[DATA, 8, FOREVER]);
+    r.issue(Ui, Syscall::Call, &[2, DATA, 1, DATA, 8, 1000]);
+    assert_eq!(r.result(Phone_), 1);
+    let token = r.f.x[2];
+    r.pass(1000);
+    assert_eq!(
+        r.call(Phone_, Syscall::Reply, &[token, DATA, 1]),
+        err(Error::BadArgument)
+    );
+    r.issue(Phone_, Syscall::Receive, &[DATA, 8, FOREVER]);
+    r.issue(Ui, Syscall::Receive, &[DATA, 8, FOREVER]);
+    r.pass(2 * hold(Phone_));
+    assert!(r.alive(Phone_));
+}
+
+#[test]
+fn queued_callers_learn_that_a_stuck_program_is_gone() {
+    let mut r = rig();
+    r.asleep_except(&[Ui, Location, Phone_]);
+    r.issue(Phone_, Syscall::Receive, &[DATA, 8, FOREVER]);
+    r.issue(Location, Syscall::Call, &[2, DATA, 1, DATA, 8, FOREVER]);
+    r.issue(Ui, Syscall::Call, &[2, DATA, 1, DATA, 8, FOREVER]);
+    assert_eq!(r.result(Phone_), 1);
+    r.k.hang(Phone_);
+    r.pass(turn(Phone_) + SLICE);
+    assert!(!r.alive(Phone_));
+    assert_eq!(r.result(Location), err(Error::PeerGone));
+    assert_eq!(r.result(Ui), err(Error::PeerGone));
+}
+
+#[test]
+fn a_program_that_hangs_during_a_disk_request_leaves_the_disk_usable() {
+    let mut r = rig_with(Phone {
+        disk: Some(std::vec![0; 512]),
+        ..Phone::default()
+    });
+    r.asleep_except(&[Data]);
+    r.issue(Data, Syscall::BlockFlush, &[]);
+    r.k.hang(Data);
+    // Never ended while the disk may still use its memory.
+    r.pass(OPERATION_TIMEOUT - SLICE);
+    assert!(r.alive(Data));
+    r.k.devices.complete(Device::Block, Ok(()));
+    r.on(Data);
+    assert_eq!(r.f.pc, LOOP_ADDRESS);
+    r.pass(turn(Data));
+    assert!(!r.alive(Data));
+    assert_eq!(r.k.devices.abandoned, []);
+    assert_eq!(r.result(Init), 0);
+    assert_eq!(r.reap(), Some((1, ended::STUCK, ended::TURN)));
+    assert_eq!(r.call(Init, Syscall::Spawn, &[1]), 0);
+    r.issue(Data, Syscall::BlockFlush, &[]);
+    r.k.devices.complete(Device::Block, Ok(()));
+    assert_eq!(r.result(Data), 0);
+}
+
+#[test]
+fn a_held_up_machine_is_not_blamed_on_the_program() {
+    let mut r = rig();
+    r.asleep_except(&[Ui]);
+    r.on(Ui);
+    // The host stops the whole machine for a minute, twice.
+    for _ in 0..2 {
+        r.k.hardware.time += 60_000_000_000;
+        let f = r.f;
+        r.k.trap(&f, Trap::Interrupt);
+        r.k.resume(&mut r.f);
+        assert!(r.alive(Ui));
+    }
+    assert_eq!(r.k.slots[4].watch.turn(), 2 * LAP);
+}
+
+#[test]
+fn sharing_the_cpu_with_a_loop_costs_no_turn() {
+    let mut r = rig();
+    r.asleep_except(&[Data, Ui]);
+    // Both loop. Each is charged only for its own half.
+    r.pass(turn(Ui) + turn(Ui) / 2);
+    assert!(r.alive(Ui) && r.alive(Data));
 }
 
 #[test]

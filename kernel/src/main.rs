@@ -146,10 +146,15 @@ fn serve(system: &mut System, number: u32) {
     {
         system.devices.interrupt(slot as usize);
     }
-    #[cfg(feature = "crash-test")]
-    crash::interrupt(system, number);
-    #[cfg(feature = "fault-devices")]
-    faults::interrupt(number);
+    #[cfg(any(feature = "crash-test", feature = "fault-devices"))]
+    if number == virt::UART_INTERRUPT {
+        while let Some(byte) = virt::read_byte() {
+            #[cfg(feature = "crash-test")]
+            crash::byte(system, byte);
+            #[cfg(feature = "fault-devices")]
+            faults::byte(byte);
+        }
+    }
 }
 
 struct Console;

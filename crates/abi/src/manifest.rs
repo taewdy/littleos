@@ -33,7 +33,18 @@ pub struct Manifest {
     pub input: bool,
     pub may_call: &'static [Program],
     pub may_notify: &'static [Program],
+    /// Longest CPU time in nanoseconds between two returns to `Receive`. The
+    /// kernel ends a program that uses more. Waiting for a device, for another
+    /// program or for the CPU does not count.
+    pub turn_limit: u64,
+    /// Longest time in nanoseconds it may hold calls without answering any, less
+    /// the time it waits for a device or for another program.
+    pub hold_limit: u64,
 }
+
+/// See `docs/architecture/virtual-phone.md` for what the limits were measured
+/// against.
+const SECOND: u64 = 1_000_000_000;
 
 const NONE: Manifest = Manifest {
     spawn: false,
@@ -43,6 +54,8 @@ const NONE: Manifest = Manifest {
     input: false,
     may_call: &[],
     may_notify: &[],
+    turn_limit: 2 * SECOND,
+    hold_limit: 5 * SECOND,
 };
 
 pub const fn manifest(program: Program) -> Manifest {
@@ -54,12 +67,18 @@ pub const fn manifest(program: Program) -> Manifest {
         Program::Data => Manifest {
             block: true,
             may_notify: &[Program::Phone, Program::Location, Program::Ui],
+            // Recovering a full disk is one turn. Were it cut short, every
+            // restart would be too, and the phone would never start again.
+            turn_limit: 5 * SECOND,
+            hold_limit: 8 * SECOND,
             ..NONE
         },
         Program::Phone => Manifest {
             port: true,
             may_call: &[Program::Data],
             may_notify: &[Program::Location, Program::Ui],
+            // It looks for a position for up to 3 seconds before it answers.
+            hold_limit: 6 * SECOND,
             ..NONE
         },
         Program::Location => Manifest {
@@ -71,6 +90,8 @@ pub const fn manifest(program: Program) -> Manifest {
             display: true,
             input: true,
             may_call: &[Program::Data, Program::Phone, Program::Location],
+            // Loading and drawing a long list is one turn.
+            turn_limit: 3 * SECOND,
             ..NONE
         },
     }

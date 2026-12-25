@@ -20,7 +20,7 @@ fn main() -> i64 {
         let result = match (body.first(), from) {
             (Some(&NEXT), Program::Ui) => {
                 next += 1;
-                if next as usize == UI_CASES.len() + CHURN {
+                if [UI_CASES.len() + CHURN, SECOND_RUNAWAY + 1].contains(&(next as usize)) {
                     let _ = rt::notify(Program::Location, SPIN);
                 }
                 rt::reply(token, &(next - 1).to_le_bytes())
@@ -38,6 +38,10 @@ fn main() -> i64 {
                 let a = rt::notify(Program::Ui, notify::CALLS_CHANGED);
                 let b = rt::notify(Program::Ui, notify::NETWORK_CHANGED);
                 rt::reply(token, &[(a.is_ok() && b.is_ok()) as u8])
+            }
+            (Some(&SLOW), Program::Phone) => {
+                let _ = rt::receive(&mut [], SLOW_ANSWER);
+                rt::reply(token, &[])
             }
             _ => rt::reply(token, body),
         };
