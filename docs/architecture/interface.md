@@ -59,6 +59,8 @@ The phone sleeps after 60 seconds, or 10 on the lock screen. Any key or touch li
 
 An incoming call takes over any screen and lights the display. Input is ignored for the first 400 ms so that a press meant for the previous screen cannot answer. On a locked phone the on-screen buttons and Enter have to be held, while the green and red keys act at once. During a call the screen goes dark after 30 seconds; the red key still ends the call.
 
+Hanging up shows "Ending…" with the timer standing still until the phone service reports the end; the red key asks again. If dialling or ending takes longer than 5 seconds the screen says that the phone is still trying. Dialling goes on until the person cancels.
+
 A normal end closes itself after 5 seconds. Failures stay until closed. New messages do not light the screen: there are only the unread and missed counts.
 
 ## Screens
@@ -76,7 +78,7 @@ Names as returned by `App::describe`, which tests can use together with the word
 | `confirm` | Question with the harmless answer in focus |
 | `settings`, `appearance`, `time-zone` | Language, text size, Light, Dark or Terminal, 24-hour clock, UTC offset, sharing |
 | `location`, `recipients` | Explanation, people, interval, start, send now, stop |
-| `dialing`, `ringing`, `incoming`, `active`, `ended`, `call-failed` | Call screens |
+| `dialing`, `ringing`, `incoming`, `active`, `ending`, `ended`, `call-failed` | Call screens |
 | `lock`, `off` | Clock, counts and the two hold buttons; black |
 
 A sender or caller that `check::number` refuses is shown by its own name, or "Unknown" if empty. It offers no reply, call or saving, and says why.

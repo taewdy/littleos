@@ -39,6 +39,8 @@ const SLEEP: u64 = 60 * SECOND;
 const SLEEP_LOCKED: u64 = 10 * SECOND;
 const SLEEP_IN_CALL: u64 = 30 * SECOND;
 const ENDED: u64 = 5 * SECOND;
+/// How long dialling or ending goes on before the screen says so.
+const PATIENCE: u64 = 5 * SECOND;
 const POLL_IN_CALL: u64 = 5 * SECOND;
 const POLL: u64 = 60 * SECOND;
 /// Movement that turns a touch into scrolling.
@@ -307,6 +309,8 @@ pub struct App {
     pub(crate) tones: String,
     pub(crate) tone_pad: bool,
     call_since: u64,
+    /// Seconds talked, while an ending call is not yet over.
+    pub(crate) talked: Option<u64>,
     call_page: Page,
     phone_checked: u64,
 
@@ -373,6 +377,7 @@ impl App {
             tones: String::new(),
             tone_pad: false,
             call_since: 0,
+            talked: None,
             call_page: Page::new(Screen::Home),
             phone_checked: 0,
             screen_on: true,
@@ -442,6 +447,9 @@ impl App {
             next.extend(self.sleep_after().map(|s| self.active_at + s));
             if self.closes_itself() {
                 next.push(self.call_since + ENDED);
+            }
+            if self.takes_time() && !self.is_slow() {
+                next.push(self.call_since + PATIENCE);
             }
             if let (true, CallState::Active { since, .. }) = (self.in_call_screen(), &self.call) {
                 next.push(self.now + SECOND - self.now.saturating_sub(*since) % SECOND);
@@ -756,6 +764,18 @@ impl App {
         } else {
             POLL
         }
+    }
+
+    /// Waiting for the network to start or end a call.
+    fn takes_time(&self) -> bool {
+        match (&self.attempt, &self.call) {
+            (Some(a), _) => a.failed.is_none(),
+            (None, call) => matches!(call, CallState::Dialing { .. } | CallState::Ending { .. }),
+        }
+    }
+
+    pub(crate) fn is_slow(&self) -> bool {
+        self.takes_time() && self.call_since + PATIENCE <= self.now
     }
 
     /// An ordinary end needs no reading, so it leaves by itself.
@@ -1287,6 +1307,13 @@ impl App {
         let kind = core::mem::discriminant::<CallState>;
         let shown = self.in_call_screen();
         let new = kind(&call) != kind(&self.call);
+        self.talked = match (&self.call, &call) {
+            (CallState::Active { since, .. }, CallState::Ending { .. }) => {
+                Some(self.now.saturating_sub(*since) / SECOND)
+            }
+            (CallState::Ending { .. }, CallState::Ending { .. }) => self.talked,
+            _ => None,
+        };
         self.call = call;
         let live = self.call != CallState::Idle && self.closed.is_none();
         if live || self.attempt.as_ref().is_some_and(|a| a.accepted) {

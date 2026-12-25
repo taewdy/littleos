@@ -41,6 +41,8 @@ pub struct Services {
     pub call: CallState,
     pub network: Network,
     pub down: Down,
+    /// The modem does not confirm that a call has ended.
+    pub slow_to_end: bool,
     /// Fault for the next requests that change something.
     pub refuse: Option<Fault>,
     /// Everything asked for, in order.
@@ -82,6 +84,7 @@ impl Services {
                 bars: 3,
             },
             down: Down::default(),
+            slow_to_end: false,
             refuse: None,
             log: Vec::new(),
             notes: 0,
@@ -341,6 +344,18 @@ impl Services {
                 }
                 _ => PhoneReply::Fault(Fault::WrongState),
             },
+            PhoneRequest::HangUp if self.slow_to_end => {
+                let number = match self.call.clone() {
+                    CallState::Dialing { number }
+                    | CallState::Ringing { number }
+                    | CallState::Incoming { number }
+                    | CallState::Active { number, .. }
+                    | CallState::Ending { number } => number,
+                    _ => return PhoneReply::Fault(Fault::WrongState),
+                };
+                self.set_call(CallState::Ending { number });
+                PhoneReply::Done
+            }
             PhoneRequest::HangUp => {
                 let (number, seconds) = match self.call.clone() {
                     CallState::Dialing { number }

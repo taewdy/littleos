@@ -1382,7 +1382,9 @@ impl<'a> Ui<'a> {
                 )
             }
             (None, CallState::Ending { number }) => {
-                pair.push((Act::HangUp, Some(Icon::EndCall), S::Ending, Style::Red));
+                // Not confirmed, so it can be asked for again.
+                pair.push((Act::HangUp, Some(Icon::EndCall), end_or(ending), Style::Red));
+                timer = app.talked.map(time::length);
                 (number, S::Ending.get(lang))
             }
             (None, CallState::Incoming { number }) => {
@@ -1492,6 +1494,16 @@ impl<'a> Ui<'a> {
         }
         if app.call_unsure() {
             notes.push(self.s(S::CallLost).into());
+        } else if app.is_slow() {
+            let over = app.attempt.is_none() && matches!(app.call, CallState::Ending { .. });
+            notes.push(
+                self.s(if over {
+                    S::StillEnding
+                } else {
+                    S::StillCalling
+                })
+                .into(),
+            );
         }
         if let Some(notice) = &app.notice {
             notes.push(notice.text.as_str().into());

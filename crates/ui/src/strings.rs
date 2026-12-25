@@ -68,6 +68,8 @@ strings! {
     Answering: "Answering…", "받는 중…";
     EndCall: "End call", "통화 종료";
     Ending: "Ending…", "종료 중…";
+    StillCalling: "Still trying. You can end the call at any time.", "계속 거는 중입니다. 언제든 통화를 종료할 수 있습니다.";
+    StillEnding: "The phone is still trying to end the call.", "아직 통화를 끊는 중입니다.";
     HoldButton: "Hold a button for a moment", "버튼을 잠시 누르고 있으세요";
     Keypad: "Keypad", "키패드";
     HideKeypad: "Hide keypad", "키패드 닫기";

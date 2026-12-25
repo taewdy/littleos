@@ -407,6 +407,13 @@ fn journeys() -> Vec<Journey> {
             });
             p.wait(SECOND);
         }),
+        ("ending", |p| {
+            p.type_keys("1");
+            p.key(CALL);
+            p.services.slow_to_end = true;
+            p.key(END);
+            p.wait(9 * SECOND);
+        }),
         ("call-failed", |p| {
             p.services.refuse = Some(Fault::NoNetwork);
             p.type_keys("1");
@@ -470,6 +477,93 @@ fn a_dead_phone_service_does_not_trap_the_user_in_a_call() {
     p.wait(20 * SECOND);
     p.on("home");
     assert!(!p.shows("Phone not ready"));
+}
+
+/// Hanging up is a request. Until it is confirmed nobody may think it is over.
+#[test]
+fn a_call_is_not_over_until_the_phone_says_so() {
+    let mut p = lived_in();
+    let since = p.now;
+    p.services.set_call(CallState::Active {
+        number: MINA.into(),
+        since,
+    });
+    p.wait(20 * SECOND);
+    p.services.slow_to_end = true;
+    p.key(END);
+    p.on("ending");
+    p.sees("Ending");
+    p.sees("Mina Park");
+    assert!(!p.shows("Call ended"));
+    // The time talked stays, and stands still.
+    let timer = |p: &Phone| {
+        p.see()
+            .texts
+            .iter()
+            .find(|t| t.contains(':') && t.len() == 4)
+            .cloned()
+    };
+    let before = timer(&p);
+    assert!(
+        before.as_deref().is_some_and(|t| t.starts_with("0:2")),
+        "{before:?}"
+    );
+    p.wait(7 * SECOND);
+    p.on("ending");
+    assert_eq!(timer(&p), before);
+    p.sees("still trying to end");
+    // Every way of ending a call can be used again.
+    let asked = |p: &Phone| {
+        p.services
+            .asked(|r| *r == Request::Phone(PhoneRequest::HangUp))
+    };
+    assert_eq!(asked(&p), 1);
+    p.key(END);
+    assert_eq!(asked(&p), 2);
+    p.key(SELECT);
+    assert_eq!(asked(&p), 3);
+    p.tap("End call");
+    assert_eq!(asked(&p), 4);
+    p.on("ending");
+    p.services.set_call(CallState::Ended {
+        number: MINA.into(),
+        reason: EndReason::Local,
+        seconds: 20,
+    });
+    p.wait(SECOND);
+    p.on("ended");
+    p.sees("Call ended");
+}
+
+/// The network may take long. The person decides how long to wait.
+#[test]
+fn dialling_goes_on_until_it_is_cancelled() {
+    let mut p = lived_in();
+    p.type_keys("112");
+    p.key(CALL);
+    p.on("dialing");
+    assert!(!p.shows("Still trying"));
+    p.wait(6 * SECOND);
+    p.sees("Still trying");
+    p.wait(600 * SECOND);
+    p.on("dialing");
+    p.sees("Still trying");
+    assert_eq!(p.see().focus, Some(p.target("End call")));
+    assert_eq!(
+        p.services
+            .asked(|r| matches!(r, Request::Phone(PhoneRequest::Dial { .. }))),
+        1,
+        "never dialled twice"
+    );
+    p.key(END);
+    p.on("ended");
+    // Nothing of it is left on a call that rings.
+    p.services.set_call(CallState::Ringing {
+        number: MINA.into(),
+    });
+    p.wait(20 * SECOND);
+    p.on("ringing");
+    assert!(!p.shows("Still trying"));
 }
 
 // Lock

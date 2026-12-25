@@ -11,7 +11,7 @@ mod phone;
 use std::path::Path;
 use std::time::Instant;
 
-use littleos_abi::notify;
+use littleos_abi::{InputEvent, notify};
 use littleos_proto::*;
 use littleos_ui::keys::*;
 use phone::*;
@@ -192,6 +192,29 @@ const SCENES: &[Scene] = &[
                 number: MINA.into(),
             },
         )
+    }),
+    ("dialing-long", |p| {
+        ring(
+            p,
+            CallState::Dialing {
+                number: "01055500000".into(),
+            },
+        );
+        p.wait(9 * SECOND);
+    }),
+    ("ending", |p| {
+        let since = p.now;
+        ring(
+            p,
+            CallState::Active {
+                number: MINA.into(),
+                since,
+            },
+        );
+        p.wait(75 * SECOND);
+        p.services.slow_to_end = true;
+        p.key(END);
+        p.wait(9 * SECOND);
     }),
     ("ringing", |p| {
         ring(
@@ -383,7 +406,14 @@ fn cost() {
         let cold = time(&mut p).0;
         p.app.invalidate();
         let warm = time(&mut p).0;
-        p.key(DOWN);
+        // Straight to the interface: the test phone draws by itself.
+        for value in [1, 0] {
+            p.app.input(&[InputEvent {
+                kind: 1,
+                code: DOWN,
+                value,
+            }]);
+        }
         let (key, area) = time(&mut p);
         println!("{name:<22}{cold:>10}{warm:>10}{key:>12}{area:>10}");
     }
