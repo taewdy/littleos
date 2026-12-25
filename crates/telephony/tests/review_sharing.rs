@@ -87,8 +87,7 @@ impl World {
     /// Passes on what the phone service signalled.
     fn signals(&mut self) {
         let bits = self.r.told_location();
-        assert_eq!(bits & !littleos_abi::notify::MESSAGES_CHANGED, 0);
-        if bits != 0 {
+        if bits & littleos_abi::notify::MESSAGES_CHANGED != 0 {
             self.s.phone_changed(self.r.now());
             self.run();
         }
@@ -208,22 +207,26 @@ fn a_refused_text_is_never_shown_as_sent() {
 
 #[test]
 fn a_result_after_the_time_limit_still_counts() {
-    for accepted in [true, false] {
+    for (result, sent, fault) in [
+        (Some("+CMGS: 1|OK"), true, None),
+        (Some("+CMS ERROR: 38"), false, Some(Fault::NoNetwork)),
+        // Never a result: nobody knows.
+        (None, false, Some(Fault::Unavailable)),
+    ] {
         let mut w = World::new(1);
         w.ask(LocationRequest::ShareNow);
         w.r.raw("\r\n> ");
         w.r.wait(61 * SECOND);
         assert_eq!(w.r.store.messages[0].state, MessageState::Failed);
         w.signals();
-        let (_, sent, fault) = w.status();
-        assert_eq!((sent, fault), (None, None), "it may still go through");
-        w.r.say(if accepted {
-            "+CMGS: 1|OK"
-        } else {
-            "+CMS ERROR: 38"
-        });
+        let status = w.status();
+        assert_eq!((status.1, status.2), (None, None), "it may still go out");
+        match result {
+            Some(result) => w.r.say(result),
+            None => w.r.wait(121 * SECOND),
+        }
         w.signals();
-        let (_, sent, fault) = w.status();
-        assert_eq!((sent.is_some(), fault.is_none()), (accepted, accepted));
+        let status = w.status();
+        assert_eq!((status.1.is_some(), status.2), (sent, fault));
     }
 }

@@ -93,6 +93,22 @@ enum Asked {
     Stale,
 }
 
+/// `Unavailable` means that it is not known whether a message went out. That
+/// outweighs a certain failure, so that nothing uncertain is called certain.
+fn add_fault(faults: &mut Option<Fault>, fault: Fault) {
+    if faults.is_none() || fault == Fault::Unavailable {
+        *faults = Some(fault);
+    }
+}
+
+/// For a failure before anything was handed over.
+fn certain(fault: Fault, otherwise: Fault) -> Fault {
+    match fault {
+        Fault::Unavailable => otherwise,
+        fault => fault,
+    }
+}
+
 #[derive(Default)]
 struct Round {
     /// Messages without an outcome yet, and whom they are for.
@@ -380,7 +396,13 @@ impl Sharer {
                 match &mut self.round {
                     // Some have it, or may have it. The others go without.
                     Some(round) if share.queued || asked => {
-                        round.fault = share.fault.or(Some(Fault::Unavailable));
+                        round.fault = share.fault;
+                        let cut_short = if asked {
+                            Fault::Unavailable
+                        } else {
+                            Fault::WrongState
+                        };
+                        add_fault(&mut round.fault, cut_short);
                         self.outcome_at = Some(self.now.monotonic);
                     }
                     _ => {
@@ -700,13 +722,19 @@ impl Sharer {
                 self.next_recipient(share);
             }
             (step, reply) => {
-                share.fault = Some(match reply {
+                let fault = match reply {
                     PhoneReply::Fault(fault) => fault,
                     _ => Fault::Unavailable,
-                });
+                };
                 match step {
-                    Step::Send => self.next_recipient(share),
-                    _ => self.share_finished(share),
+                    Step::Send => {
+                        add_fault(&mut share.fault, fault);
+                        self.next_recipient(share);
+                    }
+                    _ => {
+                        share.fault = Some(certain(fault, Fault::NoNetwork));
+                        self.share_finished(share);
+                    }
                 }
             }
         }
@@ -729,11 +757,14 @@ impl Sharer {
                     self.accepted();
                 }
             }
-            // After a restart the phone service does not know it any more, and
-            // it is not claimed that anybody got it.
-            PhoneReply::Outcome { .. } | PhoneReply::Fault(Fault::NotFound) => {
+            PhoneReply::Outcome { .. } => {
                 round.pending.retain(|(i, _)| *i != id);
-                round.fault.get_or_insert(Fault::Unavailable);
+                add_fault(&mut round.fault, Fault::NoNetwork);
+            }
+            // The modem gave no result, or the phone service was restarted.
+            PhoneReply::Fault(Fault::NotFound) => {
+                round.pending.retain(|(i, _)| *i != id);
+                add_fault(&mut round.fault, Fault::Unavailable);
             }
             _ => ids.clear(),
         }
@@ -842,10 +873,11 @@ impl Sharer {
                 return self.next_recipient(share);
             }
             (step, reply) => {
-                share.fault = Some(match reply {
+                let fault = match reply {
                     DataReply::Fault(fault) => fault,
                     _ => Fault::Unavailable,
-                });
+                };
+                add_fault(&mut share.fault, certain(fault, Fault::Storage));
                 match step {
                     Step::Contact => return self.next_recipient(share),
                     _ => return self.share_finished(share),

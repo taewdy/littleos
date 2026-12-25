@@ -723,7 +723,7 @@ fn a_refused_round_is_a_failure_when_it_has_settled() {
     rig.signal();
     let (tried, sent, fault) = rig.status();
     assert_eq!((tried, sent), (Some(WALL), None));
-    assert!(fault.is_some());
+    assert_eq!(fault, Some(Fault::NoNetwork));
     // It tries again by itself, and says nothing bad while that one is going.
     rig.fates = vec![Sending, Sending];
     rig.wait(30 * MINUTE);
@@ -775,6 +775,37 @@ fn a_text_that_only_some_got_is_told_apart_from_one_nobody_got() {
     rig.sms = PhoneReply::Fault(Fault::Full);
     rig.run();
     assert_eq!(rig.status(), (Some(WALL), Some(WALL), Some(Fault::Full)));
+}
+
+#[test]
+fn a_failure_is_called_certain_only_if_it_is() {
+    // Refused for one and unknown for the other, in both orders.
+    for refused in [0, 1] {
+        let mut rig = waiting_round();
+        rig.outcomes[refused] = Failed;
+        rig.signal();
+        rig.outcome_fault = Some(Fault::NotFound);
+        rig.signal();
+        assert_eq!(rig.status().2, Some(Fault::Unavailable));
+    }
+    // Nothing was handed over, whatever could not be reached.
+    let gone = PhoneReply::Fault(Fault::Unavailable);
+    for data in [false, true] {
+        let mut rig = Rig::new(on(Some(WALL - 60)));
+        if data {
+            rig.data_fault = Some(Fault::Unavailable);
+        } else {
+            rig.position = gone.clone();
+        }
+        rig.ask(LocationRequest::ShareNow);
+        let fault = rig.status().2;
+        assert!(fault.is_some() && fault != Some(Fault::Unavailable));
+    }
+    // The phone service may have taken it although it did not answer.
+    let mut rig = Rig::new(on(Some(WALL - 60)));
+    rig.sms = gone;
+    rig.ask(LocationRequest::ShareNow);
+    assert_eq!(rig.status().2, Some(Fault::Unavailable));
 }
 
 #[test]
@@ -868,7 +899,8 @@ fn a_restart_before_the_outcome_claims_nothing() {
     rig.outcome_fault = Some(Fault::NotFound);
     rig.wait(10 * SECOND);
     let (tried, sent, fault) = rig.status();
-    assert!(tried == Some(WALL) && sent.is_none() && fault.is_some());
+    assert_eq!((tried, sent), (Some(WALL), None));
+    assert_eq!(fault, Some(Fault::Unavailable), "it may have gone out");
     rig.outcome_fault = None;
     rig.wait(30 * MINUTE);
     assert_eq!(rig.sent.len(), 4);
@@ -885,7 +917,8 @@ fn a_restart_before_the_outcome_claims_nothing() {
         rig.restart();
         let (tried, accepted, fault) = rig.status();
         assert_eq!(accepted, None);
-        assert!(tried.is_some() && fault.is_some(), "{steps}");
+        assert!(tried.is_some(), "{steps}");
+        assert_eq!(fault, Some(Fault::Unavailable), "{steps}");
         assert_eq!(rig.sent.len(), sent, "{steps}");
         rig.wait(30 * MINUTE);
         assert_eq!(rig.sent.len(), sent + 2, "{steps}");

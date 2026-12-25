@@ -59,8 +59,9 @@ pub(super) struct Messages {
     remembered: VecDeque<Stored>,
     /// The answer owed to the modem.
     owed: Option<Acknowledgement>,
-    /// What became of the latest messages of the location service.
-    outcomes: VecDeque<(Id, MessageState)>,
+    /// What became of the latest messages of the location service. None if nobody
+    /// knows: the modem had it, and gave no result.
+    outcomes: VecDeque<(Id, Option<MessageState>)>,
     /// The one in flight.
     acknowledging: Option<Acknowledgement>,
     /// Counts deliveries and sessions. An answer belongs to the latest delivery
@@ -318,31 +319,29 @@ impl Phone {
         Ok(())
     }
 
-    /// Only for messages of the location service in this run.
+    /// Only for messages of the location service in this run whose fate is known.
     pub(super) fn outcome(&self, id: Id) -> Option<MessageState> {
         let state = self.messages.outcomes.iter().find(|(i, _)| *i == id)?.1;
         // One that was given up may still turn out to be sent.
         let late = self.messages.late.as_ref();
         let is_open = late.is_some_and(|l| l.id == id && l.failed.is_some());
-        Some(if is_open {
-            MessageState::Sending
+        if is_open {
+            Some(MessageState::Sending)
         } else {
             state
-        })
+        }
     }
 
-    fn outcome_changed(&mut self, id: Id) {
-        if self.messages.outcomes.iter().any(|(i, _)| *i == id) {
+    fn set_outcome(&mut self, id: Id, state: Option<MessageState>) {
+        let mut outcomes = self.messages.outcomes.iter_mut();
+        if let Some(outcome) = outcomes.find(|(i, _)| *i == id) {
+            outcome.1 = state;
             self.notify(Program::Location, notify::MESSAGES_CHANGED);
         }
     }
 
     fn set_state(&mut self, id: Id, state: MessageState, report: Option<u32>) {
-        let mut outcomes = self.messages.outcomes.iter_mut();
-        if let Some(outcome) = outcomes.find(|(i, _)| *i == id) {
-            outcome.1 = state;
-            self.outcome_changed(id);
-        }
+        self.set_outcome(id, Some(state));
         let superseded = |t: &Task| matches!(t, Task::SetState(i, _, None) if *i == id);
         self.messages.later.retain(|t| !superseded(t));
         let task = Task::SetState(id, state, report);
@@ -397,6 +396,9 @@ impl Phone {
         if outcome != Outcome::Ok {
             m.outbox.remove(at);
             self.set_state(id, MessageState::Failed, None);
+            if outcome == Outcome::TimedOut {
+                self.set_outcome(id, None);
+            }
             return;
         }
         if outgoing.next == 0 {
@@ -451,7 +453,13 @@ impl Phone {
             let retried = outbox.iter().position(|o| o.id == late.id);
             let elsewhere = retried.is_none() && self.is_handling_retry(late.id);
             if outcome != Outcome::Ok || !last || elsewhere {
-                self.outcome_changed(late.id);
+                let went_out = outcome == Outcome::Ok && last;
+                let state = if went_out {
+                    MessageState::Sent
+                } else {
+                    MessageState::Failed
+                };
+                self.set_outcome(late.id, Some(state));
                 return;
             }
             if let Some(at) = retried {
@@ -468,7 +476,7 @@ impl Phone {
             if late.fail_at.is_some() {
                 self.part_done(late.id, Outcome::TimedOut, &[]);
             } else {
-                self.outcome_changed(late.id);
+                self.set_outcome(late.id, None);
             }
         }
     }
@@ -805,7 +813,7 @@ impl Phone {
                             if outcomes.len() == MAX_OUTCOMES {
                                 outcomes.pop_front();
                             }
-                            outcomes.push_back((id, MessageState::Sending));
+                            outcomes.push_back((id, Some(MessageState::Sending)));
                         }
                         self.enqueue(sender, id, number, &text).map(|()| id)
                     }
