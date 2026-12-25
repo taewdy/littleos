@@ -1,19 +1,22 @@
 //! The phone service: calls, SMS and modem state.
 //!
 //! Drive it like this. After any input, take and carry out every action in
-//! order, then wait until `next_deadline` and call `tick`.
+//! order, then wait until `next_deadline` and call `tick`. Look for new input
+//! between any two actions, so that a slow data service cannot hold up a call.
 //!
 //! - `Action::Data` asks the data service. Give its answer to `data_reply`
 //!   before anything else is sent there; only one is outstanding. If the call
 //!   itself fails, answer `DataReply::Fault(Fault::Unavailable)`.
-//! - `Action::Write` must be written whole and in order. Drop what is left when
-//!   the port disconnects.
+//! - `Action::Write` must be written in order. Report what the port has not
+//!   taken yet with `unsent` before each `tick`. `Action::Discard` drops that,
+//!   as does a disconnection, so no command goes out long after it was meant.
 //! - `Action::Reply` answers the request that was given the same token.
 mod calls;
 mod messages;
 
 use crate::Now;
-use crate::at::{Command, Engine, Event, Outcome, SECOND, fields};
+use crate::at::{Command, DIGITS, Engine, Event, Outcome, SECOND, fields};
+use crate::country;
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -22,7 +25,7 @@ use core::fmt;
 use littleos_abi::manifest::Program;
 use littleos_abi::notify;
 use littleos_proto::{
-    DataReply, DataRequest, Fault, Fix, Network, PhoneReply, PhoneRequest, Registration,
+    DataReply, DataRequest, Fault, Fix, Id, Network, PhoneReply, PhoneRequest, Registration,
 };
 use messages::Messages;
 
@@ -36,14 +39,25 @@ const REFRESH_EVERY: u64 = 60 * SECOND;
 /// Short, because the location service cannot take a `Revoke` while it waits.
 const POSITION_LIMIT: u64 = 3 * SECOND;
 const MAX_POSITIONS: usize = 4;
+/// How long a call waits for an SMS that is being sent, and hanging up for the
+/// answer to `ATD` or `ATA`.
+const GRACE: u64 = SECOND;
 const SMS_ROUTING: &str = "AT+CNMI=2,2,0,1,0";
 
 #[derive(Clone, PartialEq, Eq)]
 pub enum Action {
     Write(Vec<u8>),
+    /// Drop everything written that the port has not taken.
+    Discard,
     Data(DataRequest),
-    Reply { token: u64, reply: PhoneReply },
-    Notify { program: Program, bits: u64 },
+    Reply {
+        token: u64,
+        reply: PhoneReply,
+    },
+    Notify {
+        program: Program,
+        bits: u64,
+    },
 }
 
 /// Names the action only: numbers, texts and positions must not reach a log.
@@ -51,6 +65,7 @@ impl fmt::Debug for Action {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str(match self {
             Action::Write(_) => "Write",
+            Action::Discard => "Discard",
             Action::Data(_) => "Data",
             Action::Reply { .. } => "Reply",
             Action::Notify { .. } => "Notify",
@@ -78,11 +93,12 @@ enum Purpose {
     ListCalls(u32),
     Dial(u32),
     Answer(u32),
-    HangUp,
+    HangUp(u32),
     RejectSecond,
     Tone,
     Acknowledge,
-    SendPart,
+    /// Holds the message.
+    SendPart(Id),
     Position,
 }
 
@@ -90,16 +106,18 @@ enum Purpose {
 enum Step {
     Optional(&'static str),
     Sim,
+    Country,
     /// SMS cannot work without it.
     Sms(&'static str),
     Registration,
     Calls,
 }
 
-const STEPS: [Step; 11] = [
+const STEPS: [Step; 12] = [
     Step::Optional("ATE0"),
     Step::Optional("AT+CMEE=1"),
     Step::Sim,
+    Step::Country,
     Step::Sms("AT+CMGF=0"),
     Step::Sms("AT+CSMS=1"),
     Step::Sms(SMS_ROUTING),
@@ -116,6 +134,12 @@ pub struct Phone {
     engine: Engine,
     session: Session,
     doing: Option<Purpose>,
+    /// Bytes written for the command in flight, and how many of all bytes the
+    /// port has not taken.
+    written: usize,
+    unsent: usize,
+    /// How much of a discarded command the modem may have in its line.
+    leftover: usize,
     unanswered_probes: u32,
     /// False until a probe is answered.
     modem: bool,
@@ -145,6 +169,9 @@ impl Phone {
             engine: Engine::default(),
             session: Session::Down,
             doing: None,
+            written: 0,
+            unsent: 0,
+            leftover: 0,
             unanswered_probes: 0,
             modem: false,
             sim: true,
@@ -169,8 +196,22 @@ impl Phone {
         phone
     }
 
+    /// Everything else goes before a question to the data service, which may be
+    /// slow. What must wait for its answer is not among the actions yet.
     pub fn next_action(&mut self) -> Option<Action> {
-        self.actions.pop_front()
+        let quick = |a: &Action| !matches!(a, Action::Data(_));
+        let at = self.actions.iter().position(quick).unwrap_or(0);
+        self.actions.remove(at)
+    }
+
+    /// How many written bytes the port has not taken yet.
+    pub fn unsent(&mut self, count: usize) {
+        self.unsent = count;
+    }
+
+    /// A call is being set up, active or ending.
+    pub fn in_call(&self) -> bool {
+        !self.calls.is_over()
     }
 
     /// Tells whether the modem port is connected. Call once at the start and on
@@ -194,17 +235,22 @@ impl Phone {
         let mut events = Vec::new();
         for byte in bytes {
             self.engine.feed(*byte, now.monotonic, &mut events);
+            if events.is_empty() {
+                continue;
+            }
+            // One line can cause two events. Nothing may start before the
+            // second is dealt with, or its purpose would be lost.
             for event in events.drain(..) {
                 self.on_event(event);
-                self.settle();
             }
+            self.settle();
         }
     }
 
     pub fn request(&mut self, sender: Program, token: u64, request: PhoneRequest, now: Now) {
         self.now = now;
         let outcome = if request.permits(sender) {
-            self.on_request(token, request)
+            self.on_request(sender, token, request)
         } else {
             Err(Fault::Denied)
         };
@@ -225,12 +271,10 @@ impl Phone {
     pub fn tick(&mut self, now: Now) {
         self.now = now;
         let time = now.monotonic;
-        if self.engine.expire(time)
-            && let Some(purpose) = self.doing.take()
-        {
-            self.on_done(purpose, Outcome::TimedOut, Vec::new());
-            self.probe();
+        if self.engine.is_due(time) {
+            self.give_up();
         }
+        self.tick_overdue();
         while self
             .positions
             .front()
@@ -271,6 +315,8 @@ impl Phone {
             modem,
             self.calls_deadline(),
             self.messages_deadline(),
+            self.engine.overdue(),
+            self.late_deadline(),
         ]
         .into_iter()
         .flatten()
@@ -279,6 +325,7 @@ impl Phone {
 
     fn on_request(
         &mut self,
+        sender: Program,
         token: u64,
         request: PhoneRequest,
     ) -> Result<Option<PhoneReply>, Fault> {
@@ -295,15 +342,17 @@ impl Phone {
             PhoneRequest::DismissEnded => self.dismiss_ended()?,
             PhoneRequest::Tone { digit } => self.tone(digit)?,
             PhoneRequest::SendSms { number, text } => {
-                self.send_sms(token, number, text)?;
+                self.send_sms(sender, token, number, text)?;
                 return Ok(None);
             }
             PhoneRequest::RetrySms { id } => {
                 self.retry_sms(token, id)?;
                 return Ok(None);
             }
-            // Until the queue can be cancelled.
-            PhoneRequest::CancelQueued => return Err(Fault::Unavailable),
+            PhoneRequest::CancelQueued => {
+                let in_flight = self.cancel_queued();
+                return Ok(Some(PhoneReply::Cancelled { in_flight }));
+            }
             PhoneRequest::Position => {
                 if self.session == Session::Down {
                     return Err(Fault::Unavailable);
@@ -336,22 +385,84 @@ impl Phone {
         }
     }
 
+    fn write(&mut self, bytes: Vec<u8>) {
+        self.written = self.written.saturating_add(bytes.len());
+        self.actions.push_back(Action::Write(bytes));
+    }
+
+    /// The command in flight ran out of time.
+    fn give_up(&mut self) {
+        let Some(purpose) = self.doing.take() else {
+            return;
+        };
+        let time = self.now.monotonic;
+        let stalled = self.unsent > 0;
+        let submitted = self.engine.submitted().filter(|_| !stalled);
+        let outcome = self.engine.give_up(time, stalled);
+        if stalled {
+            self.discard();
+        }
+        match (purpose, submitted) {
+            // A call goes first. The answer may still come.
+            (Purpose::SendPart(id), Some(limit)) => {
+                self.await_late_result(id, limit);
+                if limit > time {
+                    return;
+                }
+            }
+            (Purpose::SendPart(id), _) => {
+                self.part_done(id, outcome, &[]);
+                if outcome == Outcome::Cancelled && !stalled {
+                    return;
+                }
+            }
+            _ => self.on_done(purpose, outcome, Vec::new()),
+        }
+        self.probe();
+    }
+
+    /// Takes back what the port did not take. The next probe erases the rest.
+    fn discard(&mut self) {
+        let taken = self.written.saturating_sub(self.unsent);
+        self.leftover = self.leftover.abs_diff(taken);
+        self.unsent = 0;
+        self.actions.push_back(Action::Discard);
+    }
+
+    /// Calls go before SMS.
+    fn make_way(&mut self) {
+        if matches!(self.doing, Some(Purpose::SendPart(_))) && self.in_call() {
+            self.engine.cancel();
+            if self.calls.next_step().is_some() {
+                let limit = self.now.monotonic.saturating_add(GRACE);
+                self.engine.hurry(limit);
+            }
+        }
+    }
+
     /// Starts whatever can start now and reports what changed.
     fn settle(&mut self) {
         self.start_data();
         self.update_network();
+        self.make_way();
         while self.engine.is_idle() {
             let Some((purpose, command)) = self.next_command() else {
                 break;
             };
             let bytes = self.engine.start(command, self.now.monotonic);
             self.doing = Some(purpose);
-            self.actions.push_back(Action::Write(bytes));
+            self.written = 0;
+            self.write(bytes);
         }
         self.update_blocked();
     }
 
+    /// Starts a new session with the modem. An answer owed from this one could
+    /// acknowledge a message that is not stored.
     fn probe(&mut self) {
+        if !matches!(self.session, Session::Probing { .. }) {
+            self.acknowledgements_lost();
+        }
         self.session = Session::Probing {
             next: self.now.monotonic,
         };
@@ -359,7 +470,9 @@ impl Phone {
 
     fn lose_modem(&mut self) {
         self.session = Session::Down;
+        let submitted = self.engine.submitted().is_some() && self.unsent == 0;
         self.engine.reset();
+        (self.unsent, self.leftover) = (0, 0);
         self.modem = false;
         self.unanswered_probes = 0;
         self.sms_ready = false;
@@ -370,9 +483,15 @@ impl Phone {
         while !self.positions.is_empty() {
             self.answer_position(PhoneReply::Fault(Fault::Unavailable));
         }
-        if self.doing.take() == Some(Purpose::SendPart) {
-            self.part_done(Outcome::TimedOut, &[]);
+        if let Some(Purpose::SendPart(id)) = self.doing.take() {
+            let outcome = if submitted {
+                Outcome::TimedOut
+            } else {
+                Outcome::Cancelled
+            };
+            self.part_done(id, outcome, &[]);
         }
+        self.late_result_lost();
         self.calls_lost();
         self.acknowledgements_lost();
     }
@@ -383,10 +502,16 @@ impl Phone {
         match self.session {
             Session::Down => return None,
             Session::Probing { next } => {
-                // The escape abandons a PDU a previous session left half entered.
-                let mut probe = Command::query("\u{1B}AT+CSQ", "+CSQ");
+                if time < next {
+                    return None;
+                }
+                // Backspaces erase what is left of a discarded command. The
+                // escape abandons a PDU that was left half entered.
+                let mut text = "\u{8}".repeat(self.leftover);
+                text.push_str("\u{1B}AT+CSQ");
+                let mut probe = Command::query(text, "+CSQ");
                 probe.limit = PROBE_LIMIT;
-                return (time >= next).then_some((Purpose::Probe, probe));
+                return Some((Purpose::Probe, probe));
             }
             Session::Settling { until } if time < until => return None,
             Session::Settling { .. } => {
@@ -411,6 +536,7 @@ impl Phone {
             let command = match step {
                 Step::Optional(text) | Step::Sms(text) => Command::new(*text),
                 Step::Sim => Command::query("AT+CPIN?", "+CPIN"),
+                Step::Country => Command::query("AT+CIMI", DIGITS),
                 Step::Registration => Command::query("AT+CREG?", "+CREG"),
                 Step::Calls => return Some(self.list_calls()),
             };
@@ -458,7 +584,8 @@ impl Phone {
 
     fn on_event(&mut self, event: Event) {
         match event {
-            Event::Write(bytes) => self.actions.push_back(Action::Write(bytes)),
+            Event::Write(bytes) => self.write(bytes),
+            Event::Late(outcome, lines) => self.late_result(outcome, &lines),
             Event::Done(outcome, lines) => {
                 if let Some(purpose) = self.doing.take() {
                     self.on_done(purpose, outcome, lines);
@@ -493,6 +620,7 @@ impl Phone {
         match purpose {
             Purpose::Probe if ok => {
                 self.modem = true;
+                self.leftover = 0;
                 self.unanswered_probes = 0;
                 self.set_signal(line);
                 self.session = Session::Settling {
@@ -512,6 +640,11 @@ impl Phone {
                 match step {
                     Step::Sim => self.sim = ok && line == "READY",
                     Step::Sms(_) => self.sms_ready &= ok,
+                    Step::Country if ok => {
+                        if let Some(code) = country::calling_code(line) {
+                            self.set_home_country(code);
+                        }
+                    }
                     Step::Registration if ok => self.set_status_from(line),
                     _ => {}
                 }
@@ -531,13 +664,12 @@ impl Phone {
                     self.answer_position(reply.clone());
                 }
             }
-            Purpose::SendPart => self.part_done(outcome, &lines),
-            // Refused only if nothing was waiting, which needs no action.
-            Purpose::Acknowledge => {}
+            Purpose::SendPart(id) => self.part_done(id, outcome, &lines),
+            Purpose::Acknowledge => self.acknowledged(ok),
             Purpose::ListCalls(_)
             | Purpose::Dial(_)
             | Purpose::Answer(_)
-            | Purpose::HangUp
+            | Purpose::HangUp(_)
             | Purpose::RejectSecond
             | Purpose::Tone => self.call_command_done(purpose, outcome, &lines),
         }
@@ -546,6 +678,15 @@ impl Phone {
     fn next_step(&mut self) {
         if let Session::Starting(at) = &mut self.session {
             *at += 1;
+        }
+    }
+
+    /// The calls were listed, for whatever reason.
+    fn calls_listed(&mut self) {
+        if let Session::Starting(at) = self.session
+            && STEPS.get(at) == Some(&Step::Calls)
+        {
+            self.next_step();
         }
     }
 

@@ -41,8 +41,12 @@ fn setup(state: &str) -> Rig {
                 assert_eq!(rig.ask(PhoneRequest::Answer), PhoneReply::Done);
                 rig.expect("ATA");
             }
-            if state == "active" {
+            if matches!(state, "active" | "ending") {
                 rig.say("OK");
+            }
+            if state == "ending" {
+                rig.ask(PhoneRequest::HangUp);
+                rig.expect("AT+CHUP");
             }
         }
     }
@@ -66,26 +70,27 @@ fn name(state: &CallState) -> String {
 #[test]
 #[rustfmt::skip]
 fn every_state_and_event() {
-    let states = ["idle", "waiting", "sent", "accepted", "alerting", "incoming", "answering", "active", "ended"];
+    let states = ["idle", "waiting", "sent", "accepted", "alerting", "incoming", "answering", "active", "ending", "ended"];
     let table = [
-        ("dial",          ["dialing", "!", "!", "!", "!", "!", "!", "!", "dialing"]),
-        ("answer",        ["!", "!", "!", "!", "!", "=", "=", "!", "!"]),
-        ("hang up",       ["!", "Local", "Local", "Local", "Local", "Rejected", "Rejected", "Local", "!"]),
-        ("dismiss",       ["=", "!", "!", "!", "!", "!", "!", "!", "idle"]),
-        ("tone",          ["!", "!", "!", "!", "!", "!", "!", "=", "!"]),
-        ("RING",          ["incoming", "incoming", "=", "=", "=", "=", "=", "=", "incoming"]),
-        ("+CLIP: \"+61491570157\",145", ["incoming", "incoming", "=", "=", "=", "=", "=", "=", "incoming"]),
-        ("+CCWA: \"+61491570157\",145,1", ["incoming", "incoming", "=", "=", "=", "=", "=", "=", "incoming"]),
-        ("NO CARRIER",    ["=", "=", "Failed", "Failed", "Rejected", "Remote", "Remote", "Remote", "="]),
-        ("BUSY",          ["=", "=", "Busy", "Busy", "Busy", "Remote", "Remote", "Remote", "="]),
-        ("NO ANSWER",     ["=", "=", "NoAnswer", "NoAnswer", "NoAnswer", "Remote", "Remote", "Remote", "="]),
-        ("NO DIALTONE",   ["=", "=", "Failed", "Failed", "Failed", "Remote", "incoming", "Remote", "="]),
-        ("OK",            ["=", "=", "dialing", "=", "=", "=", "active", "=", "="]),
-        ("ERROR",         ["=", "=", "Failed", "=", "=", "=", "incoming", "=", "="]),
-        ("+CME ERROR: 30", ["=", "=", "NetworkLost", "=", "=", "=", "incoming", "=", "="]),
-        ("+CREG: 2",      ["=", "=", "=", "=", "=", "=", "=", "=", "="]),
-        ("+CREG: 2|NO CARRIER", ["=", "=", "NetworkLost", "NetworkLost", "NetworkLost", "NetworkLost", "NetworkLost", "NetworkLost", "="]),
-        ("disconnect",    ["=", "NetworkLost", "NetworkLost", "NetworkLost", "NetworkLost", "NetworkLost", "NetworkLost", "NetworkLost", "="]),
+        ("dial",          ["dialing", "!", "!", "!", "!", "!", "!", "!", "!", "dialing"]),
+        ("answer",        ["!", "!", "!", "!", "!", "=", "=", "!", "!", "!"]),
+        ("hang up",       ["!", "Local", "ending", "ending", "ending", "ending", "ending", "ending", "=", "!"]),
+        ("dismiss",       ["=", "!", "!", "!", "!", "!", "!", "!", "!", "idle"]),
+        ("tone",          ["!", "!", "!", "!", "!", "!", "!", "=", "!", "!"]),
+        ("RING",          ["incoming", "=", "=", "=", "=", "=", "=", "=", "=", "incoming"]),
+        ("+CLIP: \"+61491570157\",145", ["incoming", "=", "=", "=", "=", "=", "=", "=", "=", "incoming"]),
+        ("+CCWA: \"+61491570157\",145,1", ["incoming", "=", "=", "=", "=", "=", "=", "=", "=", "incoming"]),
+        ("NO CARRIER",    ["=", "=", "Failed", "Failed", "Rejected", "Remote", "Remote", "Remote", "Local", "="]),
+        ("BUSY",          ["=", "=", "Busy", "Busy", "Busy", "Remote", "Remote", "Remote", "Local", "="]),
+        ("NO ANSWER",     ["=", "=", "NoAnswer", "NoAnswer", "NoAnswer", "Remote", "Remote", "Remote", "Local", "="]),
+        ("NO DIALTONE",   ["=", "=", "Failed", "Failed", "Failed", "Remote", "incoming", "Remote", "Local", "="]),
+        ("OK",            ["=", "=", "dialing", "=", "=", "=", "active", "=", "=", "="]),
+        ("ERROR",         ["=", "=", "Failed", "=", "=", "=", "incoming", "=", "=", "="]),
+        ("+CME ERROR: 30", ["=", "=", "NetworkLost", "=", "=", "=", "incoming", "=", "=", "="]),
+        ("+CREG: 2",      ["=", "=", "=", "=", "=", "=", "=", "=", "=", "="]),
+        ("+CREG: 2|NO CARRIER", ["=", "=", "NetworkLost", "NetworkLost", "NetworkLost", "NetworkLost", "NetworkLost", "NetworkLost", "Local", "="]),
+        // A number that may not have reached the modem is dialled when it is back.
+        ("disconnect",    ["=", "=", "=", "NetworkLost", "NetworkLost", "NetworkLost", "NetworkLost", "NetworkLost", "Local", "="]),
     ];
     for (event, row) in table {
         for (state, expected) in states.into_iter().zip(row) {
@@ -184,7 +189,11 @@ fn an_incoming_call_answered_and_ended_here() {
     rig.time += 3 * SECOND;
     assert_eq!(rig.ask(PhoneRequest::HangUp), PhoneReply::Done);
     rig.wait(0);
-    assert!(rig.written.contains("AT+CHUP\r"));
+    rig.exchange("AT+CHUP", "OK");
+    assert_eq!(name(&rig.call()), "ending");
+    assert!(rig.store.calls.is_empty());
+    rig.exchange("AT+CLCC", "OK");
+    assert_eq!(name(&rig.call()), "Local");
     assert_eq!(rig.store.calls.len(), 1);
     assert_eq!(
         (rig.store.calls[0].kind, rig.store.calls[0].seconds),
@@ -197,8 +206,11 @@ fn rejecting_ignores_rings_until_the_modem_has_released_the_call() {
     let mut rig = setup("incoming");
     rig.ask(PhoneRequest::HangUp);
     rig.say("RING|+CLIP: \"+61491570156\",145");
-    assert_eq!(name(&rig.call()), "Rejected");
+    assert_eq!(name(&rig.call()), "ending");
     rig.exchange("AT+CHUP", "OK");
+    rig.say("RING|+CLIP: \"+61491570156\",145");
+    rig.exchange("AT+CLCC", "OK");
+    assert_eq!(name(&rig.call()), "Rejected");
     assert_eq!(rig.store.calls.len(), 1);
     assert_eq!(rig.store.calls[0].kind, CallKind::Rejected);
     rig.say("RING|+CLIP: \"+61491570157\",145");
@@ -331,10 +343,13 @@ fn hanging_up_while_dialling_releases_the_call_before_the_next() {
     let next = PhoneRequest::Dial {
         number: OTHER.into(),
     };
-    assert_eq!(rig.ask(next), PhoneReply::Done);
+    assert_eq!(rig.ask(next.clone()), PhoneReply::Fault(Fault::WrongState));
     rig.silent();
     rig.say("OK");
     rig.exchange("AT+CHUP", "OK");
+    rig.exchange("AT+CLCC", "OK");
+    assert_eq!(name(&rig.call()), "Local");
+    assert_eq!(rig.ask(next), PhoneReply::Done);
     rig.exchange("ATD+61491570157;", "OK");
     assert_eq!(
         rig.call(),
@@ -353,9 +368,11 @@ fn a_hang_up_without_an_answer_is_repeated() {
     rig.exchange("\u{1B}AT+CSQ", "+CSQ: 25,0|OK");
     rig.wait(SECOND / 5);
     rig.exchange("AT+CHUP", "OK");
-    rig.start_steps();
     rig.exchange("AT+CLCC", "OK");
     assert_eq!(name(&rig.call()), "Local");
+    // The start sequence is complete all the same.
+    rig.start_steps();
+    rig.exchange("AT+CLCC", "OK");
 }
 
 #[test]
@@ -417,11 +434,25 @@ fn a_call_does_not_wait_long_for_an_sms() {
     rig.ask(PhoneRequest::Dial {
         number: "000".into(),
     });
-    rig.wait(5 * SECOND);
-    rig.exchange("\u{1B}AT+CSQ", "+CSQ: 25,0|OK");
-    rig.wait(SECOND / 5);
+    rig.wait(SECOND - 1);
+    rig.silent();
+    rig.wait(1);
     rig.expect("ATD000;");
-    assert_eq!(rig.state(id), MessageState::Failed, "outcome unknown");
+    assert_eq!(rig.state(id), MessageState::Sending, "outcome unknown");
+    // The results may come in either order.
+    let mut other = Rig::ready();
+    let other_id = other.send("hello");
+    other.raw("\r\n> ");
+    other.written.clear();
+    other.dial();
+    other.wait(SECOND);
+    other.exchange("ATD+61491570156;", "OK|+CMGS: 7|OK");
+    assert_eq!(other.state(other_id), MessageState::Sent);
+    assert_eq!(name(&other.call()), "dialing");
+    rig.say("+CMGS: 7|OK|OK");
+    assert_eq!(rig.state(id), MessageState::Sent);
+    rig.wait(SECOND / 2);
+    rig.expect("AT+CLCC");
 }
 
 #[test]

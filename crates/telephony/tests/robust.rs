@@ -7,7 +7,8 @@ use littleos_telephony::Now;
 use littleos_telephony::phone::{Action, Phone};
 use std::collections::VecDeque;
 
-/// Runs a dialogue. Each step is an optional request and what the modem says.
+/// Runs a dialogue. The result is grouped into data requests, replies and
+/// writes: how these interleave depends on when we look. Each step is an optional request and what the modem says.
 /// `cut` splits the modem's bytes in that step, or every byte alone.
 fn run(
     steps: &[(Option<PhoneRequest>, String)],
@@ -32,6 +33,7 @@ fn run(
                 Action::Reply { token, reply } => log.push(format!("R{token}{reply:?}")),
                 // How often a change is signalled may depend on when we look.
                 Action::Notify { .. } => {}
+                Action::Discard => panic!("the port takes everything here"),
             }
         }
     };
@@ -71,6 +73,7 @@ fn run(
             drain(&mut phone, now);
         }
     }
+    log.sort_by_key(|entry| entry.chars().next());
     log
 }
 
@@ -85,7 +88,7 @@ fn dialogues() -> Vec<Vec<(Option<PhoneRequest>, String)>> {
     start.push((
         None,
         lines(
-            "OK|OK|+CPIN: READY|OK|OK|+CSMS: 1,1,1|OK|OK|OK|OK|OK|+CREG: 1,1|OK|OK|+CSQ: 20,0|OK",
+            "OK|OK|+CPIN: READY|OK|001010000000001|OK|OK|+CSMS: 1,1,1|OK|OK|OK|OK|OK|+CREG: 1,1|OK|OK|+CSQ: 20,0|OK",
         ),
     ));
     let with = |steps: Vec<(Option<PhoneRequest>, String)>| [start.clone(), steps].concat();
@@ -114,6 +117,7 @@ fn dialogues() -> Vec<Vec<(Option<PhoneRequest>, String)>> {
             ),
             (None, lines("OK")),
             (Some(PhoneRequest::HangUp), lines("OK")),
+            (None, lines("OK")),
         ]),
         with(vec![
             (
@@ -198,6 +202,9 @@ fn the_dialogues_reach_their_ends() {
 /// Everything written must be one well-formed command, or a PDU after a prompt.
 fn check_written(bytes: &[u8]) {
     let text = std::str::from_utf8(bytes).unwrap();
+    if text == "\u{1B}" {
+        return;
+    }
     if let Some(pdu) = text.strip_suffix('\u{1A}') {
         return assert!(pdu.bytes().all(|b| b.is_ascii_hexdigit()));
     }
@@ -330,6 +337,7 @@ fn random_events_keep_every_promise() {
                         Action::Write(bytes) => {
                             check_written(&bytes);
                         }
+                        Action::Discard => panic!("the port takes everything here"),
                         Action::Data(request) => asked.push_back(request),
                         Action::Reply { token, .. } => {
                             let at = open

@@ -16,6 +16,7 @@ pub struct Store {
     pub messages: Vec<Message>,
     pub calls: Vec<CallRecord>,
     pub last_id: Id,
+    pub country: Option<u16>,
     /// Answers every request with this.
     pub fault: Option<Fault>,
     /// Does the work but loses the answer.
@@ -26,6 +27,9 @@ impl Store {
     pub fn ask(&mut self, request: DataRequest) -> DataReply {
         assert!(request.permits(Program::Phone));
         assert!(request.encode().is_ok(), "over a limit");
+        if check(&request).is_err() {
+            return DataReply::Fault(Fault::Invalid);
+        }
         if let Some(fault) = self.fault {
             return DataReply::Fault(fault);
         }
@@ -80,8 +84,33 @@ impl Store {
                 self.calls.push(call);
                 DataReply::Id(self.last_id)
             }
+            DataRequest::SetHomeCountry { code } => {
+                self.country = Some(code);
+                DataReply::Done
+            }
             other => panic!("unexpected {other:?}"),
         }
+    }
+}
+
+/// What the data service refuses.
+fn check(request: &DataRequest) -> Result<(), Fault> {
+    match request {
+        DataRequest::SaveMessage { message } => {
+            use MessageState::*;
+            if matches!(message.state, ReceivedUnread | ReceivedRead) {
+                check::sender(&message.number)?;
+                check::received_text(&message.text)
+            } else {
+                check::number(&message.number)?;
+                check::text(&message.text)
+            }
+        }
+        DataRequest::SaveCall { call } => check::call(call),
+        DataRequest::SetHomeCountry { code } if !number::is_country_code(*code) => {
+            Err(Fault::Invalid)
+        }
+        _ => Ok(()),
     }
 }
 
@@ -91,6 +120,10 @@ pub struct Rig {
     pub time: u64,
     /// Everything written to the modem and not yet looked at.
     pub written: String,
+    /// How many bytes the port still takes.
+    pub room: usize,
+    /// What it has not taken.
+    pub waiting: Vec<u8>,
     pub replies: Vec<(u64, PhoneReply)>,
     pub notes: Vec<(Program, u64)>,
     token: u64,
@@ -106,6 +139,8 @@ impl Rig {
             store,
             time: 0,
             written: String::new(),
+            room: usize::MAX,
+            waiting: vec![],
             replies: vec![],
             notes: vec![],
             token: 0,
@@ -141,7 +176,14 @@ impl Rig {
     pub fn run(&mut self) {
         while let Some(action) = self.phone.next_action() {
             match action {
-                Action::Write(bytes) => self.written += &String::from_utf8(bytes).unwrap(),
+                Action::Write(bytes) => {
+                    self.waiting.extend(bytes);
+                    self.port_takes();
+                }
+                Action::Discard => {
+                    assert!(!self.waiting.is_empty());
+                    self.waiting.clear();
+                }
                 Action::Data(request) => {
                     let reply = self.store.ask(request);
                     self.phone.data_reply(reply, self.now());
@@ -152,7 +194,21 @@ impl Rig {
         }
     }
 
+    fn port_takes(&mut self) {
+        let count = self.waiting.len().min(self.room);
+        self.room -= count;
+        let taken = self.waiting.drain(..count).collect();
+        self.written += &String::from_utf8(taken).unwrap();
+    }
+
+    /// The port takes this many bytes more.
+    pub fn make_room(&mut self, room: usize) {
+        self.room = room;
+        self.port_takes();
+    }
+
     pub fn link(&mut self, up: bool) {
+        self.waiting.clear();
         self.phone.link(up, self.now());
         self.run();
     }
@@ -192,6 +248,7 @@ impl Rig {
         while let Some(at) = self.phone.next_deadline().filter(|at| *at <= end) {
             assert!(at >= self.time, "deadline in the past");
             self.time = at;
+            self.phone.unsent(self.waiting.len());
             self.phone.tick(self.now());
             self.run();
             assert!(
@@ -204,12 +261,30 @@ impl Rig {
 
     #[track_caller]
     pub fn start(&mut self) {
+        self.start_until_sms();
+        self.exchange("AT+CSQ", "+CSQ: 25,0|OK");
+        self.silent();
+    }
+
+    /// Answers a query or setting that repeats regularly.
+    pub fn answer_routine(&mut self) {
+        let answer = match self.written.as_str() {
+            "AT+CSQ\r" => "+CSQ: 25,0|OK",
+            "AT+CREG?\r" => "+CREG: 1,1|OK",
+            "AT+CNMI=2,2,0,1,0\r" => "OK",
+            _ => return,
+        };
+        self.written.clear();
+        self.say(answer);
+    }
+
+    /// As `start`, but with an SMS to send that comes next.
+    #[track_caller]
+    pub fn start_until_sms(&mut self) {
         self.exchange("\u{1B}AT+CSQ", "+CSQ: 25,0|OK");
         self.wait(SECOND / 5);
         self.start_steps();
         self.exchange("AT+CLCC", "OK");
-        self.exchange("AT+CSQ", "+CSQ: 25,0|OK");
-        self.silent();
     }
 
     #[track_caller]
@@ -217,6 +292,7 @@ impl Rig {
         self.exchange("ATE0", "OK");
         self.exchange("AT+CMEE=1", "OK");
         self.exchange("AT+CPIN?", "+CPIN: READY|OK");
+        self.exchange("AT+CIMI", "001010000000001|OK");
         self.exchange("AT+CMGF=0", "OK");
         self.exchange("AT+CSMS=1", "+CSMS: 1,1,0|OK");
         self.exchange("AT+CNMI=2,2,0,1,0", "OK");

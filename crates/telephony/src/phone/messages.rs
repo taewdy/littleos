@@ -12,7 +12,7 @@ use littleos_abi::manifest::Program;
 use littleos_abi::notify;
 use littleos_proto::{
     CallRecord, DataReply, DataRequest, Fault, Id, MAX_PAGE, Message, MessageState, PhoneReply,
-    Time, check,
+    Time, check, number,
 };
 
 /// How long a message waits for a network before it fails.
@@ -43,16 +43,39 @@ pub(super) struct Messages {
     /// Since when nothing can be sent.
     blocked_since: Option<u64>,
     tracked: VecDeque<Tracked>,
+    late: Option<Late>,
+    /// Of the SIM. For comparing numbers.
+    home: Option<u16>,
 
     inbox: Inbox,
     waiting: VecDeque<Arrived>,
     storing: Option<Storing>,
-    /// PDUs stored lately, in case one is delivered again.
+    /// PDUs that were stored and may be delivered again. A whole message is
+    /// removed when the modem confirms its acknowledgement.
     remembered: VecDeque<String>,
-    /// Positive or negative answers owed to the modem.
-    owed: VecDeque<bool>,
-    /// Counts connections. An answer is only valid on the one it arrived on.
-    connection: u32,
+    /// The answer owed to the modem.
+    owed: Option<Acknowledgement>,
+    /// The PDU whose acknowledgement is in flight.
+    acknowledging: Option<String>,
+    /// Counts deliveries and sessions. An answer belongs to the latest delivery
+    /// only: the modem starts no other before one is settled.
+    delivery: u32,
+}
+
+struct Acknowledgement {
+    positive: bool,
+    /// What to forget once this is confirmed.
+    pdu: Option<String>,
+}
+
+/// A part that was submitted and has no result yet, although the modem was
+/// needed for something else or the time was up.
+struct Late {
+    id: Id,
+    /// When the message counts as failed.
+    fail_at: Option<u64>,
+    /// The failed message, in case the result comes after all.
+    failed: Option<Outgoing>,
 }
 
 #[derive(Clone)]
@@ -62,9 +85,11 @@ enum Task {
     MarkInterrupted(Id),
     SaveOutgoing {
         token: u64,
+        sender: Program,
         number: String,
         text: String,
         time: Time,
+        cancelled: bool,
     },
     MarkRetried {
         token: u64,
@@ -79,10 +104,14 @@ enum Task {
     /// Writes the next changed record of `storing`.
     SaveIncoming(Message),
     SaveCall(CallRecord),
+    SetHomeCountry(u16),
 }
 
 struct Outgoing {
     id: Id,
+    sender: Program,
+    /// No further part may go out.
+    cancelled: bool,
     number: String,
     parts: Vec<Submit>,
     next: usize,
@@ -100,14 +129,17 @@ struct Tracked {
 struct Arrived {
     pdu: String,
     length: usize,
-    connection: u32,
+    delivery: u32,
 }
 
 struct Storing {
+    /// Part of a longer message. Another one would have another reference, so
+    /// the same part again is always a repetition.
+    is_part: bool,
     entry: Entry,
     index: usize,
     pdu: String,
-    connection: u32,
+    delivery: u32,
 }
 
 impl Phone {
@@ -124,10 +156,18 @@ impl Phone {
         self.messages.tasks.push_back(Task::SaveCall(call));
     }
 
+    pub(super) fn set_home_country(&mut self, code: u16) {
+        if self.messages.home != Some(code) {
+            self.messages.home = Some(code);
+            self.messages.tasks.push_back(Task::SetHomeCountry(code));
+        }
+    }
+
     // Sending
 
     pub(super) fn send_sms(
         &mut self,
+        sender: Program,
         token: u64,
         number: String,
         text: String,
@@ -137,11 +177,61 @@ impl Phone {
         self.outbox_room()?;
         self.messages.tasks.push_back(Task::SaveOutgoing {
             token,
+            sender,
             number,
             text,
             time: self.now.wall,
+            cancelled: false,
         });
         Ok(())
+    }
+
+    /// Cancels what the location service queued, and returns how many messages
+    /// can no longer be stopped. All others fail and are not sent again unless
+    /// the person asks.
+    pub(super) fn cancel_queued(&mut self) -> u32 {
+        const SENDER: Program = Program::Location;
+        let mut kept = VecDeque::new();
+        for mut task in core::mem::take(&mut self.messages.tasks) {
+            match &mut task {
+                Task::SaveOutgoing { sender, token, .. } if *sender == SENDER => {
+                    self.reply(*token, PhoneReply::Fault(Fault::WrongState));
+                }
+                _ => kept.push_back(task),
+            }
+        }
+        self.messages.tasks = kept;
+        if let Some(Task::SaveOutgoing {
+            sender, cancelled, ..
+        }) = &mut self.messages.asked
+        {
+            *cancelled = *sender == SENDER;
+        }
+        let mut in_flight = 0;
+        let mut kept = VecDeque::new();
+        for mut outgoing in core::mem::take(&mut self.messages.outbox) {
+            if outgoing.sender != SENDER {
+                kept.push_back(outgoing);
+                continue;
+            }
+            let running = self.doing == Some(Purpose::SendPart(outgoing.id));
+            let submitted = self.is_running(outgoing.id) && !(running && self.engine.cancel());
+            in_flight += u32::from(submitted || outgoing.next > 0);
+            if running || submitted {
+                outgoing.cancelled = true;
+                kept.push_back(outgoing);
+            } else {
+                self.set_state(outgoing.id, MessageState::Failed, None);
+            }
+        }
+        self.messages.outbox = kept;
+        in_flight
+    }
+
+    /// The modem has a part of it without a result.
+    fn is_running(&self, id: Id) -> bool {
+        self.doing == Some(Purpose::SendPart(id))
+            || self.messages.late.as_ref().is_some_and(|l| l.id == id)
     }
 
     pub(super) fn retry_sms(&mut self, token: u64, id: Id) -> Result<(), Fault> {
@@ -169,6 +259,15 @@ impl Phone {
         }
     }
 
+    /// The person asked to send it again, but it is not in the outbox yet.
+    fn is_handling_retry(&self, id: Id) -> bool {
+        let m = &self.messages;
+        m.tasks.iter().chain(&m.asked).any(|t| {
+            matches!(t, Task::MarkRetried { id: i, .. }
+                | Task::FindRetried { id: i, .. } if *i == id)
+        })
+    }
+
     /// The message is being sent, or a change to its state is still to be stored.
     fn is_handling(&self, id: Id) -> bool {
         let m = &self.messages;
@@ -179,12 +278,20 @@ impl Phone {
             })
     }
 
-    fn enqueue(&mut self, id: Id, number: String, text: &str) -> Result<(), Fault> {
+    fn enqueue(
+        &mut self,
+        sender: Program,
+        id: Id,
+        number: String,
+        text: &str,
+    ) -> Result<(), Fault> {
         // The ID ties the parts together, so a retry can complete a message the
         // other phone has in part.
         let parts = pdu::submit(&number, text, id as u8)?;
         self.messages.outbox.push_back(Outgoing {
             id,
+            sender,
+            cancelled: false,
             number,
             parts,
             next: 0,
@@ -201,13 +308,28 @@ impl Phone {
     }
 
     pub(super) fn next_acknowledgement(&mut self) -> Option<(Purpose, Command)> {
-        let positive = self.messages.owed.pop_front()?;
-        let text = if positive { "AT+CNMA=1" } else { "AT+CNMA=2" };
+        let owed = self.messages.owed.take()?;
+        self.messages.acknowledging = owed.pdu;
+        let text = if owed.positive {
+            "AT+CNMA=1"
+        } else {
+            "AT+CNMA=2"
+        };
         Some((Purpose::Acknowledge, Command::new(text)))
     }
 
+    /// If the modem confirms it, an identical message is another message.
+    pub(super) fn acknowledged(&mut self, confirmed: bool) {
+        if let Some(pdu) = self.messages.acknowledging.take()
+            && confirmed
+        {
+            self.messages.remembered.retain(|p| *p != pdu);
+        }
+    }
+
     pub(super) fn next_message_command(&mut self) -> Option<(Purpose, Command)> {
-        if self.is_sms_blocked() || self.calls.is_urgent() {
+        // The result of an earlier part could be taken for that of this one.
+        if self.is_sms_blocked() || self.in_call() || self.engine.overdue().is_some() {
             return None;
         }
         let outgoing = self.messages.outbox.front()?;
@@ -216,19 +338,22 @@ impl Phone {
             payload: Some(part.hex.clone()),
             ..Command::query(format!("AT+CMGS={}", part.length), "+CMGS")
         };
-        Some((Purpose::SendPart, command))
+        Some((Purpose::SendPart(outgoing.id), command))
     }
 
-    /// After a time-out the part may or may not have gone out. It is never sent
+    /// Without a result the part may or may not have gone out. It is never sent
     /// again without the person asking.
-    pub(super) fn part_done(&mut self, outcome: Outcome, lines: &[String]) {
+    pub(super) fn part_done(&mut self, id: Id, outcome: Outcome, lines: &[String]) {
         let m = &mut self.messages;
-        let Some(outgoing) = m.outbox.front_mut() else {
+        let Some(at) = m.outbox.iter().position(|o| o.id == id) else {
             return;
         };
-        let id = outgoing.id;
+        let outgoing = &mut m.outbox[at];
+        if outcome == Outcome::Cancelled && !outgoing.cancelled {
+            return;
+        }
         if outcome != Outcome::Ok {
-            m.outbox.pop_front();
+            m.outbox.remove(at);
             self.set_state(id, MessageState::Failed, None);
             return;
         }
@@ -252,11 +377,71 @@ impl Phone {
         }
         outgoing.next += 1;
         if outgoing.next == outgoing.parts.len() {
-            m.outbox.pop_front();
+            m.outbox.remove(at);
             self.set_state(id, MessageState::Sent, None);
             if self.is_delivered(id) {
                 self.set_state(id, MessageState::Delivered, None);
             }
+        } else if outgoing.cancelled {
+            m.outbox.remove(at);
+            self.set_state(id, MessageState::Failed, None);
+        }
+    }
+
+    /// The part was given up. It fails at `limit`.
+    pub(super) fn await_late_result(&mut self, id: Id, limit: u64) {
+        self.messages.late = Some(Late {
+            id,
+            fail_at: Some(limit),
+            failed: None,
+        });
+    }
+
+    pub(super) fn late_result(&mut self, outcome: Outcome, lines: &[String]) {
+        let Some(late) = self.messages.late.take() else {
+            return;
+        };
+        if let Some(failed) = late.failed {
+            // Shown as failed meanwhile. If it was the last part, the message
+            // went out after all, and a retry that has not started is needless.
+            let last = failed.next + 1 == failed.parts.len();
+            let outbox = &mut self.messages.outbox;
+            let retried = outbox.iter().position(|o| o.id == late.id);
+            let elsewhere = retried.is_none() && self.is_handling_retry(late.id);
+            if outcome != Outcome::Ok || !last || elsewhere {
+                return;
+            }
+            if let Some(at) = retried {
+                self.messages.outbox.remove(at);
+            }
+            self.messages.outbox.push_front(failed);
+        }
+        self.part_done(late.id, outcome, lines);
+    }
+
+    /// The connection is gone, and any late result with it.
+    pub(super) fn late_result_lost(&mut self) {
+        if let Some(late) = self.messages.late.take()
+            && late.fail_at.is_some()
+        {
+            self.part_done(late.id, Outcome::TimedOut, &[]);
+        }
+    }
+
+    pub(super) fn tick_overdue(&mut self) {
+        let time = self.now.monotonic;
+        if let Some(late) = &mut self.messages.late
+            && late.fail_at.take_if(|at| time >= *at).is_some()
+        {
+            let id = late.id;
+            let outbox = &mut self.messages.outbox;
+            if let Some(at) = outbox.iter().position(|o| o.id == id) {
+                late.failed = outbox.remove(at);
+                self.set_state(id, MessageState::Failed, None);
+            }
+        }
+        if self.engine.expire_overdue(time) {
+            self.late_result_lost();
         }
     }
 
@@ -271,13 +456,20 @@ impl Phone {
 
     fn outbox_limit(&self) -> Option<u64> {
         let blocked = self.messages.blocked_since?;
-        let oldest = self.messages.outbox.front()?.queued_at;
+        let oldest = self.messages.outbox.get(self.oldest_waiting()?)?.queued_at;
         Some(blocked.max(oldest).saturating_add(NETWORK_WAIT))
+    }
+
+    /// Only the result can end a message the modem is working on.
+    fn oldest_waiting(&self) -> Option<usize> {
+        let outbox = &self.messages.outbox;
+        outbox.iter().position(|o| !self.is_running(o.id))
     }
 
     // Receiving
 
     pub(super) fn received(&mut self, pdu: &str, length: usize) {
+        self.acknowledgements_lost();
         let m = &mut self.messages;
         // The modem sends one at a time. Any excess is not acknowledged and
         // so comes again.
@@ -285,20 +477,20 @@ impl Phone {
             m.waiting.push_back(Arrived {
                 pdu: pdu.into(),
                 length,
-                connection: m.connection,
+                delivery: m.delivery,
             });
         }
     }
 
-    fn acknowledge(&mut self, positive: bool, connection: u32) {
-        if connection == self.messages.connection && self.session != Session::Down {
-            self.messages.owed.push_back(positive);
+    fn acknowledge(&mut self, positive: bool, delivery: u32, pdu: Option<String>) {
+        if delivery == self.messages.delivery && self.session != Session::Down {
+            self.messages.owed = Some(Acknowledgement { positive, pdu });
         }
     }
 
     pub(super) fn acknowledgements_lost(&mut self) {
-        self.messages.owed.clear();
-        self.messages.connection = self.messages.connection.wrapping_add(1);
+        self.messages.owed = None;
+        self.messages.delivery = self.messages.delivery.wrapping_add(1);
     }
 
     fn take_arrived(&mut self) {
@@ -309,26 +501,28 @@ impl Phone {
             let Arrived {
                 pdu,
                 length,
-                connection,
+                delivery,
             } = arrived;
             match pdu::decode(&pdu, length) {
-                None => self.acknowledge(false, connection),
-                Some(Incoming::Report(report)) => self.report(report, connection),
+                None => self.acknowledge(false, delivery, None),
+                Some(Incoming::Report(report)) => self.report(report, delivery),
                 Some(Incoming::Deliver(deliver)) => {
+                    let is_part = deliver.concat.is_some();
                     if self.messages.remembered.contains(&pdu) {
-                        self.acknowledge(true, connection);
+                        self.acknowledge(true, delivery, (!is_part).then_some(pdu));
                         continue;
                     }
                     let time = self.arrival_time(deliver.time);
                     let now = self.now.monotonic;
                     match self.messages.inbox.offer(deliver, time, now) {
-                        None => self.acknowledge(true, connection),
+                        None => self.acknowledge(true, delivery, None),
                         Some((entry, index)) => {
                             self.messages.storing = Some(Storing {
+                                is_part,
                                 entry,
                                 index,
                                 pdu,
-                                connection,
+                                delivery,
                             });
                             self.store_next();
                         }
@@ -376,9 +570,10 @@ impl Phone {
             if m.remembered.len() == MAX_REMEMBERED {
                 m.remembered.pop_front();
             }
-            m.remembered.push_back(done.pdu);
+            m.remembered.push_back(done.pdu.clone());
             m.inbox.stored(done.entry);
-            self.acknowledge(true, done.connection);
+            let forget = (!done.is_part).then_some(done.pdu);
+            self.acknowledge(true, done.delivery, forget);
             self.messages_changed();
         }
     }
@@ -421,7 +616,8 @@ impl Phone {
         self.routing_at = Some(self.now.monotonic.saturating_add(REDELIVER_AFTER));
     }
 
-    fn report(&mut self, report: pdu::Report, connection: u32) {
+    fn report(&mut self, report: pdu::Report, delivery: u32) {
+        let home = self.messages.home;
         // References wrap at 256, so the newest message with this one is meant.
         let found = self.messages.tracked.iter_mut().rev().find_map(|t| {
             let part = t
@@ -429,10 +625,10 @@ impl Phone {
                 .iter_mut()
                 .rev()
                 .find(|(r, _)| *r == report.reference)?;
-            same_number(&t.number, &report.recipient).then_some((t.id, part))
+            number::same(&t.number, &report.recipient, home).then_some((t.id, part))
         });
         let Some((id, part)) = found else {
-            return self.acknowledge(true, connection);
+            return self.acknowledge(true, delivery, None);
         };
         let state = match report.outcome {
             pdu::Outcome::Pending => None,
@@ -445,8 +641,8 @@ impl Phone {
         // While parts are still going out, only the whole result counts.
         let sending = self.messages.outbox.iter().any(|o| o.id == id);
         match state {
-            Some(state) if !sending => self.set_state(id, state, Some(connection)),
-            _ => self.acknowledge(true, connection),
+            Some(state) if !sending => self.set_state(id, state, Some(delivery)),
+            _ => self.acknowledge(true, delivery, None),
         }
     }
 
@@ -484,6 +680,7 @@ impl Phone {
             },
             Task::SaveIncoming(message) => DataRequest::SaveMessage { message },
             Task::SaveCall(call) => DataRequest::SaveCall { call },
+            Task::SetHomeCountry(code) => DataRequest::SetHomeCountry { code },
         };
         self.messages.asked = Some(task);
         self.actions.push_back(super::Action::Data(request));
@@ -515,12 +712,18 @@ impl Phone {
             },
             Task::SaveOutgoing {
                 token,
+                sender,
                 number,
                 text,
+                cancelled,
                 ..
             } => {
                 let outcome = match reply {
-                    DataReply::Id(id) => self.enqueue(id, number, &text).map(|()| id),
+                    DataReply::Id(id) if cancelled => {
+                        self.set_state(id, MessageState::Failed, None);
+                        Err(Fault::WrongState)
+                    }
+                    DataReply::Id(id) => self.enqueue(sender, id, number, &text).map(|()| id),
                     DataReply::Fault(fault) => {
                         // It may have been stored although the answer was lost.
                         self.recover_later();
@@ -547,7 +750,7 @@ impl Phone {
                     DataReply::Messages { total, items } => {
                         let hidden = total as usize > items.len();
                         match items.into_iter().find(|m| m.id == id) {
-                            Some(m) => self.enqueue(id, m.number, &m.text),
+                            Some(m) => self.enqueue(Program::Ui, id, m.number, &m.text),
                             None if hidden => Err(Fault::Full),
                             None => Err(Fault::NotFound),
                         }
@@ -562,8 +765,8 @@ impl Phone {
             }
             Task::SetState(_, _, report) => {
                 if !transient {
-                    if let Some(connection) = report {
-                        self.acknowledge(true, connection);
+                    if let Some(delivery) = report {
+                        self.acknowledge(true, delivery, None);
                     }
                     self.messages_changed();
                 } else if report.is_some() {
@@ -574,6 +777,8 @@ impl Phone {
                 }
             }
             Task::SaveIncoming(message) => self.incoming_saved(message, reply),
+            Task::SetHomeCountry(_) if transient => self.do_later(task),
+            Task::SetHomeCountry(_) => {}
             Task::SaveCall(_) => {
                 if transient {
                     self.do_later(task);
@@ -646,7 +851,8 @@ impl Phone {
         let time = self.now.monotonic;
         self.messages.inbox.expire(time);
         while self.outbox_limit().is_some_and(|at| time >= at) {
-            if let Some(outgoing) = self.messages.outbox.pop_front() {
+            let expired = self.oldest_waiting();
+            if let Some(outgoing) = expired.and_then(|at| self.messages.outbox.remove(at)) {
                 self.set_state(outgoing.id, MessageState::Failed, None);
             }
         }
@@ -669,6 +875,10 @@ impl Phone {
         }
     }
 
+    pub(super) fn late_deadline(&self) -> Option<u64> {
+        self.messages.late.as_ref()?.fail_at
+    }
+
     pub(super) fn messages_deadline(&self) -> Option<u64> {
         let m = &self.messages;
         [
@@ -681,15 +891,4 @@ impl Phone {
         .flatten()
         .min()
     }
-}
-
-/// Networks may report a national number in international form or the reverse.
-fn same_number(a: &str, b: &str) -> bool {
-    const SIGNIFICANT: usize = 8;
-    let tail = |s: &str| {
-        s.len()
-            .checked_sub(SIGNIFICANT)
-            .and_then(|at| s.get(at..).map(String::from))
-    };
-    a == b || tail(a).is_some() && tail(a) == tail(b)
 }

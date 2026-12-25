@@ -7,6 +7,7 @@
 extern crate alloc;
 
 pub mod at;
+mod country;
 mod date;
 pub mod gsm7;
 mod inbox;

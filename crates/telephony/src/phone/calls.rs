@@ -11,10 +11,8 @@ use littleos_abi::manifest::Program;
 use littleos_abi::notify;
 use littleos_proto::{CallKind, CallRecord, CallState, EndReason, Fault, Time, check};
 
-/// How long a dialled call may wait for the modem to be ready.
-const DIAL_WAIT: u64 = 30 * SECOND;
-/// How long a dialled call waits for an SMS that is being sent.
-const SMS_GRACE: u64 = 5 * SECOND;
+/// Between attempts to end a call that the modem still lists.
+const HANG_UP_AGAIN: u64 = SECOND;
 /// A loss of registration this soon after `NO CARRIER` explains it.
 const LOSS_WINDOW: u64 = 2 * SECOND;
 /// Repeated signs of a second call that could not be rejected are ignored.
@@ -32,8 +30,8 @@ pub(super) struct Calls {
     pub(super) poll_at: Option<u64>,
     /// Consecutive lists without the call.
     absences: u32,
-    /// An `AT+CHUP` is owed or in flight. The modem may still report the old call.
-    releasing: Release,
+    /// What the modem did is unknown: ask for its calls before anything else.
+    check: bool,
     second: Option<Second>,
     ignore_second_until: u64,
     /// An incoming call seen while `ATD` had no answer yet.
@@ -42,12 +40,26 @@ pub(super) struct Calls {
     loss_explains_end_until: u64,
 }
 
-#[derive(Default, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Release {
-    #[default]
-    No,
     Owed,
     Sent,
+    /// The modem answered and is asked whether the call is gone.
+    Checking {
+        refused: bool,
+    },
+    /// The call is still there.
+    Again(u64),
+}
+
+/// What the modem must be told next.
+pub(super) enum Step {
+    List,
+    HangUp,
+    RejectSecond,
+    Dial,
+    Answer,
+    Tone,
 }
 
 struct Second {
@@ -76,6 +88,16 @@ enum Phase {
         since: u64,
         incoming: bool,
     },
+    /// The person ended it. The modem has not confirmed that.
+    Ending {
+        number: String,
+        started: Time,
+        kind: CallKind,
+        /// Set if it was active.
+        since: Option<u64>,
+        reason: EndReason,
+        release: Release,
+    },
     Ended {
         number: String,
         reason: EndReason,
@@ -83,11 +105,13 @@ enum Phase {
     },
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Progress {
-    /// Not sent. Holds when to give up.
-    Waiting(u64),
+    /// Not sent. It waits for the modem until the person cancels.
+    Waiting,
     Sent,
+    /// Sent without an answer.
+    Unsure,
     Accepted,
     Alerting,
 }
@@ -97,6 +121,8 @@ enum Request {
     None,
     Owed,
     Sent,
+    /// Sent without an answer.
+    Unsure,
 }
 
 impl Calls {
@@ -120,6 +146,9 @@ impl Calls {
                 number: number.clone(),
                 since: *since,
             },
+            Phase::Ending { number, .. } => CallState::Ending {
+                number: number.clone(),
+            },
             Phase::Ended {
                 number,
                 reason,
@@ -132,13 +161,45 @@ impl Calls {
         }
     }
 
-    /// A call is being set up, so an SMS must not hold up its commands.
-    pub(super) fn is_urgent(&self) -> bool {
-        matches!(self.phase, Phase::Outgoing { .. } | Phase::Incoming { .. })
+    pub(super) fn is_over(&self) -> bool {
+        matches!(self.phase, Phase::Idle | Phase::Ended { .. })
     }
 
-    fn is_over(&self) -> bool {
-        matches!(self.phase, Phase::Idle | Phase::Ended { .. })
+    pub(super) fn next_step(&self) -> Option<Step> {
+        if let Phase::Ending {
+            release: Release::Owed,
+            ..
+        } = self.phase
+        {
+            return Some(Step::HangUp);
+        }
+        if self.check {
+            return Some(Step::List);
+        }
+        // While our call ends the other may still become ours to offer.
+        let ending = matches!(self.phase, Phase::Ending { .. });
+        if !ending && self.second.as_ref().is_some_and(|s| !s.sent) {
+            return Some(Step::RejectSecond);
+        }
+        match &self.phase {
+            Phase::Outgoing {
+                progress: Progress::Waiting,
+                ..
+            } => Some(Step::Dial),
+            Phase::Incoming {
+                answer: Request::Owed,
+                ..
+            } => Some(Step::Answer),
+            _ => (!self.tones.is_empty()).then_some(Step::Tone),
+        }
+    }
+}
+
+fn answered_kind(incoming: bool) -> CallKind {
+    if incoming {
+        CallKind::Incoming
+    } else {
+        CallKind::Outgoing
     }
 }
 
@@ -164,14 +225,10 @@ impl Phone {
         if !self.calls.is_over() {
             return Err(Fault::WrongState);
         }
-        let time = self.now.monotonic;
-        if self.doing == Some(Purpose::SendPart) {
-            self.engine.hurry(time.saturating_add(SMS_GRACE));
-        }
         self.enter(Phase::Outgoing {
             number,
             started: self.now.wall,
-            progress: Progress::Waiting(time.saturating_add(DIAL_WAIT)),
+            progress: Progress::Waiting,
         });
         Ok(())
     }
@@ -189,20 +246,52 @@ impl Phone {
     }
 
     pub(super) fn hang_up(&mut self) -> Result<(), Fault> {
-        let reason = match &self.calls.phase {
+        let (number, started, kind, since) = match &mut self.calls.phase {
             Phase::Idle | Phase::Ended { .. } => return Err(Fault::WrongState),
-            Phase::Incoming { .. } => EndReason::Rejected,
+            Phase::Ending { release, .. } => {
+                if let Release::Again(_) = release {
+                    *release = Release::Owed;
+                }
+                return Ok(());
+            }
+            // The modem never heard of it.
             Phase::Outgoing {
-                progress: Progress::Waiting(_),
+                progress: Progress::Waiting,
                 ..
             } => {
                 self.end(EndReason::Local);
                 return Ok(());
             }
+            Phase::Outgoing {
+                number, started, ..
+            } => (number, *started, CallKind::Outgoing, None),
+            Phase::Incoming {
+                number, started, ..
+            } => (number, *started, CallKind::Rejected, None),
+            Phase::Active {
+                number,
+                started,
+                since,
+                incoming,
+            } => (number, *started, answered_kind(*incoming), Some(*since)),
+        };
+        let number = core::mem::take(number);
+        let reason = match kind {
+            CallKind::Rejected => EndReason::Rejected,
             _ => EndReason::Local,
         };
-        self.calls.releasing = Release::Owed;
-        self.end(reason);
+        self.enter(Phase::Ending {
+            number,
+            started,
+            kind,
+            since,
+            reason,
+            release: Release::Owed,
+        });
+        if matches!(self.doing, Some(Purpose::Dial(_) | Purpose::Answer(_))) {
+            let limit = self.now.monotonic.saturating_add(super::GRACE);
+            self.engine.hurry(limit);
+        }
         Ok(())
     }
 
@@ -248,43 +337,52 @@ impl Phone {
         calls.current = calls.current.wrapping_add(1);
         calls.poll_at = poll.map(|after| self.now.monotonic.saturating_add(after));
         calls.absences = 0;
+        calls.check = false;
         calls.collision = None;
         calls.tones.clear();
         self.calls_changed();
     }
 
+    fn seconds_since(&self, since: u64) -> u32 {
+        let seconds = self.now.monotonic.saturating_sub(since) / SECOND;
+        u32::try_from(seconds).unwrap_or(u32::MAX)
+    }
+
+    /// A call that the person ended keeps the reason for that.
     fn end(&mut self, reason: EndReason) {
-        let missed = match reason {
-            EndReason::Rejected => CallKind::Rejected,
-            _ => CallKind::Missed,
-        };
-        let (number, started, kind, seconds) = match core::mem::take(&mut self.calls.phase) {
+        let (number, started, kind, since, reason) = match core::mem::take(&mut self.calls.phase) {
             Phase::Outgoing {
                 number, started, ..
-            } => (number, started, CallKind::Outgoing, 0),
+            } => (number, started, CallKind::Outgoing, None, reason),
             Phase::Incoming {
                 number, started, ..
-            } => (number, started, missed, 0),
+            } => (number, started, CallKind::Missed, None, reason),
             Phase::Active {
                 number,
                 started,
                 since,
                 incoming,
-            } => {
-                let seconds = self.now.monotonic.saturating_sub(since) / SECOND;
-                let kind = if incoming {
-                    CallKind::Incoming
-                } else {
-                    CallKind::Outgoing
-                };
-                let seconds = u32::try_from(seconds).unwrap_or(u32::MAX);
-                (number, started, kind, seconds)
-            }
+            } => (
+                number,
+                started,
+                answered_kind(incoming),
+                Some(since),
+                reason,
+            ),
+            Phase::Ending {
+                number,
+                started,
+                kind,
+                since,
+                reason,
+                ..
+            } => (number, started, kind, since, reason),
             over => {
                 self.calls.phase = over;
                 return;
             }
         };
+        let seconds = since.map_or(0, |since| self.seconds_since(since));
         self.log_call(number.clone(), kind, started, seconds);
         self.enter(Phase::Ended {
             number,
@@ -293,7 +391,11 @@ impl Phone {
         });
     }
 
-    fn log_call(&mut self, number: String, kind: CallKind, time: Time, seconds: u32) {
+    fn log_call(&mut self, mut number: String, kind: CallKind, time: Time, seconds: u32) {
+        // Taken over after a restart, it may be unknown whom the person called.
+        if kind == CallKind::Outgoing && check::number(&number).is_err() {
+            number.clear();
+        }
         self.save_call(CallRecord {
             id: 0,
             number,
@@ -308,7 +410,7 @@ impl Phone {
     pub(super) fn ringing(&mut self, caller: Option<&str>) {
         // These still concern a call that is being released.
         let rejecting = self.calls.second.is_some() && self.calls.is_over();
-        if self.calls.releasing != Release::No || rejecting {
+        if rejecting || matches!(self.calls.phase, Phase::Ending { .. }) {
             return;
         }
         let known = clean_sender(caller.unwrap_or(""));
@@ -321,11 +423,6 @@ impl Phone {
             }
             Phase::Idle | Phase::Ended { .. } => self.offer(known),
             Phase::Outgoing { progress, .. } => match progress {
-                // The modem would refuse to dial now.
-                Progress::Waiting(_) => {
-                    self.end(EndReason::Failed);
-                    self.offer(known);
-                }
                 Progress::Sent => {
                     let number = self.calls.collision.get_or_insert_default();
                     if number.is_empty() {
@@ -335,6 +432,7 @@ impl Phone {
                 _ => self.second_call(caller),
             },
             Phase::Active { .. } => self.second_call(caller),
+            Phase::Ending { .. } => {}
         }
     }
 
@@ -352,7 +450,10 @@ impl Phone {
             self.calls.phase,
             Phase::Active { .. }
                 | Phase::Outgoing {
-                    progress: Progress::Accepted | Progress::Alerting,
+                    progress: Progress::Waiting
+                        | Progress::Unsure
+                        | Progress::Accepted
+                        | Progress::Alerting,
                     ..
                 }
         ) {
@@ -379,9 +480,6 @@ impl Phone {
 
     /// `NO CARRIER`, `BUSY` or `NO ANSWER` outside a call command.
     pub(super) fn call_ended(&mut self, outcome: Outcome) {
-        if self.calls.releasing != Release::No {
-            return;
-        }
         if self.calls.second.is_some() {
             // Either call may be meant. The list will tell.
             self.calls.poll_at = Some(self.now.monotonic);
@@ -389,13 +487,15 @@ impl Phone {
         }
         let reason = match &self.calls.phase {
             Phase::Outgoing { progress, .. } => match (progress, outcome) {
-                (Progress::Waiting(_) | Progress::Sent, _) => return,
+                (Progress::Waiting | Progress::Unsure | Progress::Sent, _) => return,
                 (_, Outcome::Busy) => EndReason::Busy,
                 (_, Outcome::NoAnswer) => EndReason::NoAnswer,
                 (Progress::Alerting, Outcome::NoCarrier) => EndReason::Rejected,
                 _ => EndReason::Failed,
             },
             Phase::Incoming { .. } | Phase::Active { .. } => EndReason::Remote,
+            // Confirms it. The person's reason is kept.
+            Phase::Ending { .. } => return self.end(EndReason::Local),
             _ => return,
         };
         self.end_by_network(reason);
@@ -429,10 +529,25 @@ impl Phone {
     }
 
     pub(super) fn calls_lost(&mut self) {
-        self.calls.releasing = Release::No;
         self.log_second();
         self.calls.ignore_second_until = 0;
+        self.calls.collision = None;
+        if let Phase::Outgoing { progress, .. } = &mut self.calls.phase {
+            match progress {
+                Progress::Waiting => return,
+                // The dialling goes on when the modem is back.
+                Progress::Sent | Progress::Unsure => return self.dial_unsure(),
+                _ => {}
+            }
+        }
         self.end(EndReason::NetworkLost);
+    }
+
+    fn dial_unsure(&mut self) {
+        if let Phase::Outgoing { progress, .. } = &mut self.calls.phase {
+            *progress = Progress::Unsure;
+            self.calls.check = true;
+        }
     }
 
     fn log_second(&mut self) {
@@ -442,46 +557,54 @@ impl Phone {
     }
 
     pub(super) fn tick_calls(&mut self) {
-        if let Phase::Outgoing {
-            progress: Progress::Waiting(limit),
-            ..
-        } = self.calls.phase
-            && limit <= self.now.monotonic
+        if let Phase::Ending { release, .. } = &mut self.calls.phase
+            && matches!(release, Release::Again(at) if *at <= self.now.monotonic)
         {
-            self.end(EndReason::Failed);
+            *release = Release::Owed;
         }
     }
 
     pub(super) fn calls_deadline(&self) -> Option<u64> {
         match self.calls.phase {
-            Phase::Outgoing {
-                progress: Progress::Waiting(limit),
+            Phase::Ending {
+                release: Release::Again(at),
                 ..
-            } => Some(limit),
+            } => Some(at),
             _ => None,
         }
     }
 
     pub(super) fn next_call_command(&mut self) -> Option<(Purpose, Command)> {
-        let calls = &mut self.calls;
         let slow = |text: String, seconds: u64| Command {
             limit: seconds * SECOND,
             ..Command::new(text)
         };
-        if calls.releasing == Release::Owed {
-            calls.releasing = Release::Sent;
-            return Some((Purpose::HangUp, slow("AT+CHUP".into(), 10)));
-        }
-        if let Some(second) = &mut calls.second
-            && !second.sent
-        {
-            second.sent = true;
-            return Some((Purpose::RejectSecond, slow("AT+CHLD=0".into(), 10)));
-        }
-        match &mut calls.phase {
-            Phase::Outgoing {
-                number, progress, ..
-            } if matches!(progress, Progress::Waiting(_)) => {
+        let step = self.calls.next_step()?;
+        let calls = &mut self.calls;
+        match (step, &mut calls.phase) {
+            (Step::List, _) => Some(self.list_calls()),
+            (Step::HangUp, Phase::Ending { release, .. }) => {
+                *release = Release::Sent;
+                Some((Purpose::HangUp(calls.current), slow("AT+CHUP".into(), 10)))
+            }
+            (Step::RejectSecond, phase) => {
+                calls.second.as_mut()?.sent = true;
+                // Before our call exists the other one is not a waiting call.
+                let text = match phase {
+                    Phase::Outgoing {
+                        progress: Progress::Waiting,
+                        ..
+                    } => "AT+CHUP",
+                    _ => "AT+CHLD=0",
+                };
+                Some((Purpose::RejectSecond, slow(text.into(), 10)))
+            }
+            (
+                Step::Dial,
+                Phase::Outgoing {
+                    number, progress, ..
+                },
+            ) => {
                 *progress = Progress::Sent;
                 let command = Command {
                     is_call: true,
@@ -489,7 +612,7 @@ impl Phone {
                 };
                 Some((Purpose::Dial(calls.current), command))
             }
-            Phase::Incoming { answer, .. } if *answer == Request::Owed => {
+            (Step::Answer, Phase::Incoming { answer, .. }) => {
                 *answer = Request::Sent;
                 let command = Command {
                     is_call: true,
@@ -521,20 +644,29 @@ impl Phone {
     ) {
         match purpose {
             Purpose::ListCalls(call) => {
-                self.next_step();
+                self.calls_listed();
                 if call == self.calls.current && outcome == Outcome::Ok {
+                    self.calls.check = false;
                     self.compare(lines);
+                } else if call == self.calls.current && matches!(outcome, Outcome::Refused(_)) {
+                    self.calls.check = false;
+                    self.no_list();
                 }
                 self.schedule_poll();
             }
             Purpose::Dial(call) if call == self.calls.current => self.dialled(outcome),
             Purpose::Answer(call) if call == self.calls.current => self.answered(outcome),
-            Purpose::HangUp => {
-                // After a time-out the call may still be up: ask again.
-                self.calls.releasing = match outcome {
-                    Outcome::TimedOut => Release::Owed,
-                    _ => Release::No,
-                };
+            Purpose::HangUp(call) if call == self.calls.current => {
+                if let Phase::Ending { release, .. } = &mut self.calls.phase {
+                    let unknown = matches!(outcome, Outcome::TimedOut | Outcome::Cancelled);
+                    *release = if unknown {
+                        Release::Owed
+                    } else {
+                        let refused = outcome != Outcome::Ok;
+                        Release::Checking { refused }
+                    };
+                    self.calls.check = !unknown;
+                }
             }
             Purpose::RejectSecond => {
                 if outcome != Outcome::Ok {
@@ -561,6 +693,20 @@ impl Phone {
 
     fn dialled(&mut self, outcome: Outcome) {
         let collision = self.calls.collision.take();
+        match outcome {
+            // It never reached the modem, or may not have.
+            Outcome::Cancelled => {
+                if let Phase::Outgoing { progress, .. } = &mut self.calls.phase {
+                    *progress = Progress::Waiting;
+                }
+                if let Some(number) = collision {
+                    self.second_call(Some(&number));
+                }
+                return;
+            }
+            Outcome::TimedOut => return self.dial_unsure(),
+            _ => {}
+        }
         if outcome == Outcome::Ok {
             if let Phase::Outgoing { progress, .. } = &mut self.calls.phase {
                 *progress = Progress::Accepted;
@@ -571,9 +717,6 @@ impl Phone {
             }
             return;
         }
-        if outcome == Outcome::TimedOut {
-            self.calls.releasing = Release::Owed;
-        }
         match outcome {
             _ if collision.is_some() => self.end(EndReason::Failed),
             Outcome::Busy => self.end(EndReason::Busy),
@@ -581,9 +724,7 @@ impl Phone {
             Outcome::Refused(Some(NO_SERVICE)) => self.end(EndReason::NetworkLost),
             _ => self.end_by_network(EndReason::Failed),
         }
-        if let Some(number) = collision
-            && outcome != Outcome::TimedOut
-        {
+        if let Some(number) = collision {
             self.offer(number);
         }
     }
@@ -593,6 +734,11 @@ impl Phone {
             (Outcome::Ok, _) => self.activate(),
             (Outcome::NoCarrier | Outcome::Busy | Outcome::NoAnswer, _) => {
                 self.end_by_network(EndReason::Remote);
+            }
+            (Outcome::Cancelled, Phase::Incoming { answer, .. }) => *answer = Request::Owed,
+            (Outcome::TimedOut, Phase::Incoming { answer, .. }) => {
+                *answer = Request::Unsure;
+                self.calls.check = true;
             }
             // It may still be ringing, so the person can try again.
             (_, Phase::Incoming { answer, .. }) => *answer = Request::None,
@@ -620,14 +766,42 @@ impl Phone {
 
     /// Brings our view in line with the modem's list of calls.
     fn compare(&mut self, lines: &[String]) {
-        if self.calls.releasing != Release::No {
-            return;
-        }
         let listed = lines.iter().filter_map(|l| Listed::parse(l));
         let (waiting, others): (Vec<_>, Vec<_>) = listed.partition(|c| c.status >= 4);
-        let outgoing = match &self.calls.phase {
+        let time = self.now.monotonic;
+        let outgoing = match &mut self.calls.phase {
             Phase::Idle | Phase::Ended { .. } => return self.adopt(waiting, others),
-            Phase::Incoming { .. } => {
+            Phase::Ending {
+                number,
+                kind,
+                since,
+                release,
+                ..
+            } => {
+                let was_incoming = *kind != CallKind::Outgoing;
+                let mut all = waiting.iter().chain(&others);
+                let still_there = all.any(|c| {
+                    c.incoming == was_incoming
+                        && (since.is_none() || c.status < 4)
+                        && (c.number == *number || c.number.is_empty() || number.is_empty())
+                });
+                if still_there {
+                    *release = Release::Again(time.saturating_add(HANG_UP_AGAIN));
+                } else {
+                    self.end(EndReason::Local);
+                    self.adopt(waiting, others);
+                }
+                return;
+            }
+            Phase::Incoming { answer, .. } => {
+                let unsure = *answer == Request::Unsure;
+                if unsure {
+                    *answer = if waiting.is_empty() {
+                        Request::None
+                    } else {
+                        Request::Owed
+                    };
+                }
                 if others.iter().any(|c| c.incoming) {
                     self.activate();
                 } else if let Some(call) = waiting.first() {
@@ -639,14 +813,22 @@ impl Phone {
                 return;
             }
             Phase::Outgoing { progress, .. } => {
-                if !matches!(progress, Progress::Accepted | Progress::Alerting) {
-                    return;
+                match progress {
+                    Progress::Waiting | Progress::Sent => return,
+                    Progress::Unsure if others.iter().any(|c| !c.incoming) => {
+                        *progress = Progress::Accepted;
+                    }
+                    // It did not go out.
+                    Progress::Unsure => *progress = Progress::Waiting,
+                    Progress::Accepted | Progress::Alerting => {}
                 }
                 true
             }
-            Phase::Active { incoming, .. } => !incoming,
+            Phase::Active { incoming, .. } => !*incoming,
         };
+        let waits = |phase: &Phase| matches!(phase, Phase::Outgoing { progress, .. } if *progress == Progress::Waiting);
         match others.iter().find(|c| c.incoming != outgoing) {
+            None if waits(&self.calls.phase) => {}
             None => {
                 let failed = matches!(self.calls.phase, Phase::Outgoing { .. });
                 self.absent(if failed {
@@ -669,6 +851,27 @@ impl Phone {
         }
         if let Some(call) = waiting.first() {
             self.second_call(Some(&call.number));
+        }
+    }
+
+    /// The modem cannot say which calls it has.
+    fn no_list(&mut self) {
+        let time = self.now.monotonic;
+        match &mut self.calls.phase {
+            Phase::Ending {
+                release: Release::Checking { refused: false },
+                ..
+            } => self.end(EndReason::Local),
+            Phase::Ending { release, .. } => {
+                *release = Release::Again(time.saturating_add(HANG_UP_AGAIN));
+            }
+            Phase::Outgoing { progress, .. } if *progress == Progress::Unsure => {
+                *progress = Progress::Waiting;
+            }
+            Phase::Incoming { answer, .. } if *answer == Request::Unsure => {
+                *answer = Request::None;
+            }
+            _ => {}
         }
     }
 
@@ -704,6 +907,7 @@ impl Phone {
                 }
             });
         } else if let Some(call) = waiting.into_iter().next() {
+            self.calls.second.take_if(|s| !s.sent);
             self.offer(call.number);
         }
     }

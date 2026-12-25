@@ -173,7 +173,19 @@ fn every_way_a_send_can_fail() {
                     rig.wait(60 * SECOND);
                     assert!(rig.written.starts_with("\u{1B}AT+CSQ\r"));
                 }
-                "disconnect" => rig.link(false),
+                "disconnect" => {
+                    rig.link(false);
+                    if !after_prompt {
+                        // The modem has none of it, so it can still go out.
+                        assert_eq!(rig.state(id), MessageState::Sending);
+                        rig.link(true);
+                        rig.start_until_sms();
+                        rig.take_part(1);
+                        rig.take_part(2);
+                        assert_eq!(rig.state(id), MessageState::Sent);
+                        continue;
+                    }
+                }
                 refusal => {
                     rig.say(refusal);
                     rig.silent();

@@ -119,6 +119,7 @@ fn a_missing_sim_is_reported_and_noticed_when_ready() {
         rig.exchange("ATE0", "OK");
         rig.exchange("AT+CMEE=1", "OK");
         rig.exchange("AT+CPIN?", answer);
+        rig.exchange("AT+CIMI", "+CME ERROR: 10");
         for sms in ["AT+CMGF=0", "AT+CSMS=1", "AT+CNMI=2,2,0,1,0"] {
             rig.exchange(sms, "+CMS ERROR: 310");
         }
