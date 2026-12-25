@@ -1,0 +1,110 @@
+# Interface (proposed)
+
+Covers UI-001 and APP-001 for the [virtual phone](virtual-phone.md). `crates/ui` holds every screen as one `no_std` state machine; `programs/ui` connects it to the kernel and the services. All evidence here comes from host tests and emulation, not from a handset or from people using it.
+
+## Shape
+
+`App` never blocks and calls nobody. The program around it repeats these steps:
+
+1. `advance(monotonic, unix)` tells it the time.
+2. `input(events)`, `notified(bits)` and `reply(ticket, result)` tell it what happened.
+3. `next_request()` gives requests to carry. Each has a ticket, and its answer goes back through `reply`. `Err(Unreachable)` means the service was gone or too slow.
+4. `render(pixels, stride)` draws only what changed and returns the rectangles. `stride` is in pixels, while `DisplayInfo::stride` is in bytes.
+5. `deadline()` is when to call `advance` next.
+
+A screen is a flat list of drawing steps. Comparing the new list with the last one gives the changed regions, so no screen tracks its own damage.
+
+## Services that fail
+
+- State that is only read (settings, counts, status, lists) is asked for again after 1, 2, 4, 8 and then every 15 seconds. Old lists stay on the screen and say that they may be out of date.
+- Each request says how long to wait: 1.5 seconds for reads, 8 for actions and 12 for stopping location sharing. Actions (dial, send, save, delete, sharing) are never repeated by themselves. If the action may have happened, the message says to check first.
+- A text stays in its field until the phone service has accepted it. Drafts survive calls, locking and leaving the conversation, but not a restart of the interface.
+- Settings cannot be changed until they have been read, because one change saves all of them.
+- Sharing shows as on until the service confirms that it stopped.
+- If the location service is down, the data service is asked whether sharing is on. If neither answers, the status bar says "Sharing unknown".
+
+**Dialling is never blocked by what the phone believes about its network, SIM or modem.** Any valid number is sent to the phone service, and the result is shown. This keeps emergency numbers reachable when that belief is wrong. Tests cover every `Registration` with every signal level.
+
+## Keys
+
+| Key | Does |
+| --- | --- |
+| Arrows | Move the focus; left and right move the cursor in a field |
+| Enter | Select. In a field, go on to the next field or button; in the dialler, call |
+| F1 green | Call the person shown, or answer. Otherwise open Phone |
+| F2 red | End or decline. Otherwise go home; on home, lock |
+| F3, F4 | The two labels at the bottom. F4 is always Back |
+| Esc | Back |
+| Digits on home or Phone | Start dialling |
+| Digits in contacts | Jump to the next name starting with one of the key's letters, in either language |
+| 0 held in a number | `+` |
+
+Held arrows and Backspace repeat after 450 ms. Events with value 2 are ignored, as is a second key-down without a key-up.
+
+Touch does all of the above on screen. An action happens on release, so sliding off cancels it. On-screen typing keys act on the press. Dragging scrolls.
+
+## Text entry
+
+F3 goes round `가나다`, `Abc`, `ABC` and `123` while a text field has the focus. The same twelve keys appear on screen after a touch.
+
+- Korean keypad is Cheonjiin: 1 `ㅣ`, 2 `ㆍ`, 3 `ㅡ`, 4 `ㄱㅋㄲ`, 5 `ㄴㄹ`, 6 `ㄷㅌㄸ`, 7 `ㅂㅍㅃ`, 8 `ㅅㅎㅆ`, 9 `ㅈㅊㅉ`, 0 `ㅇㅁ`.
+- English is multi-tap, with a capital at the start of a sentence or name in `Abc`.
+- In every mode `*` is punctuation and `#` is a space. Waiting one second lets the same key start a new letter; so does the right arrow.
+- Backspace takes back one stroke of the syllable being written, then whole characters.
+- A full keyboard types letters directly: two-set (Dubeolsik) in Korean mode. Its digit row still acts as the keypad, so use `123` for digits. `Abc` also capitalises letters typed this way.
+
+## Locking and calls
+
+The phone sleeps after 60 seconds, or 10 on the lock screen. Any key or touch lights it and does nothing else. "Hold to unlock" and "Hold to dial" each need 600 ms, by touch or Enter. Holding the green key also opens the dialler.
+
+An incoming call takes over any screen and lights the display. Input is ignored for the first 400 ms so that a press meant for the previous screen cannot answer. On a locked phone the on-screen buttons and Enter have to be held, while the green and red keys act at once. During a call the screen goes dark after 30 seconds; the red key still ends the call.
+
+A normal end closes itself after 5 seconds. Failures stay until closed. New messages do not light the screen: there are only the unread and missed counts.
+
+## Screens
+
+Names as returned by `App::describe`, which tests can use together with the wording and position of everything on the screen.
+
+| Name | Contents |
+| --- | --- |
+| `home` | Clock, date, Phone (missed), Messages (unread), Contacts, Settings |
+| `phone` | "Dial a number", then recent calls |
+| `dialler` | Number, matching contact, keys, Call, erase |
+| `messages`, `conversation` | "New message" and conversations; messages with state, field, send button |
+| `pick-contact`, `type-number` | Whom to write to |
+| `contacts`, `person`, `edit-contact` | List; call, message, edit, delete; form |
+| `confirm` | Question with the harmless answer in focus |
+| `settings`, `time-zone` | Language, text size, light or dark, 24-hour clock, UTC offset, sharing |
+| `location`, `recipients` | Explanation, people, interval, start, send now, stop |
+| `dialing`, `ringing`, `incoming`, `active`, `ended`, `call-failed` | Call screens |
+| `lock`, `off` | Clock, counts and the two hold buttons; black |
+
+A sender or caller that `check::number` refuses is shown by its own name, or "Unknown" if empty. It offers no reply, call or saving, and says why.
+
+While sharing is on, "Sharing location" is in the status bar of every lit screen.
+
+## Look
+
+480 x 800, two text sizes (large by default: 31 px body), light and dark. The focus is solid ink with paper text, or a heavy outline around coloured buttons and fields. Colour appears only for calling, ending, deleting and failure. Tests compute at least 7:1 contrast (WCAG 2.2 formula) for all text, check that everything touchable is at least 64 px each way, and check that fixed wording fits in both languages and sizes.
+
+## Font
+
+LittleOS Sans is generated from Pretendard 1.3.9 (commit `5c41199ea0024a9e0b2cb31735265056e5472d76`) under the SIL Open Font License 1.1. `crates/ui/font/convert.py` pins the source checksums and rebuilds the data; `OFL.txt` is the licence. The derived font does not use the reserved name.
+
+Outlines are stored rather than pictures, so every size comes from the same data: regular and semibold with all 11,172 syllables, and light digits for the clock. The total is 3.04 MB of read-only data. Glyphs are filled with integer arithmetic only and kept in a cache of about 768 KiB. A character the font lacks is drawn as an open box.
+
+## Looking at it
+
+```sh
+cargo run --release -p littleos-ui --example shots -- target/shots --sheets
+```
+
+This writes every scene in both languages, themes and text sizes. Use `--cost` for drawing times.
+
+## Known limits
+
+- Service calls are synchronous, so the screen does not react while one is waiting: up to 8 seconds for an action and 12 for stopping sharing if a service hangs. The screen says what it is waiting for first. A service that died answers at once.
+- No sound, vibration, proximity sensor or backlight control exists yet. A cheek can press "End call" while the screen is lit.
+- Hold times, sleep times and sizes are choices made without testing by children or older people.
+- Received text with emoji shows boxes. Right-to-left scripts are not supported.
+- Dates and grouping of numbers cover English and Korean usage and a few mobile number layouts.

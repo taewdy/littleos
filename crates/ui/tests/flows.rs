@@ -1,0 +1,1430 @@
+//! Whole tasks, done through input events only, against stand-in services.
+//! Each is done by keypad alone and by touch alone. Simulation only.
+mod phone;
+
+use littleos_abi::notify;
+use littleos_proto::*;
+use littleos_ui::keys::*;
+use littleos_ui::{Reply, Request};
+use phone::*;
+
+fn lived_in() -> Phone {
+    Phone::new(Services::lived_in())
+}
+
+fn empty() -> Phone {
+    Phone::new(Services::empty())
+}
+
+fn dials(p: &Phone) -> Vec<String> {
+    let dial = |r: &Request| match r {
+        Request::Phone(PhoneRequest::Dial { number }) => Some(number.clone()),
+        _ => None,
+    };
+    p.services.log.iter().filter_map(dial).collect()
+}
+
+fn texts(p: &Phone) -> Vec<(String, String)> {
+    let sms = |r: &Request| match r {
+        Request::Phone(PhoneRequest::SendSms { number, text }) => {
+            Some((number.clone(), text.clone()))
+        }
+        _ => None,
+    };
+    p.services.log.iter().filter_map(sms).collect()
+}
+
+fn incoming(number: &str) -> CallState {
+    CallState::Incoming {
+        number: number.into(),
+    }
+}
+
+fn ring(p: &mut Phone, number: &str) {
+    p.services.set_call(incoming(number));
+    p.wait(SECOND);
+}
+
+fn tap_digits(p: &mut Phone, digits: &str) {
+    for d in digits.chars() {
+        p.tap(d.encode_utf8(&mut [0; 4]));
+    }
+}
+
+const REGISTRATIONS: [Registration; 6] = [
+    Registration::NoModem,
+    Registration::NoSim,
+    Registration::Searching,
+    Registration::Denied,
+    Registration::Home,
+    Registration::Roaming,
+];
+
+// Home
+
+#[test]
+fn home_shows_time_date_and_counts() {
+    let p = lived_in();
+    p.on("home");
+    for text in [
+        "09:41",
+        "Friday, 25 December",
+        "1 missed",
+        "2 unread",
+        "Phone",
+        "Messages",
+        "Contacts",
+        "Settings",
+    ] {
+        p.sees(text);
+    }
+    let quiet = empty();
+    assert!(!quiet.shows("missed") && !quiet.shows("unread"));
+}
+
+#[test]
+fn the_clock_moves_with_the_minute() {
+    let mut p = lived_in();
+    p.wait(30 * SECOND);
+    p.key(DOWN);
+    p.draw();
+    p.wait(28 * SECOND);
+    p.sees("09:41");
+    p.wait(2 * SECOND);
+    p.sees("09:42");
+    let dirty = p.draw();
+    let area: i64 = dirty.iter().map(|r| r.area()).sum();
+    assert!(
+        area < (WIDTH * HEIGHT / 4) as i64,
+        "only the clock changes: {dirty:?}"
+    );
+}
+
+// Calls
+
+#[test]
+fn call_by_keypad_shows_every_state() {
+    let mut p = lived_in();
+    p.type_keys(MINA);
+    p.on("dialler");
+    p.sees("Mina Park");
+    p.key(CALL);
+    assert_eq!(dials(&p), [MINA]);
+    p.on("dialing");
+    p.sees("Calling…");
+    p.services.set_call(CallState::Ringing {
+        number: MINA.into(),
+    });
+    p.wait(SECOND);
+    p.on("ringing");
+    let since = p.now;
+    p.services.set_call(CallState::Active {
+        number: MINA.into(),
+        since,
+    });
+    p.wait(65 * SECOND);
+    // The screen has gone dark by now; a key only lights it.
+    p.on("off");
+    p.key(DOWN);
+    p.on("active");
+    p.sees("1:05");
+    p.type_keys("5#");
+    assert_eq!(
+        p.services
+            .asked(|r| matches!(r, Request::Phone(PhoneRequest::Tone { .. }))),
+        2
+    );
+    p.key(END);
+    p.on("ended");
+    p.sees("Call ended");
+    p.wait(6 * SECOND);
+    p.on("dialler");
+}
+
+#[test]
+fn call_by_touch() {
+    let mut p = lived_in();
+    p.tap("Phone");
+    p.tap("Dial a number");
+    tap_digits(&mut p, "0105550");
+    p.tap("erase");
+    p.tap("0");
+    tap_digits(&mut p, "1234");
+    p.tap("Call");
+    assert_eq!(dials(&p), [MINA]);
+    p.wait(SECOND);
+    let since = p.now;
+    p.services.set_call(CallState::Active {
+        number: MINA.into(),
+        since,
+    });
+    p.wait(SECOND);
+    p.tap("Keypad");
+    p.tap("7");
+    p.tap("Hide keypad");
+    p.tap("End call");
+    p.wait(SECOND);
+    p.on("ended");
+    p.tap("Close");
+    p.on("dialler");
+    assert_eq!(
+        p.services
+            .asked(|r| *r == Request::Phone(PhoneRequest::Tone { digit: b'7' })),
+        1
+    );
+    assert_eq!(
+        p.services
+            .asked(|r| *r == Request::Phone(PhoneRequest::DismissEnded)),
+        1
+    );
+}
+
+/// Emergency calls depend on this: what the phone believes about the network
+/// never stops a valid number from being dialled.
+#[test]
+fn dialling_is_never_blocked_by_network_state() {
+    for registration in REGISTRATIONS {
+        for bars in 0..=4 {
+            for number in ["112", "000", "119", MINA] {
+                let mut p = lived_in();
+                p.services.network = Network { registration, bars };
+                p.app.notified(notify::NETWORK_CHANGED);
+                p.wait(SECOND);
+                p.type_keys(number);
+                p.key(CALL);
+                assert_eq!(dials(&p), [number], "{registration:?} {bars}");
+                p.on("dialing");
+
+                let mut p = lived_in();
+                p.services.network = Network { registration, bars };
+                p.app.notified(notify::NETWORK_CHANGED);
+                p.wait(SECOND);
+                p.tap("Phone");
+                p.tap("Dial a number");
+                tap_digits(&mut p, number);
+                p.tap("Call");
+                assert_eq!(dials(&p), [number], "{registration:?} {bars}");
+            }
+        }
+    }
+}
+
+#[test]
+fn dialling_is_sent_even_when_the_phone_service_seemed_down() {
+    let mut p = lived_in();
+    p.services.down.phone = true;
+    p.app.notified(notify::NETWORK_CHANGED);
+    p.wait(3 * SECOND);
+    p.type_keys("112");
+    p.sees("Phone not ready");
+    p.key(CALL);
+    assert_eq!(dials(&p), ["112"]);
+    p.on("call-failed");
+    p.sees("The phone service isn't answering.");
+    p.services.down.phone = false;
+    p.wait(SECOND);
+    p.focus("Call again", UP);
+    p.key(SELECT);
+    assert_eq!(dials(&p), ["112", "112"]);
+    p.wait(SECOND);
+    p.on("dialing");
+}
+
+#[test]
+fn failures_are_said_plainly() {
+    for (fault, text) in [
+        (Fault::NoNetwork, "There's no network here."),
+        (Fault::Unavailable, "The phone isn't ready yet."),
+        (Fault::WrongState, "Another call is in progress."),
+    ] {
+        let mut p = lived_in();
+        p.services.refuse = Some(fault);
+        p.type_keys("112");
+        p.key(CALL);
+        p.on("call-failed");
+        p.sees(text);
+        p.wait(SECOND);
+        p.key(BACK);
+        p.on("dialler");
+    }
+    for (reason, text) in [
+        (EndReason::Busy, "They're on another call"),
+        (EndReason::NoAnswer, "No answer"),
+        (EndReason::NetworkLost, "The connection was lost"),
+        (EndReason::Failed, "The call didn't go through"),
+        (EndReason::Rejected, "Call declined"),
+    ] {
+        let mut p = lived_in();
+        p.services.set_call(CallState::Ended {
+            number: MINA.into(),
+            reason,
+            seconds: 0,
+        });
+        p.wait(SECOND);
+        p.on("ended");
+        p.sees(text);
+        p.key(SELECT);
+        p.on("home");
+    }
+}
+
+#[test]
+fn an_empty_number_is_not_dialled() {
+    let mut p = lived_in();
+    p.keys(&[SELECT, SELECT, CALL]);
+    p.on("dialler");
+    p.sees("Enter a number to call.");
+    p.keys(&[SELECT]);
+    assert!(dials(&p).is_empty());
+}
+
+#[test]
+fn a_held_zero_writes_plus() {
+    let mut p = lived_in();
+    p.keys(&[SELECT, SELECT]);
+    p.hold(11, SECOND);
+    p.type_keys("8210");
+    p.key(CALL);
+    assert_eq!(dials(&p), ["+8210"]);
+    let mut p = lived_in();
+    p.tap("Phone");
+    p.tap("Dial a number");
+    p.long_touch("0", SECOND);
+    p.tap("4");
+    p.tap("Call");
+    assert_eq!(dials(&p), ["+4"]);
+}
+
+#[test]
+fn incoming_calls_are_answered_and_declined_both_ways() {
+    for (answer, by_key) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut p = lived_in();
+        ring(&mut p, MINA);
+        p.on("incoming");
+        p.sees("Mina Park");
+        match (answer, by_key) {
+            (true, true) => p.key(CALL),
+            (true, false) => p.tap("Answer"),
+            (false, true) => p.key(END),
+            (false, false) => p.tap("Decline"),
+        }
+        p.wait(SECOND);
+        p.on(if answer { "active" } else { "ended" });
+    }
+    let mut p = lived_in();
+    ring(&mut p, MINA);
+    p.key(SELECT);
+    p.on("active");
+}
+
+#[test]
+fn a_press_meant_for_the_screen_before_does_not_answer() {
+    let mut p = lived_in();
+    p.services.set_call(incoming(MINA));
+    p.app.notified(notify::CALLS_CHANGED);
+    p.serve();
+    p.on("incoming");
+    p.keys(&[SELECT, CALL]);
+    p.on("incoming");
+    p.wait(SECOND);
+    p.key(SELECT);
+    p.on("active");
+}
+
+type Journey = (&'static str, fn(&mut Phone));
+
+/// Steps to each screen from home, by keypad.
+fn journeys() -> Vec<Journey> {
+    vec![
+        ("home", |_| {}),
+        ("phone", |p| p.key(SELECT)),
+        ("dialler", |p| p.type_keys("0105")),
+        ("messages", |p| p.keys(&[DOWN, SELECT])),
+        ("conversation", |p| {
+            p.keys(&[DOWN, SELECT, DOWN, DOWN, SELECT]);
+            p.type_keys("44 444");
+        }),
+        ("pick-contact", |p| p.keys(&[DOWN, SELECT, SELECT])),
+        ("type-number", |p| {
+            p.keys(&[DOWN, SELECT, SELECT, SELECT]);
+            p.type_keys("0491");
+        }),
+        ("contacts", |p| p.keys(&[DOWN, DOWN, SELECT, DOWN])),
+        ("person", |p| p.keys(&[DOWN, DOWN, SELECT, DOWN, SELECT])),
+        ("edit-contact", |p| {
+            p.keys(&[DOWN, DOWN, SELECT, SELECT]);
+            p.type_keys("5 5");
+        }),
+        ("confirm", |p| {
+            p.keys(&[DOWN, DOWN, SELECT, DOWN, SELECT]);
+            p.pick("Delete contact");
+        }),
+        ("settings", |p| p.keys(&[UP, DOWN, DOWN, DOWN, SELECT])),
+        ("time-zone", |p| {
+            p.keys(&[DOWN, DOWN, DOWN, SELECT]);
+            p.pick("Time zone");
+        }),
+        ("location", |p| {
+            p.keys(&[DOWN, DOWN, DOWN, SELECT]);
+            p.pick("Location sharing");
+        }),
+        ("recipients", |p| {
+            p.keys(&[DOWN, DOWN, DOWN, SELECT]);
+            p.pick("Location sharing");
+            p.key(SELECT);
+        }),
+        ("lock", |p| p.keys(&[END, UP])),
+        ("off", |p| p.key(END)),
+        ("dialing", |p| {
+            p.type_keys("1");
+            p.key(CALL);
+            p.wait(SECOND);
+        }),
+        ("ringing", |p| {
+            p.services
+                .set_call(CallState::Ringing { number: DAD.into() });
+            p.wait(SECOND);
+        }),
+        ("incoming", |p| ring(p, DAD)),
+        ("active", |p| {
+            let since = p.now;
+            p.services.set_call(CallState::Active {
+                number: DAD.into(),
+                since,
+            });
+            p.wait(SECOND);
+        }),
+        ("ended", |p| {
+            let reason = EndReason::Busy;
+            p.services.set_call(CallState::Ended {
+                number: DAD.into(),
+                reason,
+                seconds: 0,
+            });
+            p.wait(SECOND);
+        }),
+        ("call-failed", |p| {
+            p.services.refuse = Some(Fault::NoNetwork);
+            p.type_keys("1");
+            p.key(CALL);
+            p.services.refuse = None;
+            p.wait(SECOND);
+        }),
+    ]
+}
+
+/// A call takes any screen and gives it back exactly as it was.
+#[test]
+fn a_call_returns_to_the_screen_it_interrupted() {
+    for (name, go) in journeys().into_iter().take(15) {
+        let mut p = lived_in();
+        go(&mut p);
+        p.wait(2 * SECOND);
+        p.on(name);
+        let before = p.see();
+        ring(&mut p, DAD);
+        p.on("incoming");
+        p.keys(&[CALL]);
+        p.wait(SECOND);
+        p.on("active");
+        p.key(END);
+        p.wait(SECOND);
+        p.key(SELECT);
+        p.on(name);
+        let after = p.see();
+        assert_eq!(before.focus, after.focus, "{name}");
+        assert_eq!(before.texts, after.texts, "{name}");
+    }
+}
+
+#[test]
+fn a_restarted_interface_finds_the_call_in_progress() {
+    let mut services = Services::lived_in();
+    services.call = CallState::Active {
+        number: MINA.into(),
+        since: 0,
+    };
+    let p = Phone::new(services);
+    p.on("active");
+    p.sees("Mina Park");
+}
+
+#[test]
+fn a_dead_phone_service_does_not_trap_the_user_in_a_call() {
+    let mut p = lived_in();
+    ring(&mut p, MINA);
+    p.key(CALL);
+    p.on("active");
+    p.services.down.phone = true;
+    p.wait(8 * SECOND);
+    p.on("active");
+    p.sees("The phone service isn't answering.");
+    p.key(BACK);
+    p.on("home");
+    p.services.down.phone = false;
+    p.services.call = CallState::Idle;
+    p.wait(20 * SECOND);
+    p.on("home");
+    assert!(!p.shows("Phone not ready"));
+}
+
+// Lock
+
+#[test]
+fn the_phone_locks_and_only_a_hold_opens_it() {
+    let mut p = lived_in();
+    p.wait(61 * SECOND);
+    p.on("off");
+    p.draw();
+    assert!(p.pixels.iter().all(|px| *px == 0));
+    p.key(SELECT);
+    p.on("lock");
+    p.sees("2 unread");
+    p.key(SELECT);
+    p.tap("Hold to unlock");
+    p.on("lock");
+    p.hold(SELECT, 700 * MS);
+    p.on("home");
+    p.key(END);
+    p.on("off");
+    p.tap_at(200, 200);
+    p.on("lock");
+    p.long_touch("Hold to unlock", 700 * MS);
+    p.on("home");
+    p.key(END);
+    p.key(UP);
+    p.wait(11 * SECOND);
+    p.on("off");
+}
+
+#[test]
+fn the_dialler_is_reachable_from_the_lock_screen() {
+    let mut p = lived_in();
+    p.keys(&[END, UP]);
+    p.hold(CALL, 700 * MS);
+    p.on("dialler");
+    p.type_keys("112");
+    p.key(CALL);
+    assert_eq!(dials(&p), ["112"]);
+
+    let mut p = lived_in();
+    p.keys(&[END, UP, DOWN]);
+    p.hold(SELECT, 700 * MS);
+    p.on("dialler");
+
+    let mut p = lived_in();
+    p.key(END);
+    p.tap_at(100, 300);
+    p.long_touch("Hold to dial", 700 * MS);
+    p.on("dialler");
+    tap_digits(&mut p, "112");
+    p.tap("Call");
+    assert_eq!(dials(&p), ["112"]);
+}
+
+/// Short presses of anything, in any order, as in a pocket.
+#[test]
+fn a_pocket_cannot_unlock_dial_or_answer() {
+    let mut seed = 99u64;
+    let mut random = |n: u64| {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (seed >> 33) % n
+    };
+    let mut p = lived_in();
+    p.key(END);
+    let keys: Vec<u16> = (1..=120).filter(|k| !matches!(*k, CALL | END)).collect();
+    for step in 0..3000 {
+        if step == 1500 {
+            ring(&mut p, MINA);
+        }
+        if random(2) == 0 {
+            let key = keys[random(keys.len() as u64) as usize];
+            p.hold(key, random(500) * MS);
+        } else {
+            let (x, y) = (random(480) as i32, random(800) as i32);
+            p.touch(x, y, true);
+            p.wait(random(500) * MS);
+            p.touch(x, y, false);
+        }
+        assert!(
+            matches!(p.screen(), "off" | "lock" | "incoming"),
+            "{}",
+            p.screen()
+        );
+    }
+    // Green and red are meant to work at once when it rings, even in the dark.
+    assert!(dials(&p).is_empty() && texts(&p).is_empty());
+    p.key(CALL);
+    p.on("active");
+}
+
+#[test]
+fn a_locked_phone_answers_after_a_hold_and_locks_again() {
+    let mut p = lived_in();
+    p.key(END);
+    ring(&mut p, MINA);
+    p.on("incoming");
+    p.tap("Answer");
+    p.key(SELECT);
+    p.on("incoming");
+    p.long_touch("Answer", 700 * MS);
+    p.on("active");
+    p.wait(SECOND);
+    p.key(END);
+    p.wait(6 * SECOND);
+    p.on("lock");
+}
+
+#[test]
+fn an_idle_phone_sleeps() {
+    let mut p = lived_in();
+    p.key(END);
+    let start = p.services.log.len();
+    let mut wakes = 0;
+    let end = p.now + 3600 * SECOND;
+    while let Some(next) = p.app.deadline().filter(|d| *d < end) {
+        p.now = next;
+        p.tick();
+        wakes += 1;
+    }
+    assert!(
+        wakes <= 61,
+        "{wakes} wake-ups in an hour with the screen off"
+    );
+    assert!(p.services.log.len() - start <= 61);
+}
+
+// Messages
+
+#[test]
+fn text_by_keypad_in_english_and_korean() {
+    let mut p = empty();
+    p.keys(&[DOWN, SELECT, SELECT, SELECT]);
+    p.type_keys(MINA);
+    p.key(SELECT);
+    p.key(SELECT);
+    p.on("conversation");
+    p.sees("Nothing here yet.");
+    p.type_keys("4433555 555666");
+    p.key(SELECT);
+    p.key(SELECT);
+    assert_eq!(texts(&p), [(MINA.to_string(), "Hello".to_string())]);
+    p.sees("Hello");
+    p.sees("Sending…");
+    p.services.messages[0].state = MessageState::Sent;
+    p.app.notified(notify::MESSAGES_CHANGED);
+    p.wait(SECOND);
+    p.sees("· Sent");
+    p.services.messages[0].state = MessageState::Delivered;
+    p.app.notified(notify::MESSAGES_CHANGED);
+    p.wait(SECOND);
+    p.sees("· Delivered");
+    // Round to the Korean keypad: Abc, ABC, 123, then Hangul.
+    p.keys(&[LEFT_SOFT, LEFT_SOFT, LEFT_SOFT]);
+    p.sees("가나다");
+    p.type_keys("0125 5221088128211 0223");
+    p.keys(&[SELECT, SELECT]);
+    assert_eq!(texts(&p)[1].1, "안녕하세요");
+}
+
+#[test]
+fn text_by_touch_in_korean() {
+    let mut services = Services::lived_in();
+    services.settings.language = Language::Korean;
+    let mut p = Phone::new(services);
+    p.tap("메시지");
+    p.tap("새 메시지");
+    p.tap("할머니");
+    p.on("conversation");
+    for key in ["ㅇㅁ", "ㅣ", "ㆍ", "ㄴㄹ"] {
+        p.tap(key);
+    }
+    p.wait(2 * SECOND);
+    for key in ["ㄴㄹ", "ㆍ", "ㆍ", "ㅣ", "ㅇㅁ", "␣", ".,?!", "erase"] {
+        // The space key is drawn, not lettered.
+        p.tap(key);
+    }
+    p.tap("보내기");
+    assert_eq!(
+        texts(&p),
+        [("01055507777".to_string(), "안녕 ".to_string())]
+    );
+}
+
+#[test]
+fn a_failed_message_is_retried_both_ways() {
+    for touch in [false, true] {
+        let mut p = lived_in();
+        if touch {
+            p.tap("Messages");
+            p.tap("Mina Park");
+            p.tap("Can Jun come as well?");
+        } else {
+            p.keys(&[DOWN, SELECT, DOWN, DOWN, SELECT, UP, SELECT]);
+        }
+        let retry = Request::Phone(PhoneRequest::RetrySms { id: 5 });
+        assert_eq!(p.services.asked(|r| *r == retry), 1);
+        assert!(!p.shows("Not sent."));
+        assert!(texts(&p).is_empty(), "a retry is not a second message");
+    }
+}
+
+#[test]
+fn a_refused_text_stays_in_the_field() {
+    let mut p = lived_in();
+    p.keys(&[DOWN, SELECT, DOWN, DOWN, SELECT]);
+    p.type_keys("44 444");
+    p.services.refuse = Some(Fault::NoNetwork);
+    p.keys(&[SELECT, SELECT]);
+    p.sees("There's no network here.");
+    p.sees("Your text is still here.");
+    p.sees("Hi");
+    p.services.refuse = None;
+    p.keys(&[SELECT, SELECT]);
+    assert_eq!(texts(&p).len(), 2);
+    assert!(p.services.messages.iter().any(|m| m.text == "Hi"));
+    p.sees("Write a message");
+}
+
+#[test]
+fn a_text_without_an_answer_is_never_repeated() {
+    let mut p = lived_in();
+    p.keys(&[DOWN, SELECT, DOWN, DOWN, SELECT]);
+    p.type_keys("44 444");
+    p.silent = true;
+    p.keys(&[SELECT, SELECT, SELECT, SELECT, SELECT]);
+    p.sees("Sending…");
+    p.wait(11 * SECOND);
+    p.sees("Check the conversation before sending again.");
+    p.sees("Hi");
+    p.pending.clear();
+    p.silent = false;
+    p.wait(30 * SECOND);
+    assert!(
+        texts(&p).is_empty(),
+        "nothing is sent behind the user's back"
+    );
+}
+
+#[test]
+fn drafts_survive_leaving_and_locking() {
+    let mut p = lived_in();
+    p.keys(&[DOWN, SELECT, DOWN, DOWN, SELECT]);
+    p.type_keys("44 444");
+    p.wait(70 * SECOND);
+    p.on("off");
+    p.key(UP);
+    p.hold(SELECT, 700 * MS);
+    p.on("conversation");
+    p.sees("Hi");
+    p.key(BACK);
+    p.on("messages");
+    p.key(END);
+    p.on("home");
+    p.keys(&[SELECT, DOWN, DOWN, SELECT]);
+    p.sees("Hi");
+}
+
+#[test]
+fn reading_marks_as_read_and_a_new_text_appears() {
+    let mut p = lived_in();
+    p.sees("2 unread");
+    p.keys(&[DOWN, SELECT, DOWN, SELECT]);
+    p.sees("책 반납해야 해");
+    p.services.receive("01055509999", "지금 가도 돼?", NOW + 5);
+    p.wait(6 * SECOND);
+    p.sees("지금 가도 돼?");
+    p.key(END);
+    assert!(!p.shows("unread"));
+}
+
+#[test]
+fn a_new_text_does_not_light_the_screen() {
+    let mut p = lived_in();
+    p.key(END);
+    p.services.receive(DAD, "Dinner!", NOW + 5);
+    p.wait(5 * SECOND);
+    p.on("off");
+    p.key(UP);
+    p.sees("3 unread");
+}
+
+#[test]
+fn a_conversation_is_deleted_after_asking() {
+    let mut p = lived_in();
+    p.keys(&[DOWN, SELECT, DOWN, DOWN, LEFT_SOFT]);
+    p.on("person");
+    p.pick("Delete conversation");
+    p.on("confirm");
+    p.key(SELECT);
+    p.on("person");
+    assert!(p.services.messages.iter().any(|m| m.number == MINA));
+    p.pick("Delete conversation");
+    p.keys(&[UP, SELECT]);
+    p.on("messages");
+    p.sees("Deleted.");
+    assert!(!p.shows("Mina Park"));
+}
+
+#[test]
+fn senders_without_a_number_offer_no_reply_call_or_contact() {
+    for (sender, name, why) in [
+        (SHOP, SHOP, "uses a name instead of a number"),
+        ("", "Unknown", "number is hidden"),
+    ] {
+        let mut p = empty();
+        p.services.receive(sender, "Hello from a machine", NOW);
+        p.wait(SECOND);
+        p.keys(&[DOWN, SELECT]);
+        p.pick(name);
+        p.on("conversation");
+        p.sees(why);
+        for absent in ["Write a message", "Send"] {
+            assert!(!p.see().targets.iter().any(|t| t.0 == absent));
+        }
+        p.type_keys("234");
+        p.key(CALL);
+        assert!(dials(&p).is_empty() && texts(&p).is_empty());
+        p.key(LEFT_SOFT);
+        p.on("person");
+        for absent in ["Call", "Message", "Add to contacts"] {
+            assert!(!p.see().targets.iter().any(|t| t.0 == absent));
+        }
+        // The exact sender is still the key for reading and deleting.
+        let read = Request::Data(DataRequest::MarkRead {
+            number: sender.into(),
+        });
+        assert_eq!(p.services.asked(|r| *r == read), 1);
+        p.keys(&[SELECT, UP, SELECT]);
+        assert!(p.services.messages.is_empty());
+
+        let mut p = empty();
+        ring(&mut p, sender);
+        p.sees(name);
+        p.key(END);
+        assert!(!p.see().targets.iter().any(|t| t.0 == "Call again"));
+    }
+}
+
+// Contacts
+
+#[test]
+fn contacts_by_keypad() {
+    let mut p = empty();
+    p.keys(&[DOWN, DOWN, SELECT]);
+    p.sees("No contacts yet.");
+    p.key(SELECT);
+    p.keys(&[SELECT, SELECT, SELECT]);
+    p.sees("Enter a name.");
+    p.sees("Use digits");
+    p.type_keys("2 66");
+    p.key(SELECT);
+    p.type_keys("112");
+    p.key(SELECT);
+    p.key(SELECT);
+    p.on("contacts");
+    p.sees("Saved.");
+    assert_eq!(p.services.contacts[0].name, "An");
+    assert_eq!(p.services.contacts[0].number, "112");
+    p.pick("An");
+    p.pick("Edit");
+    p.type_keys("3");
+    p.keys(&[SELECT, SELECT, SELECT]);
+    p.on("person");
+    p.sees("And");
+    p.pick("Delete contact");
+    p.keys(&[UP, SELECT]);
+    p.on("contacts");
+    assert!(p.services.contacts.is_empty());
+}
+
+#[test]
+fn contacts_by_touch() {
+    let mut p = empty();
+    p.tap("Contacts");
+    p.tap("New contact");
+    for key in ["abc", "mno", "mno"] {
+        p.tap(key);
+    }
+    // The number field is the second one.
+    let fields: Vec<_> = p
+        .see()
+        .targets
+        .iter()
+        .filter(|t| t.0.is_empty())
+        .map(|t| t.1)
+        .collect();
+    p.tap_at(fields[1].x + 40, fields[1].y + 20);
+    tap_digits(&mut p, "119");
+    p.tap("Save");
+    p.on("contacts");
+    p.tap("An");
+    p.tap("Delete contact");
+    p.tap("Delete");
+    p.on("contacts");
+    assert!(p.services.contacts.is_empty());
+}
+
+#[test]
+fn unsaved_changes_are_not_lost_by_accident() {
+    for leave in [BACK, END] {
+        let mut p = lived_in();
+        p.keys(&[DOWN, DOWN, SELECT, SELECT]);
+        p.type_keys("2");
+        p.key(leave);
+        p.on("confirm");
+        p.key(SELECT);
+        p.on("edit-contact");
+        p.key(leave);
+        p.keys(&[UP, SELECT]);
+        p.on(if leave == BACK { "contacts" } else { "home" });
+    }
+}
+
+#[test]
+fn saving_that_fails_keeps_the_form() {
+    for (fault, text) in [
+        (Fault::Full, "Your contacts are full."),
+        (Fault::Storage, "Couldn't save."),
+    ] {
+        let mut p = lived_in();
+        p.keys(&[DOWN, DOWN, SELECT, SELECT]);
+        p.type_keys("2");
+        p.key(SELECT);
+        p.type_keys("119");
+        p.services.refuse = Some(fault);
+        p.keys(&[SELECT, SELECT]);
+        p.on("edit-contact");
+        p.sees(text);
+        p.sees("119");
+    }
+}
+
+#[test]
+fn five_hundred_contacts_scroll_jump_and_drag() {
+    let mut services = Services::empty();
+    for i in 0..500 {
+        let first = char::from(b'A' + (i / 20) as u8);
+        services.contacts.push(contact(
+            i + 1,
+            &format!("{first}lex {i:03}"),
+            &format!("0491{i:06}"),
+        ));
+    }
+    let mut p = Phone::new(services);
+    p.keys(&[DOWN, DOWN, SELECT]);
+    p.type_keys("9");
+    p.sees("Wlex 440");
+    p.type_keys("9");
+    p.sees("Wlex 441");
+    p.type_keys("2");
+    p.sees("Alex 000");
+    p.hold(DOWN, 3 * SECOND);
+    let far = p.see().texts;
+    assert!(
+        !far.iter().any(|t| t == "Alex 000"),
+        "holding an arrow scrolls"
+    );
+    p.drag((200, 600), (200, 200));
+    p.on("contacts");
+    let d = p.see();
+    assert!(d.focus.is_some_and(|f| f.h > 40));
+    assert_ne!(d.texts, far);
+}
+
+#[test]
+fn long_histories_load_as_they_are_read() {
+    let mut services = Services::empty();
+    for i in 0..100u32 {
+        services.messages.push(Message {
+            id: i + 1,
+            number: MINA.into(),
+            text: format!("Message {i}"),
+            time: NOW - u64::from(100 - i) * 60,
+            state: MessageState::ReceivedRead,
+        });
+    }
+    let mut p = Phone::new(services);
+    p.keys(&[DOWN, SELECT, DOWN, SELECT]);
+    p.sees("Message 99");
+    assert!(!p.shows("Message 60"));
+    for _ in 0..99 {
+        p.key(UP);
+        let d = p.see();
+        assert!(d.focus.is_some_and(|f| f.h > 40));
+    }
+    p.key(UP);
+    assert!(p.see().targets.iter().any(|t| t.0 == "Message 0"));
+}
+
+// Settings
+
+#[test]
+fn every_setting_is_saved() {
+    let mut p = lived_in();
+    p.keys(&[DOWN, DOWN, DOWN, SELECT]);
+    p.pick("Text size");
+    p.pick("Appearance");
+    p.pick("24-hour clock");
+    p.pick("Time zone");
+    p.focus("+ 1 hour", RIGHT);
+    p.keys(&[SELECT, SELECT]);
+    p.focus("+ 15 min", DOWN);
+    p.key(SELECT);
+    p.sees("UTC+2:15");
+    p.sees("It is now 11:56 am");
+    p.pick("Save");
+    p.focus("Language", UP);
+    p.key(SELECT);
+    p.sees("설정");
+    assert_eq!(
+        p.services.settings,
+        Settings {
+            language: Language::Korean,
+            large_text: false,
+            dark: true,
+            clock_24h: false,
+            utc_offset_minutes: 135,
+        }
+    );
+    let mut t = lived_in();
+    t.tap("Settings");
+    for label in ["Text size", "Appearance", "24-hour clock"] {
+        t.tap(label);
+    }
+    t.tap("Time zone");
+    t.tap("− 15 min");
+    t.tap("Save");
+    t.tap("Language");
+    assert_eq!(t.services.settings.utc_offset_minutes, -15);
+    assert_eq!(t.services.settings.language, Language::Korean);
+}
+
+#[test]
+fn a_setting_that_cannot_be_saved_goes_back() {
+    let mut p = lived_in();
+    p.keys(&[DOWN, DOWN, DOWN, SELECT]);
+    p.services.refuse = Some(Fault::Storage);
+    p.pick("Text size");
+    p.sees("Couldn't change the setting.");
+    p.sees("Large");
+}
+
+#[test]
+fn unknown_settings_are_never_overwritten() {
+    let mut services = Services::lived_in();
+    services.down.data = true;
+    let mut p = Phone::new(services);
+    p.keys(&[DOWN, DOWN, DOWN, SELECT]);
+    p.sees("This can't be shown right now.");
+    for _ in 0..8 {
+        p.keys(&[SELECT, DOWN]);
+    }
+    assert_eq!(
+        p.services
+            .asked(|r| matches!(r, Request::Data(DataRequest::SetSettings { .. }))),
+        0
+    );
+}
+
+// Location
+
+#[test]
+fn sharing_is_chosen_shown_everywhere_and_stopped() {
+    let mut p = lived_in();
+    p.keys(&[DOWN, DOWN, DOWN, SELECT]);
+    p.pick("Location sharing");
+    p.sees("Sharing is off.");
+    p.pick("Start sharing");
+    p.sees("Choose at least one person first.");
+    p.focus("People", UP);
+    p.key(SELECT);
+    p.on("recipients");
+    p.pick("Mina Park");
+    p.key(LEFT_SOFT);
+    p.pick("How often");
+    p.sees("Every 2 hours");
+    p.pick("Start sharing");
+    p.on("confirm");
+    p.sees("Mina Park will get a text with your location now");
+    p.key(SELECT);
+    p.on("location");
+    assert!(!p.services.sharing.enabled, "the safe answer comes first");
+    p.pick("Start sharing");
+    p.keys(&[UP, SELECT]);
+    p.on("location");
+    assert!(p.services.sharing.enabled);
+    assert_eq!(p.services.sharing.recipients, [3]);
+    assert_eq!(p.services.sharing.interval_minutes, 120);
+    p.pick("Send now");
+    p.sees("Your location is being sent.");
+    let sharing = p.services.sharing.clone();
+
+    for (name, go) in journeys() {
+        let mut services = Services::lived_in();
+        services.sharing = sharing.clone();
+        let mut q = Phone::new(services);
+        go(&mut q);
+        q.on(name);
+        if name != "off" {
+            q.sees("Sharing location");
+        }
+    }
+
+    p.pick("Stop sharing");
+    p.sees("Sharing stopped.");
+    assert!(!p.services.sharing.enabled && p.services.sharing.recipients.is_empty());
+    assert!(!p.see().texts.iter().any(|t| t == "Sharing location"));
+}
+
+#[test]
+fn at_most_ten_people_can_be_chosen() {
+    let mut p = lived_in();
+    for i in 0..12 {
+        let extra = contact(
+            20 + i,
+            &format!("Friend {i:02}"),
+            &format!("04915701{i:02}"),
+        );
+        p.services.contacts.push(extra);
+    }
+    p.app.notified(notify::CONTACTS_CHANGED);
+    p.keys(&[DOWN, DOWN, DOWN, SELECT]);
+    p.pick("Location sharing");
+    p.key(SELECT);
+    for _ in 0..11 {
+        p.keys(&[SELECT, DOWN]);
+    }
+    p.sees("You can choose up to 10 people.");
+    p.key(BACK);
+    p.sees("10 people");
+}
+
+/// Stopping can take a while. It is only called done once it is.
+#[test]
+fn stopping_is_not_claimed_before_it_is_confirmed() {
+    let mut p = lived_in();
+    p.services.sharing.enabled = true;
+    p.services.sharing.recipients = vec![1];
+    p.app.notified(notify::SHARING_CHANGED);
+    p.serve();
+    p.keys(&[DOWN, DOWN, DOWN, SELECT]);
+    p.pick("Location sharing");
+    p.silent = true;
+    p.pick("Stop sharing");
+    let revoke = p
+        .pending
+        .iter()
+        .find(|o| o.request == Request::Location(LocationRequest::Revoke));
+    assert_eq!(revoke.map(|o| o.timeout), Some(12 * SECOND));
+    for _ in 0..13 {
+        p.sees("Stopping…");
+        p.sees("Sharing location");
+        p.sees("Sharing is on.");
+        p.wait(SECOND);
+    }
+    p.pending.clear();
+    p.wait(2 * SECOND);
+    p.sees("Sharing may still be on.");
+    p.sees("Sharing location");
+    p.silent = false;
+    p.wait(20 * SECOND);
+    let asked = |r: &Request| *r == Request::Location(LocationRequest::Status);
+    assert!(p.services.asked(asked) >= 2, "the truth is read again");
+}
+
+#[test]
+fn service_codes_are_refused_plainly() {
+    let mut p = lived_in();
+    p.services.refuse = Some(Fault::Invalid);
+    p.type_keys("*#06#");
+    p.key(CALL);
+    p.on("call-failed");
+    p.sees("Codes with * or # don't work on this phone.");
+}
+
+#[test]
+fn sharing_by_touch() {
+    let mut p = lived_in();
+    p.tap("Settings");
+    p.tap("Location sharing");
+    p.tap("People");
+    p.tap("Dad");
+    p.tap("Done");
+    p.tap("Start sharing");
+    p.tap("Start sharing");
+    assert_eq!(p.services.sharing.recipients, [1]);
+    p.wait(6 * SECOND);
+    p.drag((200, 600), (200, 300));
+    p.tap("Stop sharing");
+    assert!(!p.services.sharing.enabled);
+}
+
+#[test]
+fn sharing_that_may_still_be_on_is_never_hidden() {
+    let mut services = Services::lived_in();
+    services.sharing.enabled = true;
+    services.sharing.recipients = vec![1];
+    services.down.location = true;
+    // The data service still knows.
+    let mut p = Phone::new(services);
+    p.wait(3 * SECOND);
+    p.sees("Sharing location");
+    p.keys(&[DOWN, DOWN, DOWN, SELECT]);
+    p.pick("Location sharing");
+    p.pick("Stop sharing");
+    p.sees("Sharing may still be on.");
+    p.sees("Sharing location");
+    p.services.down.location = false;
+    p.wait(20 * SECOND);
+    p.pick("Stop sharing");
+    p.sees("Sharing stopped.");
+
+    let mut services = Services::lived_in();
+    services.down.location = true;
+    services.down.data = true;
+    let mut p = Phone::new(services);
+    p.wait(3 * SECOND);
+    p.sees("Sharing unknown");
+}
+
+// Everything, with everything
+
+#[test]
+fn any_service_can_fail_and_return() {
+    for down in [
+        Down {
+            data: true,
+            ..Down::default()
+        },
+        Down {
+            phone: true,
+            ..Down::default()
+        },
+        Down {
+            location: true,
+            ..Down::default()
+        },
+        Down {
+            data: true,
+            phone: true,
+            location: true,
+        },
+    ] {
+        for (name, go) in journeys().into_iter().take(17) {
+            let mut p = lived_in();
+            go(&mut p);
+            p.services.down = down;
+            p.app.notified(!0xffff);
+            p.wait(3 * SECOND);
+            p.key(DOWN);
+            assert!(p.see().focus.is_some(), "{name} {down:?}");
+            p.services.down = Down::default();
+            p.wait(20 * SECOND);
+            p.key(UP);
+            let d = p.see();
+            assert!(
+                !d.texts.iter().any(|t| t.contains("can't be shown")),
+                "{name} {down:?}: {d:?}"
+            );
+        }
+    }
+}
+
+/// Checks that hold on every lit screen.
+fn check(p: &mut Phone, what: &str) {
+    let d = p.see();
+    if d.screen == "off" {
+        return;
+    }
+    let focus = d
+        .focus
+        .unwrap_or_else(|| panic!("{what}: no focus on {}", d.screen));
+    assert!(
+        focus.w >= 64 && focus.h >= 40,
+        "{what}: focus {focus:?} on {}",
+        d.screen
+    );
+    for (label, _, whole) in &d.targets {
+        assert!(
+            whole.w >= 64 && whole.h >= 64,
+            "{what}: {label} is {whole:?} on {}",
+            d.screen
+        );
+    }
+    assert!(d.cut.is_empty(), "{what}: {:?} on {}", d.cut, d.screen);
+    // Drawing only the changes gives the same picture as drawing everything.
+    p.draw();
+    let partial = p.pixels.clone();
+    p.app.invalidate();
+    p.draw();
+    assert!(partial == p.pixels, "{what}: stale pixels on {}", d.screen);
+    // The focus is painted in its own colour.
+    let ink = if p.services.settings.dark {
+        0xe3e8e3
+    } else {
+        0x1c2b30
+    };
+    let painted = (focus.y..focus.bottom())
+        .flat_map(|y| (focus.x..focus.right()).map(move |x| (x, y)))
+        .filter(|(x, y)| p.pixels[*y as usize * WIDTH + *x as usize] == ink)
+        .count();
+    assert!(
+        painted > 200,
+        "{what}: focus is not visible on {}",
+        d.screen
+    );
+}
+
+#[test]
+fn every_screen_takes_every_key() {
+    let codes = (1..=120).chain([TOUCH, 330, 0, 511, u16::MAX]);
+    let codes: Vec<u16> = codes.collect();
+    for (name, go) in journeys() {
+        for &code in &codes {
+            let mut p = lived_in();
+            go(&mut p);
+            p.on(name);
+            p.key(code);
+            check(&mut p, &format!("{name} + {code}"));
+        }
+    }
+}
+
+#[test]
+fn every_screen_fits_in_every_look() {
+    for language in [Language::English, Language::Korean] {
+        for large_text in [true, false] {
+            for dark in [true, false] {
+                for (name, go) in journeys() {
+                    // Journeys look for English words, so change after them.
+                    let mut p = lived_in();
+                    go(&mut p);
+                    p.services.settings = Settings {
+                        language,
+                        large_text,
+                        dark,
+                        clock_24h: false,
+                        utc_offset_minutes: 0,
+                    };
+                    p.app.notified(notify::SETTINGS_CHANGED);
+                    p.wait(SECOND);
+                    for key in [UP, DOWN, DOWN] {
+                        check(
+                            &mut p,
+                            &format!("{name} {language:?} large {large_text} dark {dark}"),
+                        );
+                        p.key(key);
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (self.0 >> 33) % n
+    }
+}
+
+/// Random input, services failing at random, answers lost, late or wrong.
+#[test]
+fn random_use_never_breaks_it() {
+    let common = [
+        SELECT, SELECT, SELECT, UP, DOWN, LEFT, RIGHT, BACK, CALL, END, LEFT_SOFT, RIGHT_SOFT,
+        DELETE,
+    ];
+    for seed in 0..24 {
+        let mut r = Random(seed);
+        let mut p = lived_in();
+        for step in 0..1500 {
+            match r.below(20) {
+                0..=8 => p.key(common[r.below(13) as usize]),
+                9..=11 => p.key(r.below(130) as u16),
+                12..=14 => p.tap_at(r.below(500) as i32 - 10, r.below(820) as i32 - 10),
+                15 => p.drag(
+                    (r.below(480) as i32, r.below(800) as i32),
+                    (r.below(480) as i32, r.below(800) as i32),
+                ),
+                16 => p.wait(r.below(3000) * MS),
+                17 => {
+                    p.services.down = Down {
+                        data: r.below(4) == 0,
+                        phone: r.below(4) == 0,
+                        location: r.below(4) == 0,
+                    };
+                    p.services.refuse = (r.below(4) == 0).then_some(Fault::Storage);
+                    p.app.notified(r.below(1 << 22));
+                }
+                18 => {
+                    let number = [MINA, DAD, "", SHOP][r.below(4) as usize].to_string();
+                    let call = match r.below(4) {
+                        0 => CallState::Idle,
+                        1 => CallState::Incoming { number },
+                        2 => CallState::Active {
+                            number,
+                            since: p.now,
+                        },
+                        _ => CallState::Ended {
+                            number,
+                            reason: EndReason::Busy,
+                            seconds: 3,
+                        },
+                    };
+                    p.services.set_call(call);
+                    p.wait(SECOND);
+                }
+                _ => {
+                    // Raw events in no sensible order, and an answer of the wrong kind.
+                    let events: Vec<(u16, u16, i32)> = (0..8)
+                        .map(|_| {
+                            (
+                                r.below(4) as u16,
+                                [0, 1, 28, 330, 272][r.below(5) as usize],
+                                r.below(900) as i32 - 50,
+                            )
+                        })
+                        .collect();
+                    p.events(&events);
+                    p.app
+                        .reply(r.below(3000) as u32, Ok(Reply::Data(DataReply::Done)));
+                    p.key(SELECT);
+                }
+            }
+            if step % 10 == 0 {
+                check(&mut p, &format!("seed {seed} step {step}"));
+            }
+        }
+    }
+}
+
+#[test]
+fn odd_displays_and_values_do_not_panic() {
+    for (w, h) in [
+        (0, 0),
+        (1, 1),
+        (100, 90),
+        (240, 320),
+        (800, 480),
+        (1080, 2400),
+    ] {
+        let mut app = littleos_ui::App::new(w, h);
+        app.advance(u64::MAX - 5, u64::MAX);
+        app.deadline();
+        app.notified(u64::MAX);
+        let mut pixels = vec![0; (w * h) as usize];
+        app.render(&mut pixels, w as usize);
+        // A buffer smaller than promised is not written past its end.
+        app.invalidate();
+        app.render(&mut [0; 7], w as usize);
+    }
+}
