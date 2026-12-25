@@ -36,7 +36,8 @@ def scenario(phone, case: Contact, references) -> None:
     ready(phone)
     person = Person(phone, case.way)
     person.new_contact(case.person, case.number)
-    after_a_power_cut(phone, person, references, f"contact-created-{case.person}")
+    after_a_power_cut(phone, person, references, f"contact-created-{case.person}",
+                      case.person, case.number)  # fmt: skip
     call_first(phone, person, case.number)
 
     person.open("contacts")
@@ -46,25 +47,28 @@ def scenario(phone, case: Contact, references) -> None:
     person.next_field()
     person.strokes(case.added_digits)
     person.save()
-    phone.look(references, f"contact-saved-{case.person}", [CLOCK])
-    after_a_power_cut(phone, person, references, f"contact-edited-{case.person}")
-    call_first(phone, person, case.number + case.added_digits)
+    name, number = case.person + case.added_letters, case.number + case.added_digits
+    phone.look(references, f"contact-saved-{case.person}", (name, number), [CLOCK],
+               never=("Edit contact",))  # fmt: skip
+    after_a_power_cut(phone, person, references, f"contact-edited-{case.person}", name, number)
+    call_first(phone, person, number)
 
     person.open("contacts")
     person.row(1)
     person.row(3, first=PERSON)
-    phone.look(references, f"contact-delete-question-{case.person}", [CLOCK])
+    phone.look(references, f"contact-delete-question-{case.person}",
+               ("Delete", name, "?", "This can't be undone"), [CLOCK])  # fmt: skip
     person.confirm()
-    phone.look(references, "contact-deleted", [CLOCK])
-    after_a_power_cut(phone, person, references, "contacts-empty")
+    phone.look(references, "contact-deleted", ("No contacts yet",), [CLOCK], never=(name,))
+    after_a_power_cut(phone, person, references, "contacts-empty", "No contacts yet")
 
 
-def after_a_power_cut(phone, person, references, name):
+def after_a_power_cut(phone, person, references, name, *says):
     """Leaves the phone at home."""
     phone.cut_power_losing_unflushed_writes()
     ready(phone)
     person.open("contacts")
-    phone.look(references, name, [CLOCK])
+    phone.look(references, name, ("New contact", *says), [CLOCK])
     person.back()
 
 

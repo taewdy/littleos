@@ -46,27 +46,26 @@ def scenario(phone, case: Revoking, references) -> None:
         person.new_contact(name, number)
     # Long enough to act before the second text is handed over.
     phone.modem.result_delay = 25.0
-    start_with_all(phone, person, len(case.contacts))
+    start_with_all(phone, person, case.contacts)
     first = phone.record.wait("sms_submitted", 20)
     last = case.contacts[-1][1]
     if first.number == last:
         raise AssertionError("The texts go out in an unexpected order")
     if case.action == "stop sharing":
-        if person.by_touch:
-            # A passing notice covers the button at first.
-            phone.settled()
-            time.sleep(6)
-            person.tap(240, 664)
-        else:
-            person.press("down", "down", "down", "select")
+        # At once, while the notice about sharing is still on the screen.
+        phone.settled()
+        person.stop_sharing()
         wait_until_not_shared(phone)
         recipients = [number for _, number in case.contacts]
+        said = ("Sharing is off",), ("Sharing location", "Stop sharing")
     else:
         change_last(phone, person, case)
         recipients = [last]
+        edited = case.action == "edit number"
+        said = (("Share with", "again?") if edited else ("New contact",)), ()
     confirmed = phone.record.mark()
     phone.measurements["confirmed after first text"] = time.time() - first.at
-    phone.show("confirmed")
+    phone.says("confirmed", *said[0], never=said[1])
     if len(phone.record.find("sms_submitted")) > 1:
         raise AssertionError("Too slow: other texts had already gone, nothing was tested")
     time.sleep(25.0 * len(case.contacts) + 10)
@@ -80,22 +79,22 @@ def scenario(phone, case: Revoking, references) -> None:
         raise AssertionError(f"Location went to {late} after the phone had confirmed")
 
 
-def start_with_all(phone, person, count):
+def start_with_all(phone, person, contacts):
     person.open("settings")
     person.row(5)
     person.row(0, first=SHARING)
-    for at in range(count):
+    for at in range(len(contacts)):
         if person.by_touch:
             person.tap(240, 174 + 92 * at)
         else:
             person.press(*["down"] * (at > 0), "select")
-    phone.show("everyone chosen")
+    phone.says("everyone chosen", *(name for name, _ in contacts))
     person.left_label()
     if person.by_touch:
         person.tap(240, 556)
     else:
         person.press("down", "down", "select")
-    phone.show("question")
+    phone.says("question", "Share your location?", *(name for name, _ in contacts))
     # The question names everyone, so its buttons may be one line lower.
     if person.by_touch:
         person.tap(240, 330)
@@ -125,7 +124,7 @@ def change_last(phone, person, case):
         before = phone.settled()
         person.save()
         before = phone.changed_from(before, [CLOCK, (0, 124, 480, 676)], timeout=12)
-        phone.show("new number question")
+        phone.says("new number question", "Save the new number?", f"with {case.contacts[-1][0]} stops")
         person.confirm(y=396)
     else:
         person.row(3, first=PERSON)

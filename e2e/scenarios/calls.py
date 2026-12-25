@@ -7,6 +7,12 @@ from pathlib import Path
 from person import CLOCK, DURATION, HOME_CLOCK, WAYS, Person, ready
 
 OUTGOING = ("answer", "busy", "refuse", "ignore")
+# What the person is told about a call that nobody took.
+UNANSWERED = {
+    "busy": "They're on another call",
+    "refuse": "Call declined",
+    "ignore": "No answer",
+}
 INCOMING = ("answer and end", "answer and be left", "decline", "miss", "lose network")
 
 
@@ -55,24 +61,29 @@ def scenario(phone, case: Call, references) -> None:
 
 def incoming(phone, person, case, references):
     who = "hidden" if case.number is None else "number"
+    # A hidden number is named in words, which the reference picture shows.
+    caller = (case.number,) if case.number else ()
     phone.modem.ring(case.number)
-    phone.look(references, f"call-incoming-{who}", [CLOCK])
+    phone.look(references, f"call-incoming-{who}", ("Incoming call", *caller), [CLOCK])
     if case.plan == "miss":
         phone.modem.hang_up()
-        phone.look(references, f"call-missed-{who}", [CLOCK])
-        person.end_call()
-        phone.look(references, "home-1-missed", [CLOCK, HOME_CLOCK])
+        # Nothing stays in the way. There is only a count, and the list of calls.
+        phone.look(references, "home-1-missed", ("Contacts", "1 missed"), [CLOCK, HOME_CLOCK])
+        person.open("phone")
+        phone.says("missed call", *caller)
+        person.back()
         if phone.record.find("answered_by_phone") or phone.record.find("rejected_by_phone"):
             raise AssertionError("The phone answered or declined by itself")
         return
     if case.plan == "decline":
         person.end_call()
         phone.record.wait("rejected_by_phone", 8, number=case.number or "")
-        phone.look(references, f"call-declined-{who}", [CLOCK])
+        phone.look(references, f"call-declined-{who}", ("Call declined", *caller), [CLOCK])
         return
     person.answer()
     phone.record.wait("answered_by_phone", 8, number=case.number or "")
-    phone.look(references, f"call-active-{who}", [CLOCK, DURATION])
+    phone.look(references, f"call-active-{who}", ("In call", "End call", *caller),
+               [CLOCK, DURATION])  # fmt: skip
     if case.plan == "answer and end":
         person.end_call()
         phone.record.wait("ended_by_phone", 8, number=case.number or "")
@@ -80,27 +91,31 @@ def incoming(phone, person, case, references):
         phone.modem.hang_up()
     else:
         phone.modem.drop_network("searching")
-        phone.look(references, f"call-lost-{who}", [CLOCK, DURATION])
+        phone.look(references, f"call-lost-{who}", ("The connection was lost", *caller),
+                   [CLOCK, DURATION])  # fmt: skip
         phone.modem.restore_network()
         return
-    phone.look(references, f"call-ended-{who}", [CLOCK, DURATION])
+    phone.look(references, f"call-ended-{who}", ("Call ended", *caller), [CLOCK, DURATION])
 
 
 def outgoing(phone, person, case, references):
     phone.modem.on_dial(case.plan, after=3.0)
     person.dial(case.number)
-    phone.look(references, f"dialler-{case.way}", [CLOCK])
+    phone.look(references, f"dialler-{case.way}", (case.number,), [CLOCK])
     person.call()
     dialled = phone.record.wait("dial_attempt", 10)
     if dialled.number != case.number:
         raise AssertionError(f"Dialled {dialled.number!r}, not {case.number!r}")
-    phone.look(references, "call-ringing", [CLOCK])
+    phone.look(references, "call-ringing", ("Ringing", case.number), [CLOCK])
     if case.plan == "answer":
         phone.record.wait("answered_by_network", 10)
-        phone.look(references, "call-active-outgoing", [CLOCK, DURATION])
+        phone.look(references, "call-active-outgoing", ("In call", case.number),
+                   [CLOCK, DURATION])  # fmt: skip
         person.end_call()
         phone.record.wait("ended_by_phone", 8, number=case.number or "")
-        phone.look(references, "call-ended-outgoing", [CLOCK, DURATION])
+        phone.look(references, "call-ended-outgoing", ("Call ended", case.number),
+                   [CLOCK, DURATION])  # fmt: skip
     else:
         phone.record.wait("released", 15)
-        phone.look(references, f"call-{case.plan}", [CLOCK, DURATION])
+        phone.look(references, f"call-{case.plan}", (UNANSWERED[case.plan], case.number),
+                   [CLOCK, DURATION])  # fmt: skip

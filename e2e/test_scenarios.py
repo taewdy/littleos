@@ -101,7 +101,7 @@ class ScriptedPhone:
     def settled(self):
         return self.show("")
 
-    def look(self, references, name, ignore=()):
+    def look(self, references, name, says, ignore=()):
         references.check(name, Screen(1, 1, bytes(3)), self.results)
 
     def show(self, step):

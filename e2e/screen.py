@@ -89,6 +89,11 @@ class Screen:
                 count += sum(map(any, zip(over[::3], over[1::3], over[2::3])))
         return count
 
+    def dark(self) -> bool:
+        """Whether most of it is dark."""
+        grey = self.pixels[1::3]
+        return sum(grey) < 128 * len(grey)
+
     def blank(self) -> bool:
         return self.pixels == self.pixels[:3] * (self.width * self.height)
 

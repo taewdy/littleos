@@ -44,7 +44,8 @@ def scenario(phone, case: Threads, references) -> None:
             phone.record.wait("sms_acknowledged", 20, id=part)
             texts[-1] += str(digit) * 9
     person.open("messages")
-    phone.look(references, f"threads-{case.name.replace(' ', '-')}", [CLOCK, (340, 220, 140, 300)])
+    phone.look(references, f"threads-{case.name.replace(' ', '-')}",
+               ("New message", *(text[-9:] for text in texts)), [CLOCK, (340, 220, 140, 300)])  # fmt: skip
     shown = []
     for at in range(len(texts)):
         phone.press("down", "select")

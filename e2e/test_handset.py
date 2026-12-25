@@ -19,6 +19,21 @@ def picture(width=8, height=6, seed=1):
     return Screen(width, height, random.Random(seed).randbytes(width * height * 3))
 
 
+
+class FakeHandset(Handset):
+    """Shows one picture. Nothing runs."""
+
+    def __init__(self, results, screen):
+        self.results, self.screen = results, screen
+        self.steps, self.words_unchecked, self._seen = 0, 0, None
+
+    def glance(self):
+        return self.screen
+
+    def check(self):
+        pass
+
+
 class Folder(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()

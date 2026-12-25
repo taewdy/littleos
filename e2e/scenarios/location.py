@@ -7,8 +7,6 @@ from pathlib import Path
 from person import CLOCK, SHARING, WAYS, Person, home_picture, ready
 
 LAST_SENT = (132, 308, 348, 32)
-# The words before the time.
-LAST_LINE = (24, 300, 106, 40)
 
 
 @dataclass(frozen=True)
@@ -57,27 +55,27 @@ def scenario(phone, case: Sharing, references) -> None:
     if case.refused:
         phone.record.wait("sms_submitted", 15)
         phone.settled(still_for=6, ignore=[CLOCK], timeout=20)
-        refused = phone.look(references, "location-refused", [CLOCK, LAST_SENT])
-        # Once a text really goes, the line about the last one has to change,
-        # or it was already claiming that the refused text had been sent.
+        # Nothing was sent, so nothing may be said to have been.
+        phone.look(references, "location-refused", ("Sharing is on", "Nothing sent yet", "didn't go through"),
+                   [CLOCK, LAST_SENT], never=("Last sent",))  # fmt: skip
         phone.modem.on_send(report="delivered")
         mark = phone.record.mark()
-        send_now(phone, person)
+        person.send_location_now()
         phone.record.wait("sms_sent", 15, since=mark)
-        phone.settled(still_for=6, ignore=[CLOCK], timeout=20)
-        sent = phone.show("sent after all")
-        if refused.crop(LAST_LINE) == sent.crop(LAST_LINE):
-            raise AssertionError(
-                "The network refused the location, but the screen looks as if it was sent"
-            )
+        phone.says("sent after all", "Sharing is on", "Last sent",
+                   never=("Nothing sent", "didn't go through"))  # fmt: skip
         return
     number = case.contacts[case.chosen][1]
     message = given_position_sent(phone, number, case, 0)
-    phone.look(references, "location-on", [CLOCK, LAST_SENT], 15)
+    phone.look(references, "location-on",
+               ("Sharing is on", "Last sent", "Stop sharing", "Pat"),
+               [CLOCK, LAST_SENT], 15)  # fmt: skip
     person.back(2)
-    home_picture(phone, references, "location-home")
+    home_picture(phone, references, "location-home", "Sharing location")
     person.open("messages")
-    phone.look(references, "location-messages", [CLOCK, (340, 226, 140, 44)])
+    phone.look(references, "location-messages",
+               ("Pat", "My location", "Sharing location"),
+               [CLOCK, (340, 226, 140, 44)])  # fmt: skip
     person.back()
 
     phone.cut_power_losing_unflushed_writes()
@@ -85,18 +83,19 @@ def scenario(phone, case: Sharing, references) -> None:
     phone.clock = case.an_hour_later
     ready(phone)
     message = given_position_sent(phone, number, case, message, 60)
-    home_picture(phone, references, "location-home")
+    home_picture(phone, references, "location-home", "Sharing location")
 
     person.open("settings")
     person.row(5)
-    stop(phone, person)
+    person.stop_sharing()
     # Stopping may wait for a call in progress. It must not be claimed early.
-    phone.look(references, "location-off", [CLOCK], 20)
+    phone.look(references, "location-off", ("Sharing is off", "Nobody"),
+               [CLOCK], 20, never=("Sharing location", "Stop sharing"))  # fmt: skip
     mark = phone.record.mark()
     phone.cut_power_losing_unflushed_writes()
     phone.clock = case.clock.replace("T05", "T09")
     ready(phone)
-    home_picture(phone, references, "location-home-off")
+    home_picture(phone, references, "location-home-off", never=("Sharing",))
     phone.record.never("position_read", 5, since=mark)
     phone.record.never("sms_submitted", 0, since=mark)
 
@@ -104,30 +103,21 @@ def scenario(phone, case: Sharing, references) -> None:
 def start(phone, person, case, references):
     person.open("settings")
     person.row(5)
-    phone.look(references, "location-off-new", [CLOCK])
+    phone.look(references, "location-off-new",
+               ("Sharing is off", "Nobody", "Start sharing"), [CLOCK])  # fmt: skip
     person.row(0, first=SHARING)
     person.row(case.chosen)
-    phone.look(references, "location-chosen", [CLOCK])
+    phone.look(references, "location-chosen", ("Choose people", "Pat"), [CLOCK])
     person.left_label()
     if person.by_touch:
         person.tap(240, 556)
     else:
         person.press("down", "down", "select")
-    phone.look(references, "location-question", [CLOCK])
+    phone.look(references, "location-question",
+               ("Share your location?", f"{case.contacts[case.chosen][0]} will get a text"),
+               [CLOCK], never=("Ada",))  # fmt: skip
     phone.record.never("position_read", 1)
     person.confirm(y=314)
-
-
-def send_now(phone, person):
-    """The button has the focus after starting."""
-    person.tap(240, 580) if person.by_touch else person.press("select")
-
-
-def stop(phone, person):
-    if person.by_touch:
-        person.tap(240, 664)
-    else:
-        person.press("down", "down", "down", "select")
 
 
 def given_position_sent(phone, number, case, since, timeout=20):

@@ -58,6 +58,7 @@ def scenario(phone, case: Damage, references) -> None:
     ready(phone)
     # The first screen has to say it. A person must not have to look for it.
     phone.look(references, f"damage-notice-{case.spot.replace(' ', '-')}",
+               ("Some information was damaged", "Location sharing was turned off"),
                [CLOCK, HOME_CLOCK])  # fmt: skip
     # Put the news away. At home this key does nothing.
     phone.press("back")
@@ -78,7 +79,8 @@ def scenario(phone, case: Damage, references) -> None:
             raise AssertionError(f"The message from {number} is gone. Found {found}")
     person.open("contacts")
     lost = "-one-lost" if case.spot == "contact" else ""
-    phone.look(references, f"damage-contacts{lost}", [CLOCK])
+    says = ("Ada",) if lost else ("Ada", "Pat")
+    phone.look(references, f"damage-contacts{lost}", ("New contact", *says), [CLOCK])
 
 
 def share_with_first(phone, person):

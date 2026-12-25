@@ -66,7 +66,8 @@ def scenario(phone, case: Incoming, references) -> None:
     ready(phone)
     person = Person(phone, case.way)
     reader = given_reader(phone, person, references)
-    phone.look(references, "home-nothing-new", [CLOCK, HOME_CLOCK])
+    phone.look(references, "home-nothing-new", ("Contacts", "Settings"),
+               [CLOCK, HOME_CLOCK], never=("unread", "missed"))  # fmt: skip
     mark = phone.record.mark()
     ids = phone.modem.deliver_sms(
         case.sender,
@@ -91,7 +92,8 @@ def scenario(phone, case: Incoming, references) -> None:
     phone.show("opened")
     if case.named and case.power_loss_after is None:
         slug = re.sub("[^A-Za-z0-9]+", "-", case.name.split(",")[0])
-        phone.look(references, f"incoming-{slug}-{case.way}", [CLOCK, TIMES])
+        phone.look(references, f"incoming-{slug}-{case.way}",
+                   (case.sender, "you can't reply"), [CLOCK, TIMES])  # fmt: skip
     if case.named:
         reader.window = NO_REPLY
     shown = read_conversation(phone, person, reader)
@@ -117,7 +119,7 @@ def given_reader(phone, person, references):
     setter.open("messages")
     setter.row(1)
     time_line = (0, 340, 240, 40)
-    screen = phone.look(references, "calibration", [CLOCK, time_line])
+    screen = phone.look(references, "calibration", (number, *text.split()), [CLOCK, time_line])
     reader = Reader(person.way)
     reader.learn(screen, text.replace(" ", ""))
     setter.back(2)

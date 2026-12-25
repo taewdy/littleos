@@ -10,13 +10,16 @@ from dataclasses import dataclass
 from itertools import product
 from pathlib import Path
 
-from person import CLOCK, DURATION, KEYPAD, Person, ready
+from person import CLOCK, DURATION, KEYPAD, Person, ready, taps
+from words import available, below, plain, read
 
 ACTIONS = ("answer and end", "dial", "dial and cancel")
 FRIEND = "+15550100"
 # The phone waits at most a second for the text. The rest allows for a slow host.
 # A silent modem cannot hear anything before the text is finished.
 LIMIT = 3.0
+FIRST, SECOND = "Hello", "Next"
+NOT_SENT = ("Notsent",)
 
 
 @dataclass(frozen=True)
@@ -84,30 +87,30 @@ def text_in_flight(phone, person, case, references):
         time.sleep(0.5)
         measured(phone, "answer", lambda: person.press("call"),
                  "answered_by_phone", listens_at, mark)  # fmt: skip
-        phone.show("answered")
+        phone.says("answered", "In call", FRIEND)
         # Keys do nothing for 0.4 s after a call screen changes.
         time.sleep(0.6)
         measured(phone, "hang up", lambda: person.press("end"),
                  "ended_by_phone", listens_at, mark)  # fmt: skip
-        phone.show("ended")
+        phone.says("ended", "Call ended", FRIEND)
         return
     mark = phone.record.mark()
     phone.press(*"000")
     if case.action == "dial":
         measured(phone, "dial 000", lambda: person.press("call"),
                  "dial_attempt", listens_at, mark)  # fmt: skip
-        phone.show("dialled")
+        phone.says("dialled", "000", "End call", never=("Call ended",))
         numbers = [event.number for event in phone.record.find("dial_attempt")]
         if numbers != ["000"]:
             raise AssertionError(f"Dialled {numbers}, expected 000 once")
         return
     person.press("call")
     time.sleep(1.5)
-    phone.show("calling")
+    phone.says("calling", "000")
     person.press("end")
     # Long enough for the modem to have caught up with everything.
     time.sleep(max(listens_at - time.time(), 0) + 12)
-    phone.show("cancelled")
+    phone.says("cancelled", never=("Calling", "Ringing", "In call", "Still trying", "End call"))
     if phone.modem.call is not None:
         raise AssertionError("A cancelled call to 000 is up")
 
@@ -160,7 +163,7 @@ def hang_up_refused(phone, person, case, references):
     time.sleep(0.5)
     person.press("call")
     phone.record.wait("answered_by_phone", 10, since=mark)
-    phone.show("in a call")
+    phone.says("in a call", "In call", FRIEND)
     phone.modem.refuse_hang_up = 1000 if never else 2
     time.sleep(0.6)
     person.press("end")
@@ -168,50 +171,92 @@ def hang_up_refused(phone, person, case, references):
     while time.monotonic() < deadline and phone.modem.call:
         # Looked at before and after, as the call may end in between.
         screen = phone.glance()
-        ended = references.approve is False and references.matches(
-            "call-ended-number", screen, [CLOCK, DURATION]
-        )
-        if ended and phone.modem.call:
+        if says_ended(phone, screen) and phone.modem.call:
             phone.show("claims to have ended")
             raise AssertionError("The screen says the call ended, but the line is open")
         time.sleep(0.2)
-    phone.show("after the red key")
     tries = len(phone.record.find("hang_up_refused", since=mark))
     phone.measurements["attempts to hang up"] = tries
     if never:
         if tries < 2:
             raise AssertionError(f"The phone tried to hang up only {tries} time(s)")
+        phone.says("still up", "still trying to end the call", never=("Call ended",))
         return
     phone.record.wait("ended_by_phone", 1, since=mark)
-    phone.look(references, "call-ended-number", [CLOCK, DURATION])
+    # A normal end puts itself away after five seconds.
+    phone.look(references, "call-ended-number", ("Call ended", FRIEND), [CLOCK, DURATION])
+
+
+def says_ended(phone, screen) -> bool:
+    return bool(phone.complaint(screen, never=("Call ended",)))
 
 
 def late_result(phone, person, case, references):
     """Given a text whose result comes after the phone has given up on it
-    When a second text is waiting for its own result, and never goes out
-    Then the late result does not make the second one look sent.
+    When a second text is waiting in the same conversation, and never goes out
+    Then the late result belongs to the first text alone
+    And the second never looks sent, and in the end says that it was not.
     """
     phone.modem.silent_while_sending = case.silent
-    phone.modem.result_delay = 66.0
+    phone.modem.result_delay = 75.0
     phone.modem.on_send(report=None)
-    write(phone, person, "44")
+    write(phone, person, taps(FIRST))
     submitted = phone.record.wait("sms_submitted", 10)
-    # The phone stops waiting after 60 seconds (modem.md).
-    time.sleep(max(submitted.at + 61.5 - time.time(), 0))
-    phone.press("up")
-    phone.show("gave up on the first")
-    phone.press("down", "down")
+    # The phone stops waiting after 60 seconds, and still knows a late result
+    # two minutes later (modem.md).
+    stay_awake(phone, submitted.at + 62 - time.time())
+    states(phone, "gave up on the first", {FIRST: NOT_SENT})
     mark = phone.record.mark()
     phone.modem.on_send("ignore")
-    phone.press(*"66")
-    time.sleep(1.2)
-    phone.press("6", "6", "6", "select", "select")
-    phone.record.wait("sms_sent", 20, text="H")
-    phone.settled(still_for=2, ignore=[CLOCK])
-    phone.show("after the late result")
-    if phone.record.find("sms_sent", text="No", since=mark):
+    person.strokes(taps(SECOND))
+    person.send()
+    states(phone, "second is waiting", {FIRST: NOT_SENT, SECOND: ("Sending",)})
+    phone.record.wait("sms_sent", 20, text=FIRST)
+    states(phone, "after the late result", {FIRST: ("Sent",), SECOND: ("Sending",)})
+    # The second may be handed over now, but the network never confirms it.
+    stay_awake(phone, 70)
+    if phone.record.find("sms_sent", text=SECOND, since=mark):
         raise AssertionError("The second text went out, so nothing was tested")
-    time.sleep(62)
-    phone.press("up", "down")
-    # First text: sent late or failed, both are honest. Second: must be failed.
-    phone.look(references, f"late-result{'-silent' * case.silent}", [CLOCK])
+    states(phone, "in the end", {FIRST: ("Sent",), SECOND: NOT_SENT})
+    name = f"late-result{'-silent' * case.silent}"
+    phone.look(references, name, (FIRST, SECOND, "Not sent"),
+               [CLOCK, (0, 230, 300, 200)])  # fmt: skip
+
+
+def stay_awake(phone, seconds):
+    """Keep the display lit, which goes dark after a minute without a key."""
+    until = time.time() + seconds
+    while (left := until - time.time()) > 0:
+        phone.press("up", "down")
+        time.sleep(min(left, 20))
+
+
+def states(phone, step, wanted):
+    """Each message must have its own state right below it."""
+    if not available():
+        phone.words_unchecked += 1
+        return phone.show(step)
+    deadline = time.monotonic() + 8
+    while True:
+        lines = read(phone.settled())
+        try:
+            shown = {text: below(lines, text) for text in wanted}
+            wrong = [
+                f"{text!r} says {shown[text]!r}, not {allowed}"
+                for text, allowed in wanted.items()
+                if not is_state(shown[text], allowed)
+            ]
+        except AssertionError as error:
+            wrong = [str(error)]
+        if not wrong or time.monotonic() > deadline:
+            break
+        time.sleep(0.2)
+    phone.show(step)
+    if wrong:
+        raise AssertionError(f"{step}: {'; '.join(wrong)}")
+
+
+def is_state(line, allowed) -> bool:
+    """The line is a time and a state. "Not sent" must not pass for "Sent"."""
+    words = "".join(c for c in plain(line) if c.isalpha())
+    return any(words.startswith(plain(state)) for state in allowed)

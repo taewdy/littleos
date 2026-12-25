@@ -91,6 +91,8 @@ def main() -> int:
                 resets = phone.simulator.resets
                 note = f" ({resets} QEMU reconnect worked around)" if resets else ""
                 print(f"PASS {group}: {case.name}{note}", flush=True)
+            if phone.words_unchecked:
+                print(f"     WORDS NOT CHECKED on {phone.words_unchecked} screens, needs macOS")
             for what, value in phone.measurements.items():
                 shown = f"{value:.2f} s" if isinstance(value, float) else value
                 print(f"     {what}: {shown}", flush=True)

@@ -19,6 +19,7 @@ from pathlib import Path
 from disk import after_power_loss, logged_disk, read_log
 from exceptions import ExceptionLog
 from screen import Screen
+import words
 
 import qemu  # noqa: F401  Adds the simulator to the import path.
 from phone import devices, ensure_disk, machine
@@ -37,6 +38,10 @@ KEYS = {
 }  # fmt: skip
 
 
+def slug(step: str) -> str:
+    return "".join(c if c.isalnum() else "-" for c in step.lower()).strip("-")
+
+
 class Handset:
     """Use as a context manager. The disk and the network outlive the phone's power."""
 
@@ -45,6 +50,7 @@ class Handset:
         self.allowed_service_faults = 0
         # What a scenario found worth telling people, by name.
         self.measurements = {}
+        self.words_unchecked = 0
         self._clock_set, self._clock_since = None, 0.0
         self.serial_expected = GREETING
         self.disk, self.disk_log = results / "phone.img", results / "disk.log"
@@ -300,39 +306,80 @@ class Handset:
             time.sleep(0.1)
         self.settled()
 
-    def look(self, references, name, ignore=(), timeout=8.0, news=0.0) -> Screen:
-        """Save a picture and compare it with the approved one of that name.
+    def look(
+        self, references, name, says, ignore=(), timeout=8.0, never=(), change=False
+    ) -> Screen:
+        """Save a picture, compare it with the approved one, and check its words.
 
-        Waits for the approved picture, since news reaches the screen in its own
-        time. A picture that never comes fails. While collecting a candidate there
-        is nothing to wait for, so it takes the first new screen, or the one after
-        `news` seconds when several follow each other.
+        `says` are phrases that must be on the screen and `never` must not, whatever
+        picture was approved. Waits for both, since news reaches the screen in its own
+        time. While collecting a candidate only the words tell when it is there. For
+        news without words, `change` waits for the screen to differ from the last one.
         """
+        if not says or isinstance(says, str):
+            raise ValueError("Expected phrases that tell this screen from others")
+        if references.approve and not words.available():
+            raise RuntimeError("Candidates need text recognition, so collect them on macOS")
+        first = references.approve and name not in references.used
         deadline = time.monotonic() + timeout
-        screen = self.settled(ignore)
-        if name not in references.used and references.approve:
-            time.sleep(news)
-            patience = time.monotonic() + 15
-            while self._seen and time.monotonic() < patience:
-                if self.glance().without(ignore) != self._seen.without(ignore):
+        while change and first and self._seen and self.glance().without(ignore) == self._seen.without(ignore):
+            self.check()
+            if time.monotonic() > deadline:
+                raise AssertionError(f"The screen did not change for {name}")
+            time.sleep(0.1)
+        while True:
+            screen = self.settled(ignore, still_for=0.8 if first else 0.3)
+            wrong = ""
+            if first or references.matches(name, screen, ignore):
+                wrong = self.complaint(screen, says, never)
+                if not wrong:
                     break
-                time.sleep(0.1)
-            screen = self.settled(ignore, still_for=0.8)
-        else:
-            while not references.matches(name, screen, ignore):
-                if time.monotonic() > deadline:
-                    break
-                time.sleep(0.2)
-                screen = self.settled(ignore)
+            if time.monotonic() > deadline:
+                break
+            time.sleep(0.2)
         self.steps += 1
         self._save(name, screen)
+        if wrong:
+            raise AssertionError(f"{name}: {wrong}")
         references.check(name, screen, self.results, ignore)
         return screen
+
+    def says(self, step: str, *says, never=(), timeout=8.0) -> Screen:
+        """Like `show`, and the screen has to say this. Needs no approved picture."""
+        deadline = time.monotonic() + timeout
+        while True:
+            screen = self.settled()
+            wrong = self.complaint(screen, says, never)
+            if not wrong or time.monotonic() > deadline:
+                break
+            time.sleep(0.2)
+        self.steps += 1
+        self._save(slug(step), screen)
+        if wrong:
+            raise AssertionError(f"{step}: {wrong}")
+        return screen
+
+    def tap_label(self, label, usual):
+        """Touch the button that says this. Its usual place serves where nothing reads."""
+        if not words.available():
+            return self.touch(*usual)
+        for _ in range(4):
+            for line in words.read(self.settled()):
+                if words.plain(line.text) == words.plain(label):
+                    return self.touch(*line.middle)
+            self.drag((240, 600), (240, 480))
+        raise AssertionError(f"No button says {label!r}")
+
+    def complaint(self, screen, says, never=()) -> str:
+        if not words.available():
+            self.words_unchecked += 1
+            return ""
+        return words.complaint(words.read(screen), says, never)
 
     def show(self, step: str, ignore=()) -> Screen:
         """Settle, save a numbered picture for people, and return the screen."""
         self.steps += 1
-        name = "".join(c if c.isalnum() else "-" for c in step.lower()).strip("-")
+        name = slug(step)
         try:
             screen = self.settled(ignore)
         except AssertionError:

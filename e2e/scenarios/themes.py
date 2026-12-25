@@ -4,10 +4,8 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
-from person import CLOCK, DURATION, LIST, WAYS, Person, home_picture, ready
-
-# In the order of the list.
-THEMES = ("light", "dark", "terminal")
+from person import APPEARANCES as THEMES
+from person import CLOCK, DURATION, WAYS, Person, home_picture, ready
 
 
 @dataclass(frozen=True)
@@ -35,17 +33,18 @@ def scenario(phone, case: Theme, references) -> None:
     ready(phone)
     person = Person(phone, case.way)
     person.open("settings")
-    person.row(2)
     # A new phone is light, so choosing that means coming back to it.
     for theme in ("dark", "light") if case.theme == "light" else (case.theme,):
         before = phone.settled()
-        at = THEMES.index(theme)
-        if person.by_touch:
-            person.tap(240, LIST + 92 * at)
-        else:
-            person.press("up", "up", *["down"] * at, "select")
+        person.appearance(theme)
         phone.changed_from(before, [CLOCK])
-    phone.look(references, f"theme-{case.theme}", [CLOCK])
+        if theme != case.theme:
+            person.back()
+            person.top()
+    screen = phone.look(references, f"theme-{case.theme}",
+                        (*THEMES, "In use"), [CLOCK])  # fmt: skip
+    if screen.dark() != (case.theme != "light"):
+        raise AssertionError(f"The screen is not {case.theme}")
     person.back(2)
     home_picture(phone, references, f"theme-{case.theme}-home")
     phone.cut_power_losing_unflushed_writes()
@@ -60,23 +59,23 @@ def tour(phone, person, case, references):
     phone.modem.set_position(-33.8568, 151.2153, 12, 1772600760)
     person.new_contact("Pat", "15550100")
     person.open("contacts")
-    phone.look(references, f"{prefix}-contacts", [CLOCK])
+    phone.look(references, f"{prefix}-contacts", ("New contact", "Pat", "15550100"), [CLOCK])
     person.back()
 
     phone.modem.ring("15550100")
-    phone.look(references, f"{prefix}-incoming", [CLOCK])
+    phone.look(references, f"{prefix}-incoming", ("Incoming call", "Pat", "Decline"), [CLOCK])
     person.answer()
     phone.record.wait("answered_by_phone", 8)
-    phone.look(references, f"{prefix}-in-call", [CLOCK, DURATION])
+    phone.look(references, f"{prefix}-in-call", ("In call", "Pat"), [CLOCK, DURATION])
     person.end_call()
     phone.record.wait("ended_by_phone", 8)
-    phone.look(references, f"{prefix}-ended", [CLOCK, DURATION])
+    phone.look(references, f"{prefix}-ended", ("Call ended", "Pat"), [CLOCK, DURATION])
     person.end_call()
     phone.settled()
 
     (part,) = phone.modem.deliver_sms("15550100", "안녕하세요")
     phone.record.wait("sms_acknowledged", 20, id=part)
-    home_picture(phone, references, f"{prefix}-unread")
+    home_picture(phone, references, f"{prefix}-unread", "1 unread")
     person.open("messages")
     person.row(1)
     for _ in range(3):
@@ -88,7 +87,8 @@ def tour(phone, person, case, references):
     if sent.text != "안녕하세요":
         raise AssertionError(f"Sent {sent.text!r}")
     phone.look(references, f"{prefix}-conversation-{case.way}",
-               [CLOCK, (0, 238, 250, 32), (0, 320, 326, 50)], 15, news=4)  # fmt: skip
+               ("Pat", "안녕하세요", "Delivered"),
+               [CLOCK, (0, 238, 250, 32), (0, 320, 326, 50)], 15)  # fmt: skip
     person.back(2)
 
     person.open("settings")
@@ -105,4 +105,4 @@ def tour(phone, person, case, references):
     phone.record.wait("position_read", 15)
     phone.show("sharing")
     person.back(2)
-    home_picture(phone, references, f"{prefix}-sharing")
+    home_picture(phone, references, f"{prefix}-sharing", "Sharing location")

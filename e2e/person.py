@@ -19,6 +19,7 @@ KEYPAD, TOUCH = "keypad", "touch"
 WAYS = (KEYPAD, TOUCH)
 HOME = ("phone", "messages", "contacts", "settings")
 SETTINGS = ("language", "text size", "appearance", "24-hour clock", "time zone", "sharing")
+APPEARANCES = ("light", "dark", "terminal")
 # A pause ends one letter when the next is on the same key.
 LETTER_PAUSE = 1.2
 LETTERS = {
@@ -82,6 +83,11 @@ class Person:
             self.press(*["down"] * at, "select")
         self.phone.settled()
 
+    def top(self):
+        """Put the focus on the first row. A finger needs no focus."""
+        if not self.by_touch:
+            self.press(*["up"] * 6)
+
     def confirm(self, y=234):
         """The safe answer has the focus, so agreeing takes a deliberate move."""
         self.tap(240, y) if self.by_touch else self.press("up", "select")
@@ -139,6 +145,28 @@ class Person:
         self.phone.changed_from(form, [CLOCK, BELOW_TITLE], timeout=12)
         self.back()
 
+    def appearance(self, name):
+        """From the top of the settings and back to them."""
+        self.row(2)
+        self.tap(240, LIST + 92 * APPEARANCES.index(name)) if self.by_touch else self.press(
+            "up", "up", *["down"] * APPEARANCES.index(name), "select"
+        )
+        self.phone.settled()
+
+    # Location sharing, once it is on: people, how often, stop, send now.
+
+    def stop_sharing(self):
+        if self.by_touch:
+            self.phone.tap_label("Stop sharing", (240, 581))
+        else:
+            self.press(*["up"] * 4, "down", "down", "select")
+
+    def send_location_now(self):
+        if self.by_touch:
+            self.phone.tap_label("Send now", (240, 664))
+        else:
+            self.press(*["up"] * 4, "down", "down", "down", "select")
+
     # Calls. Buttons are stacked from the bottom, ending always lowest.
 
     # Input is ignored for 400 ms after a call takes the screen, and nobody reacts
@@ -153,10 +181,11 @@ class Person:
         self.tap(240, 732) if self.by_touch else self.press("end")
 
 
-def home_picture(phone, references, name, timeout=8.0):
+def home_picture(phone, references, name, *says, timeout=8.0, never=()):
     """The home screen, with the focus put on its first row to be comparable."""
     phone.press("up", "up", "up")
-    phone.look(references, name, [CLOCK, HOME_CLOCK], timeout)
+    says = ("Contacts", "Settings", *says)
+    phone.look(references, name, says, [CLOCK, HOME_CLOCK], timeout, never)
 
 
 def ready(phone):

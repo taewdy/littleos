@@ -55,9 +55,8 @@ def scenario(phone, case: Dialling, references) -> None:
         phone.record.wait("ended_by_phone", 5, since=mark, number=case.number)
     else:
         phone.record.wait("dial_failed", 5, since=mark, number=case.number)
-        phone.look(
-            references, f"dial-refused-{case.number}-{case.network}", [CLOCK]
-        )
+        name = f"dial-refused-{case.number}-{case.network}"
+        phone.look(references, name, ("didn't go through", case.number), [CLOCK])
     phone.record.never("dial_attempt", 1, since=phone.record.mark())
     phone.check()
 

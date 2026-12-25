@@ -69,14 +69,16 @@ def scenario(phone, case: Crash, references) -> None:
 
     then_moment_recovers(phone, person, case, before)
     home = "crash-home-sharing" if sharing else "crash-home"
-    home_picture(phone, references, home, 20)
+    says = ("1 unread", *["Sharing location"] * sharing)
+    home_picture(phone, references, home, *says, timeout=20)
     then_phone_works(phone, person)
     phone.cut_power_losing_unflushed_writes()
     phone.allowed_service_faults = 0
     ready(phone)
-    home_picture(phone, references, f"{home}-later", 20)
+    home_picture(phone, references, f"{home}-later", "2 unread", *says[1:], timeout=20)
     person.open("contacts")
-    phone.look(references, f"crash-contacts{'-sharing' * sharing}", [CLOCK])
+    phone.look(references, f"crash-contacts{'-sharing' * sharing}",
+               ("New contact", "Pat", PAT), [CLOCK])  # fmt: skip
 
 
 def given_moment(phone, person, case):

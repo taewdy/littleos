@@ -10,6 +10,15 @@ from person import CLOCK, WAYS, Person, ready
 FATES = ("delivered", "sent", "refused then retried", "not delivered", "no network")
 
 
+# What the conversation says, and what would be untrue.
+STATES = {
+    "failed": ("Not sent", ("Delivered", "Sending")),
+    "not-delivered": ("Not sent", ("Delivered", "Sending")),
+    "sent": ("Sent", ("Not sent", "Delivered", "Sending")),
+    "delivered": ("Delivered", ("Not sent", "Sending")),
+}
+
+
 @dataclass(frozen=True)
 class Outgoing:
     name: str
@@ -58,12 +67,15 @@ def scenario(phone, case: Outgoing, references) -> None:
     person.send()
     slug = case.name.removesuffix(f"-{case.way}")
     # With keys on the screen there is less room, so touch has its own pictures.
-    def look(state, news=0):
+    def look(state):
         name = f"sms-{slug}-{state}-{case.way}"
-        phone.look(references, name, [CLOCK, times(state)], 45, news)
+        says, never = STATES[state]
+        # Of a long text only the end may be on the screen.
+        short = (case.text,) if len(case.text) < 20 else ()
+        phone.look(references, name, (says, "Pat", *short), [CLOCK, times(state)], 75, never)
 
     if case.fate in ("refused then retried", "no network"):
-        look("failed", 40 if case.fate == "no network" else 3)
+        look("failed")
         if phone.record.find("sms_sent"):
             raise AssertionError("The network took a message it should have refused")
         phone.modem.restore_network()
@@ -73,15 +85,15 @@ def scenario(phone, case: Outgoing, references) -> None:
         else:
             person.press("up", "select")
         sent_once(phone, case)
-        look("delivered", 4)
+        look("delivered")
         return
     sent_once(phone, case)
     if case.fate == "sent":
         look("sent")
         phone.modem.release_reports()
-        look("delivered", 4)
+        look("delivered")
     else:
-        look(case.fate.replace(" ", "-"), 4)
+        look(case.fate.replace(" ", "-"))
 
 
 def times(state):
