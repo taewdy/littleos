@@ -59,15 +59,16 @@ Limits, with the longest times measured on the emulated phone:
 
 | Program | Turn limit | Longest turn, fast | Longest turn, slow | Hold limit | Longest hold, slow |
 | --- | --- | --- | --- | --- | --- |
-| init | 2 s | 0.002 s | 0.007 s | 5 s | takes no calls |
-| data | 5 s | 0.21 s | 0.42 s | 8 s | 0.45 s |
-| phone | 2 s | 0.008 s | 0.010 s | 6 s | 0.21 s measured, 3 s by design |
-| location | 2 s | 0.003 s | 0.011 s | 5 s | 0.004 s |
+| init | 2 s | 0.02 s | 0.06 s | 5 s | takes no calls |
+| data, blank 64 MiB disk | 5 s | 0.34 s | 0.91 s | 8 s | 0.91 s |
+| data, full store | 5 s | 0.12 s | 0.42 s | 8 s | 0.45 s |
+| phone | 2 s | 0.008 s | 0.02 s | 6 s | 0.21 s measured, 3 s by design |
+| location | 2 s | 0.006 s | 0.013 s | 5 s | 0.005 s |
 | ui | 3 s | 0.10 s | 0.28 s | 5 s | takes no calls |
 
-"Fast" is QEMU 11.1.4 on an Apple silicon Mac, "slow" the same with macOS background priority, which was 3 to 4 times slower. The data disk held 10,000 messages in 5,001 conversations, 500 contacts and 500 calls, with its journal full, so that recovery read all of it and the next change caused a compaction. Data's longest turn is recovery on the full disk when slow, and the check of a blank 64 MiB disk when fast. The rest covers start-up, all four lists, the longest conversation, 12 long texts at once, calls and 15 seconds of dragging without a pause. Phone's design limit is `POSITION_LIMIT`.
+"Fast" is QEMU 11.1.4 on an Apple silicon Mac, "slow" the same with macOS background priority, which was about 3 times slower. Each figure is the longest of two or more runs, and most include the kernel's work on system calls. The full store held 10,000 messages in 5,001 conversations, 500 contacts and 500 calls, with its journal full, so that recovery read all of it and the next change caused a compaction. The rest covers start-up, all four lists, the longest conversation, 12 long texts at once, calls and 15 seconds of dragging without a pause. Phone's design limit is `POSITION_LIMIT`.
 
-Every turn limit is at least ten times the longest slow turn. Data's is generous because a recovery that is cut short would be cut short again after every restart. A build with `--features trace` prints each new longest turn and hold, so that the limits can be checked again. They must be measured again on a handset.
+The turn limits of the other programs are at least ten times their longest slow turn. Data's is five times, because it checks a whole blank disk in one turn. **That turn grows with the disk, so on a large enough blank disk, 4 GiB in a review, data is ended after every restart and never starts.** Until that is changed, the limit holds only for disks like the 64 MiB one of the virtual phone. A recovery that is cut short is cut short again after every restart in the same way, so data's limit must stay well above its longest turn. A build with `--features trace` prints each new longest turn and hold, so that the limits can be checked again. They must be measured again on a handset.
 
 Not covered: a program that keeps coming back to `Receive` but does nothing useful with what it gets, unless it holds a call. A loop made mostly of waiting for the disk or for another program is found late, because only its own CPU time counts.
 
