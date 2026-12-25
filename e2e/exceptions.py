@@ -39,10 +39,20 @@ SERVICE_FAULTS = [
 MAX_LINE = 4096
 
 
+def _whole(entry):
+    return b"".join(line.pattern + rb"\n" for line in entry)
+
+
+# One complete ordinary entry. Busy phones log hundreds of thousands of lines a second.
+ORDINARY = re.compile(
+    b"(?P<irq>" + _whole(IRQ) + b")|(?P<svc>" + _whole(SVC) + b")|" + _whole(RETURN)
+)
+
+
 class ExceptionLog:
     """Reads a growing log. Call check() often; it raises on the first bad line."""
 
-    def __init__(self, path: Path, allowed_service_faults: int = 0):
+    def __init__(self, path: Path | None = None, allowed_service_faults: int = 0):
         self.path = path
         self.allowed_service_faults = allowed_service_faults
         self.interrupts = self.system_calls = self.service_faults = 0
@@ -55,9 +65,22 @@ class ExceptionLog:
             stream.seek(self._offset)
             data = stream.read()
         self._offset += len(data)
-        *lines, self._partial = (self._partial + data).split(b"\n")
-        for line in lines:
-            self._line(line)
+        self.feed(data)
+
+    def feed(self, data: bytes):
+        data, at = self._partial + data, 0
+        while True:
+            if not self._expected and (entry := ORDINARY.match(data, at)):
+                self.interrupts += entry["irq"] is not None
+                self.system_calls += entry["svc"] is not None
+                at = entry.end()
+                continue
+            end = data.find(b"\n", at)
+            if end < 0:
+                break
+            self._line(data[at:end])
+            at = end + 1
+        self._partial = data[at:]
         if len(self._partial) > MAX_LINE:
             self._fail(self._partial)
 

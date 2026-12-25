@@ -45,6 +45,25 @@ QEMU prints an ESR value for interrupts, but it is left over from an earlier exc
 
 [guests.py](guests.py) holds tiny hand-encoded guests that behave well or fail in ten known ways. [test_exceptions.py](test_exceptions.py) runs them in QEMU to show that real faults are still caught.
 
+## Phone scenarios
+
+```sh
+python3 run_phone.py --image ELF [--only dialling] [--match TEXT]
+```
+
+A scenario holds the phone as a person would. [handset.py](handset.py) presses keys and touches the screen through QMP, takes a numbered picture at every step, cuts the power and switches on again with the same disk. The [simulator](../sim/README.md) records what the phone did. The clock is fixed so that pictures repeat. Each step also applies the exception and serial criteria above. Pictures and logs go to `results/phone/`.
+
+| Scenario | Requirement | Cases |
+| --- | --- | --- |
+| [dialling](scenarios/dialling.py) | TEL-001 | Ordinary and emergency numbers in every SIM and network state. Each must reach the modem |
+| [incoming_sms](scenarios/incoming_sms.py) | MSG-001, REL-001 | Named senders, long, Korean, emoji, reordered and repeated parts, each again with power lost between any two parts |
+
+**These have not yet run on a real phone image.** So far they are checked against a scripted phone, including one that makes known mistakes. Calls to emergency numbers go only to the simulator and say nothing about real emergency calling.
+
+Pictures are compared with approved ones in `references/`. A missing one fails. `--approve` saves the current pictures and always exits 1, because approving is not testing. Look at every picture before committing it.
+
+Killing QEMU does not lose writes that the guest forgot to flush. [disk.py](disk.py) therefore records writes with QEMU's blklogwrites driver and rebuilds the disk from flushed ones only.
+
 ## Extend coverage
 
 - For another machine, add a distinct CPU name or positive memory size to the JSON arrays. All combinations run. The default matrix has two CPUs, two memory sizes, and runs without and with phone devices. Keep the test of the default matrix in [test_runner.py](test_runner.py) in sync with deliberate coverage changes.

@@ -1,0 +1,4 @@
+{
+  "numbers": ["000", "112", "119", "5550100"],
+  "networks": ["home", "sms_only", "denied", "searching", "no_sim"]
+}
