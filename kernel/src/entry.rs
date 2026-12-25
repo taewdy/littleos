@@ -1,0 +1,283 @@
+//! Entry points, exception vectors and address translation setup.
+//! System register fields are from Arm ARM DDI 0487, section D24.2.
+
+use crate::machine::Virt;
+use crate::virt;
+use core::arch::asm;
+use littleos_abi::Error;
+use littleos_kernel::frames::{FRAME, Frames};
+use littleos_kernel::kernel::Trap;
+use littleos_kernel::paging::{self, Access, BLOCK, Kind, attributes};
+
+// SAFETY: The single CPU enters at _start at EL1 with interrupts masked and the
+// MMU off. The ELF loader provides zero-filled BSS and the linker reserves
+// 16-byte aligned stacks. The vector table has 16 entries of 128 bytes and is
+// 2 KiB aligned. Traps from EL0 always find SP_EL1 at __stack_top, because
+// kernel code returns to EL0 only through `restore`. The frame layout matches
+// `kernel::Frame`. Fatal vectors discard the interrupted context, switch to
+// their own stack and never return.
+core::arch::global_asm!(
+    r#"
+    .section .text.boot, "ax"
+    .global _start
+_start:
+    adrp x0, __stack_top
+    add x0, x0, :lo12:__stack_top
+    mov sp, x0
+    adrp x0, vectors
+    add x0, x0, :lo12:vectors
+    msr vbar_el1, x0
+    isb
+    bl {main}
+    sub sp, sp, #288
+    mov x0, sp
+    bl {first}
+restore:
+    ldp x9, x10, [sp, #248]
+    ldp x11, x12, [sp, #264]
+    msr sp_el0, x9
+    msr elr_el1, x10
+    msr spsr_el1, x11
+    msr tpidr_el0, x12
+    ldp x0, x1, [sp, #0]
+    ldp x2, x3, [sp, #16]
+    ldp x4, x5, [sp, #32]
+    ldp x6, x7, [sp, #48]
+    ldp x8, x9, [sp, #64]
+    ldp x10, x11, [sp, #80]
+    ldp x12, x13, [sp, #96]
+    ldp x14, x15, [sp, #112]
+    ldp x16, x17, [sp, #128]
+    ldp x18, x19, [sp, #144]
+    ldp x20, x21, [sp, #160]
+    ldp x22, x23, [sp, #176]
+    ldp x24, x25, [sp, #192]
+    ldp x26, x27, [sp, #208]
+    ldp x28, x29, [sp, #224]
+    ldr x30, [sp, #240]
+    add sp, sp, #288
+    eret
+    dsb nsh
+    isb
+
+save:
+    stp x2, x3, [sp, #16]
+    stp x4, x5, [sp, #32]
+    stp x6, x7, [sp, #48]
+    stp x8, x9, [sp, #64]
+    stp x10, x11, [sp, #80]
+    stp x12, x13, [sp, #96]
+    stp x14, x15, [sp, #112]
+    stp x16, x17, [sp, #128]
+    stp x18, x19, [sp, #144]
+    stp x20, x21, [sp, #160]
+    stp x22, x23, [sp, #176]
+    stp x24, x25, [sp, #192]
+    stp x26, x27, [sp, #208]
+    stp x28, x29, [sp, #224]
+    str x30, [sp, #240]
+    mrs x9, sp_el0
+    mrs x10, elr_el1
+    mrs x11, spsr_el1
+    mrs x12, tpidr_el0
+    stp x9, x10, [sp, #248]
+    stp x11, x12, [sp, #264]
+    mov x0, sp
+    bl {trap}
+    b restore
+
+die:
+    adrp x1, __fault_stack_top
+    add x1, x1, :lo12:__fault_stack_top
+    mov sp, x1
+    mrs x1, esr_el1
+    mrs x2, elr_el1
+    mrs x3, far_el1
+    b {fatal}
+
+    .macro fatal_vector number
+    .balign 128
+    mov x0, #\number
+    b die
+    .endm
+    .macro user_vector interrupt
+    .balign 128
+    sub sp, sp, #288
+    stp x0, x1, [sp]
+    mov x1, #\interrupt
+    b save
+    .endm
+
+    .balign 2048
+vectors:
+    fatal_vector 0
+    fatal_vector 1
+    fatal_vector 2
+    fatal_vector 3
+    fatal_vector 4
+    fatal_vector 5
+    fatal_vector 6
+    fatal_vector 7
+    user_vector 0
+    user_vector 1
+    fatal_vector 10
+    fatal_vector 11
+    fatal_vector 12
+    fatal_vector 13
+    fatal_vector 14
+    fatal_vector 15
+    .balign 128
+
+    .section .stack, "aw", %nobits
+    .balign 16
+    .space 65536
+    "#,
+    main = sym crate::kernel_main,
+    first = sym crate::first,
+    trap = sym crate::user_trap,
+    fatal = sym crate::fatal,
+);
+
+unsafe extern "C" {
+    static __text_start: u8;
+    static __text_end: u8;
+    static __data_start: u8;
+    static __stack_guard: u8;
+    static __image_end: u8;
+}
+
+pub(super) fn image_end() -> u64 {
+    &raw const __image_end as u64
+}
+
+/// Identity mappings for the kernel image, RAM behind it and device registers.
+pub(super) fn map_kernel(
+    memory: &mut Virt,
+    frames: &mut Frames,
+    ram_end: u64,
+) -> Result<u64, Error> {
+    let root = paging::create(memory, frames).ok_or(Error::NoMemory)?;
+    let text = &raw const __text_start as u64..&raw const __text_end as u64;
+    let data = &raw const __data_start as u64;
+    let guard = &raw const __stack_guard as u64;
+    let mut at = text.start;
+    while at < ram_end {
+        let access = if text.contains(&at) {
+            Access::Execute
+        } else if at < data {
+            Access::ReadOnly
+        } else {
+            Access::ReadWrite
+        };
+        let bits = attributes(Kind::KernelMemory, access);
+        if at >= image_end() && at.is_multiple_of(BLOCK) && ram_end - at >= BLOCK {
+            paging::map_block(memory, frames, root, at, at, bits)?;
+            at += BLOCK;
+            continue;
+        }
+        if at != guard {
+            paging::map(memory, frames, root, at, at, bits)?;
+        }
+        at += FRAME;
+    }
+    let bits = attributes(Kind::Device, Access::ReadWrite);
+    for range in virt::REGISTERS {
+        for page in range.step_by(FRAME as usize) {
+            paging::map(memory, frames, root, page, page, bits)?;
+        }
+    }
+    Ok(root)
+}
+
+/// Turn on translation, caches and the restrictions on EL0.
+pub(super) fn enable_mmu(root: u64) {
+    // 39-bit lower range with 4 KiB pages, write-back inner shareable walks.
+    // The upper range is disabled.
+    const TCR: u64 = 25 | 1 << 8 | 1 << 10 | 3 << 12 | 25 << 16 | 1 << 23 | 2 << 30;
+    // Bits that read as one on ARMv8.0.
+    const RESERVED: u64 = 1 << 11 | 1 << 20 | 1 << 22 | 1 << 23 | 1 << 28 | 1 << 29;
+    // MMU, data cache, stack alignment checks, instruction cache, EL0 use of
+    // DC ZVA, CTR_EL0, WFI and WFE, and write-implies-never-execute.
+    const CONTROL: u64 = RESERVED
+        | 1 << 0
+        | 1 << 2
+        | 1 << 3
+        | 1 << 4
+        | 1 << 12
+        | 1 << 14
+        | 1 << 15
+        | 1 << 16
+        | 1 << 18
+        | 1 << 19;
+    // SAFETY: `root` identity-maps the running code, stack, data and UART, so
+    // execution continues at the same addresses. Floating point stays trapped
+    // at both levels: no code here uses it. EL0 gets no counter, performance
+    // monitor or debug access.
+    unsafe {
+        asm!(
+            "mrs {range}, id_aa64mmfr0_el1",
+            "and {range}, {range}, #0xf",
+            "cmp {range}, #5",
+            "csel {range}, {range}, {five}, ls",
+            "orr {tcr}, {tcr}, {range}, lsl #32",
+            "msr mair_el1, {mair}",
+            "msr tcr_el1, {tcr}",
+            "msr ttbr0_el1, {root}",
+            "msr cpacr_el1, xzr",
+            "msr cntkctl_el1, xzr",
+            "msr pmuserenr_el0, xzr",
+            "msr mdscr_el1, xzr",
+            "msr tpidrro_el0, xzr",
+            "dsb sy",
+            "isb",
+            "tlbi vmalle1",
+            "ic iallu",
+            "dsb sy",
+            "isb",
+            "msr sctlr_el1, {control}",
+            "isb",
+            range = out(reg) _,
+            five = in(reg) 5_u64,
+            tcr = inout(reg) TCR => _,
+            mair = in(reg) paging::MEMORY_TYPES,
+            root = in(reg) root,
+            control = in(reg) CONTROL,
+            options(nostack),
+        );
+    }
+}
+
+/// What a synchronous exception from EL0 means.
+pub(super) fn classify() -> Trap {
+    let (syndrome, address): (u64, u64);
+    // SAFETY: Reads two registers the exception just set.
+    unsafe {
+        asm!("mrs {}, esr_el1", "mrs {}, far_el1", out(reg) syndrome, out(reg) address,
+            options(nomem, nostack, preserves_flags));
+    }
+    const SVC64: u64 = 0x15;
+    // Only `svc #0` is defined.
+    if syndrome >> 26 & 0x3f == SVC64 && syndrome & 0xffff == 0 {
+        Trap::SystemCall
+    } else {
+        Trap::Fault { syndrome, address }
+    }
+}
+
+/// Break the kernel on purpose.
+#[cfg(feature = "probe-stack")]
+pub(super) fn probe() {
+    #[allow(unconditional_recursion)]
+    fn deeper(n: u64) -> u64 {
+        let pad = core::hint::black_box([n; 64]);
+        deeper(n + 1) + pad[5]
+    }
+    core::hint::black_box(deeper(0));
+}
+
+/// Break the kernel on purpose.
+#[cfg(all(feature = "probe-text", not(feature = "probe-stack")))]
+pub(super) fn probe() {
+    // SAFETY: Not safe at all. The write must fault, which is the test.
+    unsafe { core::ptr::write_volatile((&raw const __text_start).cast_mut(), 0) };
+}

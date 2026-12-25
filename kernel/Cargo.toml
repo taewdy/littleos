@@ -1,0 +1,42 @@
+[package]
+name = "littleos-kernel"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+# Keep bare-metal builds separate from hosted userspace builds.
+[workspace]
+
+[features]
+# Debug text from the Log system call and user fault reports on serial.
+trace = []
+# Serial input 1 to 4 crashes data, phone, location or ui. For black-box
+# restart tests only. tools/build.py keeps it out of the shipped image.
+crash-test = []
+# Serial input makes the disk or display misbehave, see src/faults.rs. Also
+# never in the shipped image.
+fault-devices = []
+fault-small-disk = ["fault-devices"]
+# Deliberate kernel faults after boot, for tests/kernel_boot.py only.
+probe-stack = []
+probe-text = []
+
+[dependencies]
+littleos-abi = { path = "../crates/abi" }
+littleos-virtio = { path = "../crates/virtio" }
+
+[[bin]]
+name = "littleos-kernel"
+path = "src/main.rs"
+test = false
+bench = false
+
+[profile.release]
+panic = "abort"
+
+# Optimised host tests, still with every check.
+[profile.test]
+opt-level = 2
+debug-assertions = true
+overflow-checks = true

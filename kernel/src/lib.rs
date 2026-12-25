@@ -1,0 +1,23 @@
+//! Target-independent kernel logic, also compiled for host unit tests.
+#![no_std]
+#![forbid(unsafe_code)]
+
+#[cfg(test)]
+extern crate std;
+
+pub mod devices;
+pub mod elf;
+pub mod fdt;
+pub mod frames;
+pub mod hardware;
+pub mod input;
+pub mod kernel;
+pub mod paging;
+pub mod uart;
+
+#[cfg(test)]
+mod fake;
+/// The scripted virtio devices that also test the drivers themselves.
+#[cfg(test)]
+#[path = "../../crates/virtio/tests/fake/mod.rs"]
+mod virtio_fake;

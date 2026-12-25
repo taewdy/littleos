@@ -1,0 +1,4 @@
+{
+  "actions": ["stop sharing", "edit number", "delete contact"],
+  "contacts": [["Ada", "15550100"], ["Jem", "15550121"], ["Pat", "15550142"]]
+}

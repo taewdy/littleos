@@ -1,0 +1,57 @@
+[
+  {
+    "name": "named sender",
+    "sender": "LittleBank",
+    "named": true,
+    "text": "Your code is 1234"
+  },
+  {
+    "name": "named sender long Korean",
+    "sender": "Bank 24",
+    "named": true,
+    "text": "잔액 {n} ",
+    "repeat": 25
+  },
+  {
+    "name": "over 600 characters",
+    "sender": "+15550100",
+    "text": "{n} abcde ",
+    "repeat": 70
+  },
+  {
+    "name": "over 600 Korean characters",
+    "sender": "+15550100",
+    "text": "가나다라마바 {n} ",
+    "repeat": 60
+  },
+  {
+    "name": "emoji across part boundaries",
+    "sender": "+15550100",
+    "text": "😀{n}",
+    "repeat": 30
+  },
+  {
+    "name": "parts out of order",
+    "sender": "+15550100",
+    "text": "순서가 바뀐 {n} ",
+    "repeat": 18,
+    "parts": [
+      3,
+      1,
+      2
+    ]
+  },
+  {
+    "name": "part delivered twice",
+    "sender": "+15550100",
+    "text": "두 번 온 {n} ",
+    "repeat": 18,
+    "parts": [
+      1,
+      1,
+      2,
+      2,
+      3
+    ]
+  }
+]

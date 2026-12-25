@@ -1,0 +1,6 @@
+[
+  {"name": "Italian and Australian", "conversations": [["+39491570006"], ["0491570006"]]},
+  {"name": "Australian and Italian", "conversations": [["0491570006"], ["+39491570006"]]},
+  {"name": "Italian and Australian on an Australian SIM", "imsi": "505010000000001",
+   "conversations": [["+39491570006"], ["0491570006", "+61491570006"]]}
+]

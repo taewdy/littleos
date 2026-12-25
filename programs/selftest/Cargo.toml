@@ -1,0 +1,74 @@
+[package]
+name = "selftest"
+description = "Programs for the negative-test kernel image only"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+test = false
+
+[dependencies]
+rt = { path = "../rt" }
+
+[[bin]]
+name = "selftest-init"
+path = "src/bin/init.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "selftest-data"
+path = "src/bin/data.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "selftest-phone"
+path = "src/bin/phone.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "selftest-location"
+path = "src/bin/location.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "selftest-ui"
+path = "src/bin/ui.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "devices-data"
+path = "src/bin/devices_data.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "devices-phone"
+path = "src/bin/devices_phone.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "devices-ui"
+path = "src/bin/devices_ui.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "faults-data"
+path = "src/bin/faults_data.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "faults-ui"
+path = "src/bin/faults_ui.rs"
+test = false
+bench = false

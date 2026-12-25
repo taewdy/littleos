@@ -1,0 +1,10 @@
+[
+  {"name": "delivered", "fate": "delivered", "text": "hello", "strokes": "4433555 555666"},
+  {"name": "sent", "fate": "sent", "text": "hello", "strokes": "4433555 555666"},
+  {"name": "not-delivered", "fate": "not delivered", "text": "hello", "strokes": "4433555 555666"},
+  {"name": "retry", "fate": "refused then retried", "text": "hello", "strokes": "4433555 555666"},
+  {"name": "no-network", "fate": "no network", "text": "hello", "strokes": "4433555 555666"},
+  {"name": "korean", "fate": "delivered", "text": "안녕하세요", "strokes": "0125 5221088128211 0223", "writing": 3},
+  {"name": "long", "fate": "delivered", "text": "adgjmptw", "strokes": "23456789", "repeat": 21, "parts": 2},
+  {"name": "long-korean", "fate": "delivered", "text": "기디비시지", "strokes": "4161718191", "repeat": 15, "writing": 3, "parts": 2}
+]

@@ -1,0 +1,29 @@
+[package]
+name = "data"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "data"
+path = "src/main.rs"
+test = false
+bench = false
+
+# Clients for programs/data/check.py. Never in a shipped image.
+[[bin]]
+name = "data-check-phone"
+path = "src/check/phone.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "data-check-ui"
+path = "src/check/ui.rs"
+test = false
+bench = false
+
+[dependencies]
+rt = { path = "../rt" }
+littleos-store = { path = "../../crates/store" }

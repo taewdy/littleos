@@ -1,0 +1,6 @@
+[
+  {"kind": "while saving", "moments": [0.0, 0.01, 0.02, 0.03]},
+  {"kind": "while saving", "moments": [0.05, 0.08, 0.12, 0.2]},
+  {"kind": "while saving", "moments": [0.4, 1.0, 3.0]},
+  {"kind": "replayed", "remains": 10}
+]

@@ -1,0 +1,6 @@
+{
+  "cpus": ["cortex-a53", "cortex-a57"],
+  "memory_mib": [128, 256],
+  "phone_devices": [false, true],
+  "expected_serial": "Hello, LittleOS kernel!\n"
+}
