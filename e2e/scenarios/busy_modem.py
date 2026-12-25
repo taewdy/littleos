@@ -14,9 +14,9 @@ from person import CLOCK, DURATION, KEYPAD, Person, ready
 
 ACTIONS = ("answer and end", "dial", "dial and cancel")
 FRIEND = "+15550100"
-# The phone may give the text up to five seconds before it goes ahead (modem.md),
-# and a silent modem cannot hear it before the text is finished.
-LIMIT = 8.0
+# The phone waits at most a second for the text. The rest allows for a slow host.
+# A silent modem cannot hear anything before the text is finished.
+LIMIT = 3.0
 
 
 @dataclass(frozen=True)

@@ -4,7 +4,7 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
-from person import CLOCK, HOME_CLOCK, SHARING, WAYS, Person, ready
+from person import CLOCK, SHARING, WAYS, Person, home_picture, ready
 
 LAST_SENT = (132, 308, 348, 32)
 
@@ -62,7 +62,7 @@ def scenario(phone, case: Sharing, references) -> None:
     message = given_position_sent(phone, number, case, 0)
     phone.look(references, "location-on", [CLOCK, LAST_SENT], 15)
     person.back(2)
-    phone.look(references, "location-home", [CLOCK, HOME_CLOCK])
+    home_picture(phone, references, "location-home")
     person.open("messages")
     phone.look(references, "location-messages", [CLOCK, (340, 226, 140, 44)])
     person.back()
@@ -72,7 +72,7 @@ def scenario(phone, case: Sharing, references) -> None:
     phone.clock = case.an_hour_later
     ready(phone)
     message = given_position_sent(phone, number, case, message, 60)
-    phone.look(references, "location-home", [CLOCK, HOME_CLOCK])
+    home_picture(phone, references, "location-home")
 
     person.open("settings")
     person.row(5)
@@ -83,7 +83,7 @@ def scenario(phone, case: Sharing, references) -> None:
     phone.cut_power_losing_unflushed_writes()
     phone.clock = case.clock.replace("T05", "T09")
     ready(phone)
-    phone.look(references, "location-home-off", [CLOCK, HOME_CLOCK])
+    home_picture(phone, references, "location-home-off")
     phone.record.never("position_read", 5, since=mark)
     phone.record.never("sms_submitted", 0, since=mark)
 

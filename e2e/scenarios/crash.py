@@ -9,7 +9,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from person import CLOCK, HOME_CLOCK, KEYPAD, TOUCH, Person, ready
+from person import CLOCK, KEYPAD, TOUCH, Person, home_picture, ready
 
 SERVICES = {"data": b"1", "phone": b"2", "location": b"3", "ui": b"4"}
 MOMENTS = ("idle", "in a call", "sending", "sharing")
@@ -69,12 +69,12 @@ def scenario(phone, case: Crash, references) -> None:
 
     then_moment_recovers(phone, person, case, before)
     home = "crash-home-sharing" if sharing else "crash-home"
-    phone.look(references, home, [CLOCK, HOME_CLOCK], 20)
+    home_picture(phone, references, home, 20)
     then_phone_works(phone, person)
     phone.cut_power_losing_unflushed_writes()
     phone.allowed_service_faults = 0
     ready(phone)
-    phone.look(references, f"{home}-later", [CLOCK, HOME_CLOCK], 20)
+    home_picture(phone, references, f"{home}-later", 20)
     person.open("contacts")
     phone.look(references, f"crash-contacts{'-sharing' * sharing}", [CLOCK])
 

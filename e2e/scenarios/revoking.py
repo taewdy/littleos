@@ -53,6 +53,9 @@ def scenario(phone, case: Revoking, references) -> None:
         raise AssertionError("The texts go out in an unexpected order")
     if case.action == "stop sharing":
         if person.by_touch:
+            # A passing notice covers the button at first.
+            phone.settled()
+            time.sleep(6)
             person.tap(240, 664)
         else:
             person.press("down", "down", "down", "select")
@@ -121,6 +124,9 @@ def change_last(phone, person, case):
         person.strokes("9")
         before = phone.settled()
         person.save()
+        before = phone.changed_from(before, [CLOCK, (0, 124, 480, 676)], timeout=12)
+        phone.show("new number question")
+        person.confirm(y=314)
     else:
         person.row(3, first=PERSON)
         before = phone.settled()

@@ -59,6 +59,9 @@ def scenario(phone, case: Damage, references) -> None:
     # The first screen has to say it. A person must not have to look for it.
     phone.look(references, f"damage-notice-{case.spot.replace(' ', '-')}",
                [CLOCK, HOME_CLOCK])  # fmt: skip
+    # Put the news away. At home this key does nothing.
+    phone.press("back")
+    phone.settled()
     mark = phone.record.mark()
     phone.record.never("sms_submitted", 5, since=mark)
     if not phone.glance().crop((160, 2, 224, 40)).blank():

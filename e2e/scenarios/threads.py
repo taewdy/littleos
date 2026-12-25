@@ -12,26 +12,37 @@ from scenarios.incoming_sms import given_reader
 @dataclass(frozen=True)
 class Threads:
     name: str
-    numbers: tuple[str, ...]
+    conversations: tuple[tuple[str, ...], ...]
+    imsi: str = ""
 
 
 def cases(dataset: Path) -> list[Threads]:
     entries = json.loads(dataset.read_text(encoding="utf-8"))
-    return [Threads(e["name"], tuple(e["numbers"])) for e in entries]
+    return [
+        Threads(e["name"], tuple(map(tuple, e["conversations"])), e.get("imsi", ""))
+        for e in entries
+    ]
 
 
 def scenario(phone, case: Threads, references) -> None:
     """Given texts from numbers that differ only in their country
     When the person opens each conversation
-    Then each holds its own text and nothing else.
+    Then each holds its own texts and nothing else
+    And two forms of one number at home are the same person.
     """
+    if case.imsi:
+        phone.modem.imsi = case.imsi
     ready(phone)
     person = Person(phone, KEYPAD)
     reader = given_reader(phone, person, references)
-    texts = [str(111 * (at + 1)) * 3 for at in range(len(case.numbers))]
-    for number, text in zip(case.numbers, texts):
-        (part,) = phone.modem.deliver_sms(number, text)
-        phone.record.wait("sms_acknowledged", 20, id=part)
+    texts, digit = [], 0
+    for numbers in case.conversations:
+        texts.append("")
+        for number in numbers:
+            digit += 1
+            (part,) = phone.modem.deliver_sms(number, str(digit) * 9)
+            phone.record.wait("sms_acknowledged", 20, id=part)
+            texts[-1] += str(digit) * 9
     person.open("messages")
     phone.look(references, f"threads-{case.name.replace(' ', '-')}", [CLOCK, (340, 220, 140, 300)])
     shown = []

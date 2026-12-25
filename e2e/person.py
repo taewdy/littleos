@@ -141,11 +141,22 @@ class Person:
 
     # Calls. Buttons are stacked from the bottom, ending always lowest.
 
+    # Input is ignored for 400 ms after a call takes the screen, and nobody reacts
+    # to a new screen faster than that.
+
     def answer(self):
+        time.sleep(0.5)
         self.tap(240, 636) if self.by_touch else self.press("call")
 
     def end_call(self):
+        time.sleep(0.5)
         self.tap(240, 732) if self.by_touch else self.press("end")
+
+
+def home_picture(phone, references, name, timeout=8.0):
+    """The home screen, with the focus put on its first row to be comparable."""
+    phone.press("up", "up", "up")
+    phone.look(references, name, [CLOCK, HOME_CLOCK], timeout)
 
 
 def ready(phone):

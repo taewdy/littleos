@@ -19,6 +19,7 @@ from scenarios import (
     location,
     outgoing_sms,
     revoking,
+    themes,
     threads,
 )
 from screen import References
@@ -36,6 +37,7 @@ SCENARIOS = {
     "revoking": revoking,
     "damage": damage,
     "threads": threads,
+    "themes": themes,
     "crash": crash,
 }
 
