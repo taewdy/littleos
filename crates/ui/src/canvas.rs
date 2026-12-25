@@ -50,7 +50,8 @@ impl Canvas<'_> {
                 let base = op.area.y + face.ascent(*size);
                 walk(*face, *size, text, *tabular, |glyph, x| {
                     let left = op.area.x + x.div_euclid(ONE);
-                    if left < clip.right() && left + 2 * size > clip.x {
+                    // Letters may reach out on both sides of their place.
+                    if left - size < clip.right() && left + 2 * size > clip.x {
                         let quarter = (x.rem_euclid(ONE) * 4 / ONE) as u8;
                         let mask = cache.glyph(*face, *size, glyph, quarter);
                         self.mask(mask, left, base, color, clip);
@@ -67,6 +68,9 @@ impl Canvas<'_> {
     fn mask(&mut self, mask: &Mask, x: i32, y: i32, color: u32, clip: Rect) {
         let place = Rect::new(x + mask.left, y + mask.top, mask.w, mask.h);
         let seen = place.intersect(clip);
+        if seen.is_empty() {
+            return;
+        }
         for py in seen.y..seen.bottom() {
             let start = (py - place.y) * mask.w + seen.x - place.x;
             let alpha = &mask.alpha[start as usize..][..seen.w as usize];
@@ -145,6 +149,48 @@ mod tests {
         for (a, b) in [(0, 0xffffff), (0x123456, 0xfedcba), (0xffffff, 0)] {
             assert_eq!(blend(a, b, 255), b);
             assert_eq!(blend(a, b, 0), a);
+        }
+    }
+
+    /// Redrawing part of a screen draws exactly that part, wherever the edges
+    /// of the part cut through letters.
+    #[test]
+    fn any_part_of_a_text_can_be_drawn_alone() {
+        use crate::font::Face;
+        let bounds = Rect::new(0, 0, 90, 40);
+        let mut cache = Cache::default();
+        for face in [Face::Regular, Face::Bold, Face::Mono, Face::MonoBold] {
+            let op = Op {
+                area: Rect::new(3, 2, 80, 34),
+                clip: bounds,
+                color: Color(0xffffff),
+                shape: Shape::Text {
+                    text: "Wj 가".into(),
+                    face,
+                    size: 28,
+                    tabular: false,
+                },
+            };
+            let mut draw = |within| {
+                let mut pixels = vec![0u32; 90 * 40];
+                let mut canvas = Canvas {
+                    pixels: &mut pixels,
+                    stride: 90,
+                    bounds,
+                };
+                canvas.draw(&op, within, &mut cache);
+                pixels
+            };
+            let whole = draw(bounds);
+            for x in 0..90 {
+                for y in [0, 9, 20, 30] {
+                    let part = Rect::new(x, y, 7, 10);
+                    for (at, p) in draw(part).into_iter().enumerate() {
+                        let inside = part.contains(at as i32 % 90, at as i32 / 90);
+                        assert_eq!(p, if inside { whole[at] } else { 0 }, "{face:?} {part:?}");
+                    }
+                }
+            }
         }
     }
 

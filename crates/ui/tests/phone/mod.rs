@@ -432,6 +432,7 @@ pub struct Phone {
     pub silent: bool,
     pub pending: VecDeque<littleos_ui::Outgoing>,
     pub pixels: Vec<u32>,
+    pub dirty: Vec<Rect>,
 }
 
 impl Phone {
@@ -444,6 +445,7 @@ impl Phone {
             silent: false,
             pending: VecDeque::new(),
             pixels: vec![0; WIDTH * HEIGHT],
+            dirty: Vec::new(),
         };
         phone.wait(SECOND);
         phone
@@ -475,6 +477,7 @@ impl Phone {
             .advance(self.now, self.wall_offset + self.now / SECOND);
         self.app.input(&[]);
         self.serve();
+        self.draw();
     }
 
     /// Lets time pass the way the real program does: from deadline to deadline.
@@ -502,6 +505,7 @@ impl Phone {
             .advance(self.now, self.wall_offset + self.now / SECOND);
         self.app.input(&events);
         self.serve();
+        self.draw();
     }
 
     /// One short press of a key.
@@ -627,7 +631,28 @@ impl Phone {
         assert!(self.shows(text), "no {text:?} in {:#?}", self.see().texts);
     }
 
+    /// Draws only what changed, as the real program does after every step.
     pub fn draw(&mut self) -> Vec<Rect> {
-        self.app.render(&mut self.pixels, WIDTH)
+        let dirty = self.app.render(&mut self.pixels, WIDTH);
+        self.dirty.extend(&dirty);
+        dirty
+    }
+
+    /// Everything drawn since the last call.
+    pub fn drawn(&mut self) -> Vec<Rect> {
+        self.draw();
+        std::mem::take(&mut self.dirty)
+    }
+
+    /// Drawing piece by piece must leave the same as drawing it all at once.
+    #[track_caller]
+    pub fn draws_true(&mut self) {
+        self.draw();
+        let pieces = self.pixels.clone();
+        self.app.invalidate();
+        self.draw();
+        let wrong = (0..pieces.len()).find(|i| pieces[*i] != self.pixels[*i]);
+        let wrong = wrong.map(|i| (i % WIDTH, i / WIDTH));
+        assert_eq!(wrong, None, "left over on {}", self.screen());
     }
 }

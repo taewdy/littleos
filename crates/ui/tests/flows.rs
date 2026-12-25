@@ -87,12 +87,12 @@ fn the_clock_moves_with_the_minute() {
     let mut p = lived_in();
     p.wait(30 * SECOND);
     p.key(DOWN);
-    p.draw();
     p.wait(28 * SECOND);
+    p.drawn();
     p.sees("09:41");
     p.wait(2 * SECOND);
     p.sees("09:42");
-    let dirty = p.draw();
+    let dirty = p.drawn();
     let area: i64 = dirty.iter().map(|r| r.area()).sum();
     assert!(
         area < (WIDTH * HEIGHT / 4) as i64,
@@ -1483,11 +1483,7 @@ fn check(p: &mut Phone, what: &str) {
     }
     assert!(d.cut.is_empty(), "{what}: {:?} on {}", d.cut, d.screen);
     // Drawing only the changes gives the same picture as drawing everything.
-    p.draw();
-    let partial = p.pixels.clone();
-    p.app.invalidate();
-    p.draw();
-    assert!(partial == p.pixels, "{what}: stale pixels on {}", d.screen);
+    p.draws_true();
     // The focus is painted in its own colour.
     let ink = match p.services.settings.theme {
         Theme::Light => 0x1c2b30,
