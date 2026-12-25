@@ -14,15 +14,17 @@ use core::fmt;
 use littleos_abi::manifest::Program;
 use littleos_abi::notify;
 use littleos_proto::{
-    DataReply, DataRequest, Fault, Fix, Id, Language, LocationReply, LocationRequest, PhoneReply,
-    PhoneRequest, Settings, Sharing, Time, check,
+    DataReply, DataRequest, Fault, Fix, Id, Language, LocationReply, LocationRequest, MessageState,
+    PhoneReply, PhoneRequest, Settings, Sharing, Time, check,
 };
 
 /// Fits the phone service's outbox with room for the person's own messages.
 pub const MAX_RECIPIENTS: usize = 10;
 const RETRY: u64 = 5 * SECOND;
-/// After a failed share, unless the interval is due later anyway.
+/// After a round of which nothing could be queued.
 const SHARE_RETRY: u64 = 5 * 60 * SECOND;
+/// How often to ask about queued messages if the phone service signals nothing.
+const OUTCOME_POLL: u64 = 10 * SECOND;
 const DEFAULT_INTERVAL: u16 = 60;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -71,8 +73,12 @@ pub struct Sharer {
     due_at: Option<u64>,
     /// The person asked for a share that has not started yet.
     share_now: bool,
-    /// Set after a failure.
-    not_before: u64,
+    /// Before the interval is over, because nothing could be queued.
+    retry_at: Option<u64>,
+    /// The latest round, until all its messages have settled. No other starts
+    /// before, so messages do not pile up and an outcome belongs to one round.
+    round: Option<Round>,
+    outcome_at: Option<u64>,
     job: Option<Job>,
     asked: Asked,
 }
@@ -85,6 +91,15 @@ enum Asked {
     Phone,
     /// The job that asked was cancelled.
     Stale,
+}
+
+#[derive(Default)]
+struct Round {
+    /// Messages without an outcome yet, and whom they are for.
+    pending: Vec<(Id, Id)>,
+    accepted: bool,
+    /// Why somebody did not get theirs.
+    fault: Option<Fault>,
 }
 
 enum Job {
@@ -106,6 +121,8 @@ enum Job {
         tried: bool,
     },
     Share(Share),
+    /// Asks what became of these messages.
+    Outcomes(VecDeque<Id>),
 }
 
 #[derive(Default)]
@@ -113,17 +130,16 @@ struct Load {
     sharing: Option<Sharing>,
     /// Recipients still to be compared with what was agreed.
     unchecked: VecDeque<Id>,
-    /// A recipient is gone or has another number.
-    dropped: bool,
+    /// `sharing` differs from what is stored.
+    unsaved: bool,
 }
 
 struct Share {
     step: Step,
     fix: Option<Fix>,
     text: String,
-    previous: Option<Time>,
     recipients: VecDeque<Id>,
-    sent: bool,
+    queued: bool,
     fault: Option<Fault>,
 }
 
@@ -137,8 +153,6 @@ enum Step {
     Record,
     Contact,
     Send,
-    /// Nothing was sent after all.
-    Restore,
 }
 
 fn off() -> Sharing {
@@ -165,7 +179,9 @@ impl Sharer {
             numbers: BTreeMap::new(),
             due_at: None,
             share_now: false,
-            not_before: 0,
+            retry_at: None,
+            round: None,
+            outcome_at: None,
             job: None,
             asked: Asked::Nothing,
         };
@@ -181,6 +197,15 @@ impl Sharer {
     pub fn data_changed(&mut self, now: Now) {
         self.now = now;
         self.load_at = Some(now.monotonic);
+        self.settle();
+    }
+
+    /// Call when the phone service signals `MESSAGES_CHANGED`.
+    pub fn phone_changed(&mut self, now: Now) {
+        self.now = now;
+        if self.round.is_some() {
+            self.outcome_at = Some(now.monotonic);
+        }
         self.settle();
     }
 
@@ -228,11 +253,12 @@ impl Sharer {
         if self.job.is_some() || self.asked != Asked::Nothing {
             return None;
         }
-        let due_at = self.due_at.filter(|_| self.cancel_at.is_none());
-        [self.load_at, due_at, self.cancel_at]
-            .into_iter()
-            .flatten()
-            .min()
+        let next = match (self.cancel_at, &self.round) {
+            (Some(at), _) => Some(at),
+            (None, Some(_)) => self.outcome_at,
+            (None, None) => self.due_at,
+        };
+        [self.load_at, next].into_iter().flatten().min()
     }
 
     fn on_request(
@@ -319,7 +345,9 @@ impl Sharer {
         self.last_fault = None;
         self.due_at = None;
         self.share_now = false;
-        self.not_before = 0;
+        self.retry_at = None;
+        // Whatever becomes of its messages changes nothing any more.
+        self.round = None;
         self.load_at = None;
         self.job = Some(Job::Off {
             token,
@@ -347,8 +375,23 @@ impl Sharer {
                 self.reply(token, LocationReply::Fault(Fault::WrongState));
             }
             Job::Load(_) => self.load_at = Some(self.now.monotonic),
+            Job::Share(share) => {
+                let asked = matches!(share.step, Step::Send);
+                match &mut self.round {
+                    // Some have it, or may have it. The others go without.
+                    Some(round) if share.queued || asked => {
+                        round.fault = share.fault.or(Some(Fault::Unavailable));
+                        self.outcome_at = Some(self.now.monotonic);
+                    }
+                    _ => {
+                        self.round = None;
+                        self.retry_at = Some(self.now.monotonic);
+                    }
+                }
+            }
+            Job::Outcomes(_) => self.outcome_at = Some(self.now.monotonic),
             // The time is still set.
-            Job::Cancel | Job::Off { token: None, .. } | Job::Share(_) => {}
+            Job::Cancel | Job::Off { token: None, .. } => {}
         }
     }
 
@@ -370,6 +413,10 @@ impl Sharer {
     fn settle(&mut self) {
         let time = self.now.monotonic;
         if self.job.is_none() {
+            if let Some(round) = self.round.take_if(|r| r.pending.is_empty()) {
+                self.last_fault = round.fault;
+                self.notify();
+            }
             if self.load_at.take_if(|at| time >= *at).is_some() {
                 self.job = Some(if self.unsaved_off {
                     Job::Off {
@@ -384,15 +431,26 @@ impl Sharer {
                 if self.cancel_at.is_some_and(|at| time >= at) {
                     self.job = Some(Job::Cancel);
                 }
+            } else if let Some(round) = &self.round {
+                if self.outcome_at.take_if(|at| time >= *at).is_some() {
+                    let ids = round.pending.iter().map(|(id, _)| *id);
+                    self.job = Some(Job::Outcomes(ids.collect()));
+                }
             } else if self.due_at.take_if(|at| time >= *at).is_some() {
                 self.share_now = false;
+                self.retry_at = None;
+                self.outcome_at = None;
+                self.round = Some(Round::default());
+                // One that is under way has not failed.
+                if self.last_fault.take().is_some() {
+                    self.notify();
+                }
                 self.job = Some(Job::Share(Share {
                     step: Step::Locate,
                     fix: None,
                     text: String::new(),
-                    previous: None,
                     recipients: VecDeque::new(),
-                    sent: false,
+                    queued: false,
                     fault: None,
                 }));
             }
@@ -432,11 +490,12 @@ impl Sharer {
                 None if self.cancel_at.is_some() => Action::Phone(PhoneRequest::CancelQueued),
                 None => set(wanted),
             },
+            Job::Outcomes(ids) => Action::Phone(PhoneRequest::SendOutcome { id: *ids.front()? }),
             Job::Share(share) => match share.step {
                 Step::Locate => Action::Phone(PhoneRequest::Position),
                 Step::Settings => Action::Data(DataRequest::GetSettings),
                 Step::Recipients => Action::Data(DataRequest::GetSharing),
-                Step::Record | Step::Restore => set(self.sharing.as_ref()?),
+                Step::Record => set(self.sharing.as_ref()?),
                 Step::Contact | Step::Send => Action::Data(DataRequest::GetContact {
                     id: *share.recipients.front()?,
                 }),
@@ -450,7 +509,7 @@ impl Sharer {
             _ => None,
         };
         match self.job.take() {
-            None | Some(Job::Cancel) => {}
+            None | Some(Job::Cancel | Job::Outcomes(_)) => {}
             Some(Job::Load(load)) => self.loaded(load, reply),
             Some(Job::Off {
                 token,
@@ -485,7 +544,9 @@ impl Sharer {
                 }
                 DataReply::Done if numbers.len() == wanted.recipients.len() => {
                     self.last_fault = None;
-                    self.not_before = 0;
+                    if self.retry_at.is_some() {
+                        self.retry_at = Some(self.now.monotonic);
+                    }
                     self.numbers = wanted.recipients.iter().copied().zip(numbers).collect();
                     self.apply(wanted);
                     self.finish_request(Some(token), None);
@@ -502,7 +563,16 @@ impl Sharer {
 
     fn loaded(&mut self, mut load: Load, reply: DataReply) {
         match (reply, &mut load.sharing) {
-            (DataReply::Sharing(sharing), None) => {
+            (DataReply::Sharing(mut sharing), None) => {
+                // Only this service sets these, so it knows them best.
+                if let Some(old) = self.sharing.as_ref().filter(|s| s.enabled)
+                    && sharing.enabled
+                    && (old.last_tried, old.last_sent) != (sharing.last_tried, sharing.last_sent)
+                {
+                    sharing.last_tried = old.last_tried;
+                    sharing.last_sent = old.last_sent;
+                    load.unsaved = true;
+                }
                 if sharing.enabled {
                     load.unchecked = sharing.recipients.iter().copied().collect();
                 }
@@ -530,12 +600,11 @@ impl Sharer {
                     self.drop_recipient(&mut load, id);
                 }
             }
-            // What was dropped is stored.
-            (DataReply::Done, Some(_)) if load.unchecked.is_empty() => load.dropped = false,
+            (DataReply::Done, Some(_)) if load.unchecked.is_empty() => load.unsaved = false,
             _ => return self.load_later(),
         }
         match load.sharing.take() {
-            Some(sharing) if load.unchecked.is_empty() && !load.dropped => self.apply(sharing),
+            Some(sharing) if load.unchecked.is_empty() && !load.unsaved => self.apply(sharing),
             sharing => {
                 load.sharing = sharing;
                 self.job = Some(Job::Load(load));
@@ -545,7 +614,7 @@ impl Sharer {
 
     /// The person agreed to share with somebody who is no longer there.
     fn drop_recipient(&mut self, load: &mut Load, gone: Id) {
-        load.dropped = true;
+        load.unsaved = true;
         self.cancel_at = Some(self.now.monotonic);
         for sharing in load.sharing.iter_mut().chain(&mut self.sharing) {
             sharing.recipients.retain(|id| *id != gone);
@@ -570,6 +639,19 @@ impl Sharer {
         if self.sharing.as_ref() != Some(&sharing) {
             self.notify();
         }
+        if self.sharing.is_none() && sharing.enabled && sharing.last_tried > sharing.last_sent {
+            // An earlier run did not learn that anybody got the latest one, and
+            // what still waited has been cancelled.
+            self.last_fault = Some(Fault::Unavailable);
+        }
+        if sharing.enabled {
+            if let Some(round) = &mut self.round {
+                let recipients = &sharing.recipients;
+                round.pending.retain(|(_, to)| recipients.contains(to));
+            }
+        } else {
+            self.round = None;
+        }
         self.sharing = Some(sharing);
         self.schedule();
     }
@@ -593,13 +675,14 @@ impl Sharer {
                     .min(interval),
             };
             let due = self.now.monotonic.saturating_add(wait * SECOND);
-            Some(due.max(self.not_before))
+            Some(self.retry_at.map_or(due, |at| due.min(at)))
         });
     }
 
     fn on_phone(&mut self, reply: PhoneReply) {
         let mut share = match self.job.take() {
             Some(Job::Share(share)) => share,
+            Some(Job::Outcomes(ids)) => return self.outcome(ids, reply),
             Some(job) => return self.cancelled(job, reply),
             None => return,
         };
@@ -609,8 +692,11 @@ impl Sharer {
                 share.step = Step::Settings;
                 self.job = Some(Job::Share(share));
             }
-            (Step::Send, PhoneReply::Queued(_)) => {
-                share.sent = true;
+            (Step::Send, PhoneReply::Queued(id)) => {
+                share.queued = true;
+                if let (Some(round), Some(to)) = (&mut self.round, share.recipients.front()) {
+                    round.pending.push((id, *to));
+                }
                 self.next_recipient(share);
             }
             (step, reply) => {
@@ -624,6 +710,64 @@ impl Sharer {
                 }
             }
         }
+    }
+
+    fn outcome(&mut self, mut ids: VecDeque<Id>, reply: PhoneReply) {
+        let again = self.now.monotonic.saturating_add(OUTCOME_POLL);
+        let (Some(id), Some(round)) = (ids.pop_front(), &mut self.round) else {
+            return;
+        };
+        match reply {
+            PhoneReply::Outcome {
+                state: MessageState::Sending,
+            } => {}
+            PhoneReply::Outcome {
+                state: MessageState::Sent | MessageState::Delivered,
+            } => {
+                round.pending.retain(|(i, _)| *i != id);
+                if !core::mem::replace(&mut round.accepted, true) {
+                    self.accepted();
+                }
+            }
+            // After a restart the phone service does not know it any more, and
+            // it is not claimed that anybody got it.
+            PhoneReply::Outcome { .. } | PhoneReply::Fault(Fault::NotFound) => {
+                round.pending.retain(|(i, _)| *i != id);
+                round.fault.get_or_insert(Fault::Unavailable);
+            }
+            _ => ids.clear(),
+        }
+        if ids.is_empty() {
+            self.outcome_at.get_or_insert(again);
+        } else {
+            self.job = Some(Job::Outcomes(ids));
+        }
+    }
+
+    /// The network took the first text of this round.
+    fn accepted(&mut self) {
+        let wall = self.now.wall;
+        if let Some(sharing) = self.sharing.as_mut().filter(|s| s.enabled) {
+            sharing.last_sent = Some(wall);
+            // Not later than that, even if the clock was set back.
+            sharing.last_tried = sharing.last_tried.map(|t| t.min(wall));
+            self.store_times();
+        }
+    }
+
+    /// Stores them with the recipients the data service has now.
+    fn store_times(&mut self) {
+        self.load_at = Some(self.now.monotonic);
+        self.schedule();
+        self.notify();
+    }
+
+    /// The time of this round. Later than the last success, because that is how
+    /// a round that nobody got is told from one that somebody got.
+    fn tried_now(&self) -> Option<Time> {
+        let sent = self.sharing.as_ref().and_then(|s| s.last_sent);
+        let after = sent.map_or(0, |t| t.saturating_add(1));
+        Some(self.now.wall.max(after))
     }
 
     /// The phone service answered `CancelQueued`.
@@ -671,9 +815,9 @@ impl Sharer {
                     return self.apply(sharing);
                 }
                 share.recipients = sharing.recipients.iter().copied().collect();
-                share.previous = sharing.last_tried;
                 self.sharing = Some(Sharing {
-                    last_tried: Some(self.now.wall),
+                    last_tried: self.tried_now(),
+                    last_sent: self.sharing.as_ref().and_then(|s| s.last_sent),
                     ..sharing
                 });
                 share.step = Step::Record;
@@ -697,7 +841,6 @@ impl Sharer {
             (Step::Contact, DataReply::Fault(Fault::NotFound)) => {
                 return self.next_recipient(share);
             }
-            (Step::Restore, _) => return self.share_finished(share),
             (step, reply) => {
                 share.fault = Some(match reply {
                     DataReply::Fault(fault) => fault,
@@ -705,7 +848,6 @@ impl Sharer {
                 });
                 match step {
                     Step::Contact => return self.next_recipient(share),
-                    Step::Record => return self.restore(share),
                     _ => return self.share_finished(share),
                 }
             }
@@ -718,31 +860,32 @@ impl Sharer {
         if !share.recipients.is_empty() {
             share.step = Step::Contact;
             self.job = Some(Job::Share(share));
-        } else if share.sent {
-            self.share_finished(share);
         } else {
-            share.fault = share.fault.or(Some(Fault::NotFound));
-            self.restore(share);
+            if !share.queued {
+                share.fault = share.fault.or(Some(Fault::NotFound));
+            }
+            self.share_finished(share);
         }
-    }
-
-    fn restore(&mut self, mut share: Share) {
-        if let Some(sharing) = &mut self.sharing {
-            sharing.last_tried = share.previous;
-        }
-        share.step = Step::Restore;
-        self.job = Some(Job::Share(share));
     }
 
     fn share_finished(&mut self, share: Share) {
+        if share.queued {
+            if let Some(round) = &mut self.round {
+                round.fault = share.fault;
+            }
+            let at = self.now.monotonic.saturating_add(OUTCOME_POLL);
+            self.outcome_at.get_or_insert(at);
+            self.schedule();
+            return self.notify();
+        }
+        self.round = None;
         self.last_fault = share.fault;
-        self.not_before = if share.sent {
-            0
-        } else {
-            self.now.monotonic.saturating_add(SHARE_RETRY)
-        };
-        self.schedule();
-        self.notify();
+        self.retry_at = Some(self.now.monotonic.saturating_add(SHARE_RETRY));
+        let tried = self.tried_now();
+        if let Some(sharing) = &mut self.sharing {
+            sharing.last_tried = tried;
+        }
+        self.store_times();
     }
 }
 

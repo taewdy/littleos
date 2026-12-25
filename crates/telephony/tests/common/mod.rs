@@ -203,6 +203,15 @@ impl Rig {
         }
     }
 
+    /// What the location service was told since the last time.
+    pub fn told_location(&mut self) -> u64 {
+        let to_location = |n: &(Program, u64)| n.0 == Program::Location;
+        let bits = self.notes.iter().filter(|n| to_location(n));
+        let bits = bits.fold(0, |all, (_, bits)| all | bits);
+        self.notes.retain(|n| !to_location(n));
+        bits
+    }
+
     /// The data service finishes what is due.
     pub fn data_works(&mut self) {
         if let Some((_, request)) = self.asked.take_if(|(at, _)| *at <= self.time) {

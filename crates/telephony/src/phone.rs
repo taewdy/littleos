@@ -361,8 +361,10 @@ impl Phone {
                 let in_flight = self.cancel_queued();
                 return Ok(Some(PhoneReply::Cancelled { in_flight }));
             }
-            // Until outcomes are kept.
-            PhoneRequest::SendOutcome { .. } => return Err(Fault::Unavailable),
+            PhoneRequest::SendOutcome { id } => {
+                let state = self.outcome(id).ok_or(Fault::NotFound)?;
+                return Ok(Some(PhoneReply::Outcome { state }));
+            }
             PhoneRequest::Position => {
                 if self.session == Session::Down {
                     return Err(Fault::Unavailable);

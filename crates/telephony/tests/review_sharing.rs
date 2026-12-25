@@ -84,6 +84,26 @@ impl World {
             }
         }
     }
+    /// Passes on what the phone service signalled.
+    fn signals(&mut self) {
+        let bits = self.r.told_location();
+        assert_eq!(bits & !littleos_abi::notify::MESSAGES_CHANGED, 0);
+        if bits != 0 {
+            self.s.phone_changed(self.r.now());
+            self.run();
+        }
+    }
+    fn status(&mut self) -> (Option<Time>, Option<Time>, Option<Fault>) {
+        self.replies.clear();
+        self.ask(LocationRequest::Status);
+        match self.replies.pop() {
+            Some(LocationReply::Status {
+                sharing,
+                last_fault,
+            }) => (sharing.last_tried, sharing.last_sent, last_fault),
+            other => panic!("{other:?}"),
+        }
+    }
     fn ask(&mut self, q: LocationRequest) {
         self.s.request(Program::Ui, 1, q, self.r.now());
         self.run();
@@ -159,4 +179,51 @@ fn a_changed_number_is_not_sent_to_without_asking() {
             .map(|m| m.number.clone())
             .collect();
     assert!(numbers.is_empty());
+}
+
+/// The defect the tester found: a refused text was shown as sent.
+#[test]
+fn a_refused_text_is_never_shown_as_sent() {
+    let mut w = World::new(2);
+    w.ask(LocationRequest::ShareNow);
+    for _ in 0..2 {
+        w.r.raw("\r\n> ");
+        assert_eq!(w.status(), (Some(w.r.now().wall), None, None));
+        w.r.say("+CMS ERROR: 38");
+        w.signals();
+    }
+    let (tried, sent, fault) = w.status();
+    assert!(tried.is_some() && sent.is_none() && fault.is_some());
+    // Then one goes through and the other does not.
+    w.ask(LocationRequest::ShareNow);
+    w.r.raw("\r\n> ");
+    w.r.say("+CMGS: 1|OK");
+    w.signals();
+    w.r.raw("\r\n> ");
+    w.r.say("+CMS ERROR: 38");
+    w.signals();
+    let (tried, sent, fault) = w.status();
+    assert!(sent.is_some() && sent >= tried && fault.is_some());
+}
+
+#[test]
+fn a_result_after_the_time_limit_still_counts() {
+    for accepted in [true, false] {
+        let mut w = World::new(1);
+        w.ask(LocationRequest::ShareNow);
+        w.r.raw("\r\n> ");
+        w.r.wait(61 * SECOND);
+        assert_eq!(w.r.store.messages[0].state, MessageState::Failed);
+        w.signals();
+        let (_, sent, fault) = w.status();
+        assert_eq!((sent, fault), (None, None), "it may still go through");
+        w.r.say(if accepted {
+            "+CMGS: 1|OK"
+        } else {
+            "+CMS ERROR: 38"
+        });
+        w.signals();
+        let (_, sent, fault) = w.status();
+        assert_eq!((sent.is_some(), fault.is_none()), (accepted, accepted));
+    }
 }

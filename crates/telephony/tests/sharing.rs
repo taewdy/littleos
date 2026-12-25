@@ -25,6 +25,14 @@ struct Rig {
     sent: Vec<(String, String)>,
     /// Whom the messages are for that the phone service has not sent yet.
     waiting: Vec<String>,
+    /// What became of each message. Its ID is its position plus one.
+    outcomes: Vec<MessageState>,
+    /// What becomes of the next messages. `Sent` once this is empty.
+    fates: Vec<MessageState>,
+    /// The phone service has news to signal.
+    news: bool,
+    /// Fails `SendOutcome`.
+    outcome_fault: Option<Fault>,
     cancelled: usize,
     /// Fails `CancelQueued`.
     phone_fault: Option<Fault>,
@@ -86,6 +94,10 @@ impl Rig {
             sms: PhoneReply::Queued(1),
             sent: vec![],
             waiting: vec![],
+            outcomes: vec![],
+            fates: vec![],
+            news: false,
+            outcome_fault: None,
             cancelled: 0,
             phone_fault: None,
             replies: vec![],
@@ -142,16 +154,33 @@ impl Rig {
                         if matches!(self.sms, PhoneReply::Queued(_)) {
                             self.sent.push((number.clone(), text));
                             self.waiting.push(number);
+                            let fate = if self.fates.is_empty() {
+                                MessageState::Sent
+                            } else {
+                                self.fates.remove(0)
+                            };
+                            self.outcomes.push(fate);
+                            self.news |= fate != MessageState::Sending;
+                            PhoneReply::Queued(self.outcomes.len() as Id)
+                        } else {
+                            self.sms.clone()
                         }
-                        self.sms.clone()
                     }
                     PhoneRequest::CancelQueued => match self.phone_fault {
                         Some(fault) => PhoneReply::Fault(fault),
                         None => {
                             self.waiting.clear();
+                            self.settle(MessageState::Failed);
+                            self.news = true;
                             self.cancelled += 1;
                             PhoneReply::Cancelled { in_flight: 0 }
                         }
+                    },
+                    PhoneRequest::SendOutcome { id } => match self.outcome_fault {
+                        Some(fault) => PhoneReply::Fault(fault),
+                        None => PhoneReply::Outcome {
+                            state: self.outcomes[id as usize - 1],
+                        },
                     },
                     _ => panic!(),
                 };
@@ -164,7 +193,43 @@ impl Rig {
     }
 
     fn run(&mut self) {
-        while self.step() {}
+        loop {
+            while self.step() {}
+            if !std::mem::take(&mut self.news) {
+                break;
+            }
+            self.sharer.phone_changed(self.now());
+        }
+    }
+
+    /// Whatever is still being sent ends like this.
+    fn settle(&mut self, state: MessageState) {
+        for outcome in &mut self.outcomes {
+            if *outcome == MessageState::Sending {
+                *outcome = state;
+            }
+        }
+    }
+
+    /// The phone service signals that a message has settled.
+    fn signal(&mut self) {
+        self.sharer.phone_changed(self.now());
+        self.run();
+    }
+
+    fn status(&mut self) -> (Option<Time>, Option<Time>, Option<Fault>) {
+        match self.ask(LocationRequest::Status) {
+            LocationReply::Status {
+                sharing,
+                last_fault,
+            } => (sharing.last_tried, sharing.last_sent, last_fault),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn restart(&mut self) {
+        self.sharer = Sharer::new(self.now());
+        self.run();
     }
 
     fn begin(&mut self, request: LocationRequest) -> u64 {
@@ -463,8 +528,8 @@ fn a_deleted_contact_gets_nothing() {
     rig.contacts.clear();
     rig.ask(LocationRequest::ShareNow);
     assert!(rig.sent.is_empty());
-    assert_eq!(rig.fault(), Some(Fault::NotFound));
-    assert_eq!(rig.stored.last_tried, Some(WALL));
+    // Nobody is left, so it is off, without waiting for the data service.
+    assert!(!rig.stored.enabled && rig.stored.recipients.is_empty());
     rig.stored = off();
     rig.sharer.data_changed(rig.now());
     rig.run();
@@ -604,7 +669,7 @@ fn a_failure_is_shown_and_tried_again_calmly() {
         (rig.position, rig.sms) = (position, sms);
         rig.configure(true, vec![1], 15);
         assert_eq!(rig.fault(), Some(Fault::NotFound));
-        assert_eq!(rig.stored.last_tried, None, "not counted as tried");
+        assert_eq!(rig.stored.last_tried, Some(WALL));
         assert_eq!(rig.stored.last_sent, None, "not claimed as sent");
         let before = rig.done;
         rig.wait(4 * MINUTE);
@@ -615,6 +680,239 @@ fn a_failure_is_shown_and_tried_again_calmly() {
         assert_eq!(rig.sent.len(), 1);
         assert_eq!(rig.fault(), None);
     }
+}
+
+use MessageState::{Delivered, Failed, Sending, Sent};
+
+/// A round with two recipients that has been queued and not settled.
+fn waiting_round() -> Rig {
+    let mut rig = Rig::new(on(Some(WALL - 60)));
+    rig.fates = vec![Sending, Sending];
+    rig.ask(LocationRequest::ShareNow);
+    assert_eq!(rig.sent.len(), 2);
+    rig
+}
+
+#[test]
+fn sent_is_claimed_only_once_the_network_accepted_a_text() {
+    for accepted in [Sent, Delivered] {
+        let mut rig = waiting_round();
+        assert_eq!(rig.status(), (Some(WALL), None, None));
+        rig.wait(60 * SECOND);
+        assert_eq!(rig.status(), (Some(WALL), None, None));
+        rig.outcomes[0] = accepted;
+        rig.signal();
+        let sent = Some(rig.wall);
+        // The other one may still go through, so nothing is said to have failed.
+        assert_eq!(rig.status(), (Some(WALL), sent, None));
+        assert_eq!(rig.stored.last_sent, sent);
+        rig.wait(20 * SECOND);
+        rig.settle(Sent);
+        rig.signal();
+        assert_eq!(rig.status(), (Some(WALL), sent, None));
+    }
+}
+
+#[test]
+fn a_refused_round_is_a_failure_when_it_has_settled() {
+    let mut rig = waiting_round();
+    rig.outcomes[0] = Failed;
+    rig.signal();
+    assert_eq!(rig.status(), (Some(WALL), None, None), "not settled yet");
+    rig.settle(Failed);
+    rig.signal();
+    let (tried, sent, fault) = rig.status();
+    assert_eq!((tried, sent), (Some(WALL), None));
+    assert!(fault.is_some());
+    // It tries again by itself, and says nothing bad while that one is going.
+    rig.fates = vec![Sending, Sending];
+    rig.wait(30 * MINUTE);
+    assert_eq!(rig.sent.len(), 4);
+    assert_eq!(rig.status(), (Some(WALL + 1800), None, None));
+    rig.settle(Sent);
+    rig.signal();
+    let (tried, sent, fault) = rig.status();
+    assert!(sent >= tried && fault.is_none());
+}
+
+#[test]
+fn a_text_that_only_some_got_is_told_apart_from_one_nobody_got() {
+    for order in [[Sent, Failed], [Failed, Sent]] {
+        let mut rig = waiting_round();
+        rig.outcomes = order.into();
+        rig.signal();
+        let (tried, sent, fault) = rig.status();
+        assert!(sent >= tried && fault.is_some(), "partial");
+        // Now nobody gets it, for each reason there is.
+        for reason in 0..4 {
+            let mut rig = waiting_round();
+            rig.outcomes = order.into();
+            rig.signal();
+            match reason {
+                0 => rig.fates = vec![Failed, Failed],
+                1 => rig.sms = PhoneReply::Fault(Fault::Full),
+                2 => rig.position = PhoneReply::Fault(Fault::NotFound),
+                _ => rig.data_fault = Some(Fault::Storage),
+            }
+            // Even within the same second.
+            rig.ask(LocationRequest::ShareNow);
+            let (tried, sent, fault) = rig.status();
+            assert!(sent.is_some() && fault.is_some());
+            assert!(tried > sent, "reason {reason}: {tried:?} {sent:?}");
+            // Storage that comes back does not bring the old time back.
+            rig.data_fault = None;
+            rig.wait(6 * SECOND);
+            assert_eq!((rig.stored.last_tried, rig.stored.last_sent), (tried, sent));
+            assert_eq!(rig.status(), (tried, sent, fault));
+        }
+    }
+    // One that could not be queued counts as one that did not get it.
+    let mut rig = Rig::new(on(Some(WALL - 60)));
+    rig.begin(LocationRequest::ShareNow);
+    while rig.sent.is_empty() {
+        rig.step();
+    }
+    rig.sms = PhoneReply::Fault(Fault::Full);
+    rig.run();
+    assert_eq!(rig.status(), (Some(WALL), Some(WALL), Some(Fault::Full)));
+}
+
+#[test]
+fn a_new_round_waits_for_the_one_before() {
+    let mut rig = waiting_round();
+    rig.ask(LocationRequest::ShareNow);
+    rig.wait(45 * MINUTE);
+    assert_eq!(rig.sent.len(), 2, "texts do not pile up");
+    rig.settle(Failed);
+    rig.signal();
+    assert_eq!(rig.sent.len(), 4);
+    let (tried, sent, fault) = rig.status();
+    assert!(sent >= tried && fault.is_none());
+}
+
+#[test]
+fn a_lost_signal_only_delays_the_outcome() {
+    let mut rig = waiting_round();
+    rig.settle(Sent);
+    rig.wait(10 * SECOND);
+    assert!(rig.status().1.is_some());
+    // Settled: no reason to wake up before the next interval.
+    let before = rig.done;
+    rig.wait(20 * MINUTE);
+    assert_eq!(rig.done, before);
+}
+
+#[test]
+fn a_late_outcome_never_undoes_what_the_person_decided() {
+    // Let it arrive at every moment around the change.
+    for steps in 0..12 {
+        for accepted in [Sent, Failed] {
+            let mut rig = waiting_round();
+            rig.settle(accepted);
+            rig.sharer.phone_changed(rig.now());
+            for _ in 0..steps {
+                rig.step();
+            }
+            assert_eq!(rig.ask(LocationRequest::Revoke), LocationReply::Done);
+            assert_eq!(rig.stored, off());
+            rig.signal();
+            rig.wait(100 * MINUTE);
+            assert_eq!(rig.stored, off(), "{steps}");
+            assert_eq!(rig.status(), (None, None, None));
+            assert_eq!(rig.sent.len(), 2);
+
+            let mut rig = waiting_round();
+            rig.settle(accepted);
+            rig.sharer.phone_changed(rig.now());
+            for _ in 0..steps {
+                rig.step();
+            }
+            assert_eq!(rig.configure(true, vec![1], 30), LocationReply::Done);
+            rig.signal();
+            assert_eq!(rig.stored.recipients, [1], "{steps}");
+
+            // The data service takes a deleted contact off the list.
+            let mut rig = waiting_round();
+            rig.settle(accepted);
+            rig.sharer.phone_changed(rig.now());
+            for _ in 0..steps {
+                rig.step();
+            }
+            rig.contacts.retain(|c| c.id != 2);
+            rig.stored.recipients.retain(|id| *id != 2);
+            rig.sharer.data_changed(rig.now());
+            rig.run();
+            rig.signal();
+            assert_eq!(rig.stored.recipients, [1], "{steps}");
+        }
+    }
+}
+
+#[test]
+fn whoever_was_taken_off_the_list_does_not_count_as_a_failure() {
+    let mut rig = waiting_round();
+    rig.outcomes[0] = Sent;
+    rig.signal();
+    assert_eq!(rig.configure(true, vec![1], 30), LocationReply::Done);
+    rig.signal();
+    assert_eq!(rig.status(), (Some(WALL), Some(WALL), None));
+}
+
+#[test]
+fn a_restart_before_the_outcome_claims_nothing() {
+    // Of the phone service, which then knows none of the messages.
+    let mut rig = waiting_round();
+    rig.outcome_fault = Some(Fault::Unavailable);
+    rig.wait(MINUTE);
+    assert_eq!(rig.status(), (Some(WALL), None, None), "it may come back");
+    rig.outcome_fault = Some(Fault::NotFound);
+    rig.wait(10 * SECOND);
+    let (tried, sent, fault) = rig.status();
+    assert!(tried == Some(WALL) && sent.is_none() && fault.is_some());
+    rig.outcome_fault = None;
+    rig.wait(30 * MINUTE);
+    assert_eq!(rig.sent.len(), 4);
+
+    // Of this service, at every moment.
+    for steps in 0..20 {
+        let mut rig = Rig::new(on(Some(WALL - 60)));
+        rig.fates = vec![Sending, Sending];
+        rig.begin(LocationRequest::ShareNow);
+        for _ in 0..steps {
+            rig.step();
+        }
+        let sent = rig.sent.len();
+        rig.restart();
+        let (tried, accepted, fault) = rig.status();
+        assert_eq!(accepted, None);
+        assert!(tried.is_some() && fault.is_some(), "{steps}");
+        assert_eq!(rig.sent.len(), sent, "{steps}");
+        rig.wait(30 * MINUTE);
+        assert_eq!(rig.sent.len(), sent + 2, "{steps}");
+    }
+    // What was known stays known.
+    let mut rig = waiting_round();
+    rig.settle(Sent);
+    rig.signal();
+    let before = rig.status();
+    rig.restart();
+    assert_eq!(rig.status(), before);
+}
+
+#[test]
+fn the_order_of_the_times_survives_a_clock_that_is_set_back() {
+    let mut rig = waiting_round();
+    rig.settle(Sent);
+    rig.signal();
+    rig.wall -= 86_400;
+    rig.fates = vec![Failed, Failed];
+    rig.ask(LocationRequest::ShareNow);
+    let (tried, sent, fault) = rig.status();
+    assert!(tried > sent && fault.is_some());
+    rig.ask(LocationRequest::ShareNow);
+    let (tried, sent, fault) = rig.status();
+    assert!(sent >= tried && fault.is_none());
+    assert_eq!(sent, Some(rig.wall), "and the times are right again");
 }
 
 #[test]

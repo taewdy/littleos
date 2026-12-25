@@ -691,3 +691,35 @@ fn a_time_in_the_future_is_not_believed() {
     rig.say(&cmt("y").replace("62215241500044", "FFFFFFFFFFFFFF"));
     assert_eq!(rig.store.messages[1].time, WALL);
 }
+
+#[test]
+fn the_location_service_learns_what_became_of_its_own_messages_only() {
+    let mut rig = Rig::ready();
+    let own = rig.send("mine");
+    let request = PhoneRequest::SendSms {
+        number: "+61491570156".into(),
+        text: "here".into(),
+    };
+    let Some(PhoneReply::Queued(id)) = rig.ask_as(Program::Location, request) else {
+        panic!()
+    };
+    let ask = |rig: &mut Rig, id| {
+        let request = PhoneRequest::SendOutcome { id };
+        rig.ask_as(Program::Location, request).unwrap()
+    };
+    let is = |state| PhoneReply::Outcome { state };
+    let unknown = PhoneReply::Fault(Fault::NotFound);
+    assert_eq!(ask(&mut rig, id), is(MessageState::Sending));
+    for other in [own, 0, id + 1, Id::MAX] {
+        assert_eq!(ask(&mut rig, other), unknown);
+    }
+    rig.take_part(1);
+    assert_eq!(rig.told_location(), 0, "not about others");
+    rig.take_part(2);
+    assert_ne!(rig.told_location(), 0);
+    assert_eq!(ask(&mut rig, id), is(MessageState::Sent));
+    assert_eq!(ask(&mut rig, own), unknown);
+    let request = PhoneRequest::SendOutcome { id };
+    let denied = Some(PhoneReply::Fault(Fault::Denied));
+    assert_eq!(rig.ask_as(Program::Ui, request), denied);
+}

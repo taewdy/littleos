@@ -20,6 +20,8 @@ const NETWORK_WAIT: u64 = 30 * SECOND;
 const RETRY_AFTER: u64 = 5 * SECOND;
 /// After a new session an identical message counts as a repetition this long.
 const REDELIVERED_WITHIN: u64 = 60 * SECOND;
+/// Two rounds of location messages.
+const MAX_OUTCOMES: usize = 2 * crate::sharing::MAX_RECIPIENTS;
 /// Gives the modem time to notice that it was not acknowledged.
 const REDELIVER_AFTER: u64 = 10 * SECOND;
 /// All of them fit the first page of `ListSending`.
@@ -57,6 +59,8 @@ pub(super) struct Messages {
     remembered: VecDeque<Stored>,
     /// The answer owed to the modem.
     owed: Option<Acknowledgement>,
+    /// What became of the latest messages of the location service.
+    outcomes: VecDeque<(Id, MessageState)>,
     /// The one in flight.
     acknowledging: Option<Acknowledgement>,
     /// Counts deliveries and sessions. An answer belongs to the latest delivery
@@ -314,7 +318,31 @@ impl Phone {
         Ok(())
     }
 
+    /// Only for messages of the location service in this run.
+    pub(super) fn outcome(&self, id: Id) -> Option<MessageState> {
+        let state = self.messages.outcomes.iter().find(|(i, _)| *i == id)?.1;
+        // One that was given up may still turn out to be sent.
+        let late = self.messages.late.as_ref();
+        let is_open = late.is_some_and(|l| l.id == id && l.failed.is_some());
+        Some(if is_open {
+            MessageState::Sending
+        } else {
+            state
+        })
+    }
+
+    fn outcome_changed(&mut self, id: Id) {
+        if self.messages.outcomes.iter().any(|(i, _)| *i == id) {
+            self.notify(Program::Location, notify::MESSAGES_CHANGED);
+        }
+    }
+
     fn set_state(&mut self, id: Id, state: MessageState, report: Option<u32>) {
+        let mut outcomes = self.messages.outcomes.iter_mut();
+        if let Some(outcome) = outcomes.find(|(i, _)| *i == id) {
+            outcome.1 = state;
+            self.outcome_changed(id);
+        }
         let superseded = |t: &Task| matches!(t, Task::SetState(i, _, None) if *i == id);
         self.messages.later.retain(|t| !superseded(t));
         let task = Task::SetState(id, state, report);
@@ -423,6 +451,7 @@ impl Phone {
             let retried = outbox.iter().position(|o| o.id == late.id);
             let elsewhere = retried.is_none() && self.is_handling_retry(late.id);
             if outcome != Outcome::Ok || !last || elsewhere {
+                self.outcome_changed(late.id);
                 return;
             }
             if let Some(at) = retried {
@@ -435,10 +464,12 @@ impl Phone {
 
     /// The connection is gone, and any late result with it.
     pub(super) fn late_result_lost(&mut self) {
-        if let Some(late) = self.messages.late.take()
-            && late.fail_at.is_some()
-        {
-            self.part_done(late.id, Outcome::TimedOut, &[]);
+        if let Some(late) = self.messages.late.take() {
+            if late.fail_at.is_some() {
+                self.part_done(late.id, Outcome::TimedOut, &[]);
+            } else {
+                self.outcome_changed(late.id);
+            }
         }
     }
 
@@ -768,7 +799,16 @@ impl Phone {
                         self.set_state(id, MessageState::Failed, None);
                         Err(Fault::WrongState)
                     }
-                    DataReply::Id(id) => self.enqueue(sender, id, number, &text).map(|()| id),
+                    DataReply::Id(id) => {
+                        if sender == Program::Location {
+                            let outcomes = &mut self.messages.outcomes;
+                            if outcomes.len() == MAX_OUTCOMES {
+                                outcomes.pop_front();
+                            }
+                            outcomes.push_back((id, MessageState::Sending));
+                        }
+                        self.enqueue(sender, id, number, &text).map(|()| id)
+                    }
                     DataReply::Fault(fault) => {
                         // It may have been stored although the answer was lost.
                         self.recover_later();
