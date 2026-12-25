@@ -7,13 +7,30 @@
 An independent, Rust-first mobile operating system for ordinary people. Built to connect us to people without capturing our attention. Not an Android fork, not another technology empire.
 
 ## Status
-Our own freestanding Rust kernel boots directly on an emulated ARM64 CPU and writes `Hello, LittleOS kernel!` to the serial console. This is an early kernel, with no supported handset or phone features yet.
+LittleOS runs as a virtual phone in QEMU, on our own Rust kernel. Calls, SMS, contacts, settings and opt-in location sharing work by keypad and by touch, in English and Korean, against a simulated network.
 
-Follow the [kernel quick start](kernel/README.md) to try it. [RFC-0001](docs/rfcs/0001-ground-up-kernel.md) records the proposed architecture change. The earlier [Linux PID 1 prototype](crates/init/README.md) remains a separate experiment.
+**It is not a phone you can carry or rely on.** Nothing has run on a real handset, SIM or network. There is no call audio or ringtone, and stored data is not encrypted. Emergency calls have only ever reached a simulator.
+
+## Try it
+
+You need Rust with rustup, Python 3.10+ and QEMU with the `virt-11.1` machine.
+
+```sh
+rustup target add aarch64-unknown-none-softfloat
+python3 tools/build.py
+python3 sim/phone.py --disk ~/littleos-phone.img \
+  --image kernel/target/aarch64-unknown-none-softfloat/release/littleos-kernel
+```
+
+The terminal plays the network: type `help`, then for example `ring +15550100`. See the [simulator guide](sim/README.md) for keys.
+
+[RFC-0001](docs/rfcs/0001-ground-up-kernel.md) and the [virtual phone architecture](docs/architecture/virtual-phone.md) describe the design. Both are still proposals. The earlier [Linux PID 1 prototype](crates/init/README.md) remains a separate experiment.
 
 ## Testing
 
-Run [kernel unit tests and the build wrapper](kernel/README.md) from the repository root. The [independent end-to-end tester](e2e/README.md) accepts a prebuilt ELF and separate scenario data. The root Cargo workspace still covers the earlier Linux experiment.
+- Libraries: `cargo test --locked` from the root. This also covers the earlier Linux experiment.
+- Kernel and isolation: see the [kernel guide](kernel/README.md).
+- The whole phone, as a person would use it: see the [end-to-end tests](e2e/README.md), including their known limits.
 
 ## Start here
 - [Manifesto](docs/MANIFESTO.md)
