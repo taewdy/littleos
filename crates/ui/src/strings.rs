@@ -265,6 +265,37 @@ pub fn missed(count: u32, language: Language) -> String {
     }
 }
 
+pub fn up_to_99(count: u32) -> String {
+    if count > 99 {
+        "99+".into()
+    } else {
+        format!("{count}")
+    }
+}
+
+/// Unread texts and missed calls for a narrow place.
+pub fn waiting(unread: u32, missed: u32, language: Language) -> String {
+    let (new, calls) = (up_to_99(unread), up_to_99(missed));
+    match (language, unread, missed) {
+        (_, 0, 0) => String::new(),
+        (Language::English, _, 0) => format!("{new} new"),
+        (Language::English, 0, _) => format!("{calls} missed"),
+        (Language::English, ..) => format!("{new} new {calls} missed"),
+        (Language::Korean, _, 0) => format!("문자 {new}"),
+        (Language::Korean, 0, _) => format!("부재중 {calls}"),
+        (Language::Korean, ..) => format!("문자 {new} 부재중 {calls}"),
+    }
+}
+
+/// The same added up, for where even that is too long.
+pub fn waiting_brief(count: u32, language: Language) -> String {
+    let count = up_to_99(count);
+    match language {
+        Language::English => format!("{count} new"),
+        Language::Korean => format!("새 소식 {count}"),
+    }
+}
+
 pub fn every(minutes: u16, language: Language) -> String {
     match (language, minutes % 60, minutes / 60) {
         (Language::English, 0, 1) => "Every hour".into(),

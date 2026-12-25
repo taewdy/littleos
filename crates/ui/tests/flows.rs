@@ -1985,9 +1985,17 @@ fn unread_and_missed_show_on_every_screen() {
                     p.key(DOWN);
                     p.draw();
                 }
-                assert!(p.shows("1 unread"), "{name} {theme:?}: {:?}", p.see().texts);
+                let words = theme == Theme::Terminal && !matches!(name, "home" | "lock" | "off");
+                // Beside "Sharing location" there is only room for the sum.
+                let sum = words && sharing && name != "phone";
+                let new = match (sum, words) {
+                    (true, _) => "2 new",
+                    (_, true) => "1 new",
+                    _ => "1 unread",
+                };
+                assert!(p.shows(new), "{name} {theme:?}: {:?}", p.see().texts);
                 // The call log is itself the place where a missed call is seen.
-                if name != "phone" {
+                if name != "phone" && !sum {
                     assert!(p.shows("1 missed"), "{name} {theme:?}: {:?}", p.see().texts);
                 }
                 assert_eq!(p.shows("Sharing"), sharing || name == "location", "{name}");
@@ -2008,6 +2016,63 @@ fn unread_and_missed_show_on_every_screen() {
         p.sees("unread");
         p.sees("missed");
     }
+}
+
+/// Words a child can read, not signs, beside everything else that may be there.
+#[test]
+fn the_terminal_status_bar_uses_words() {
+    let bar = |unread: u32, missed: u32, sharing, language, clock_24h| {
+        let mut services = Services::lived_in();
+        services.settings.theme = Theme::Terminal;
+        services.settings.language = language;
+        services.settings.clock_24h = clock_24h;
+        services.sharing.enabled = sharing;
+        services.sharing.recipients = vec![1];
+        services.messages.clear();
+        services.calls.clear();
+        for i in 0..unread {
+            services.receive(DAD, "Hello", NOW - u64::from(i));
+        }
+        for id in 0..missed {
+            services.calls.push(CallRecord {
+                id: id + 1,
+                number: MINA.into(),
+                kind: CallKind::Missed,
+                time: NOW,
+                seconds: 0,
+                unseen: true,
+            });
+        }
+        let mut p = Phone::new(services);
+        p.keys(&[DOWN, DOWN, SELECT]);
+        p.on("contacts");
+        check(&mut p, "status bar");
+        p.see().texts
+    };
+    use Language::*;
+    let has = |texts: &[String], text: &str| {
+        assert!(texts.iter().any(|t| t == text), "no {text:?} in {texts:?}");
+    };
+    let t = bar(2, 1, false, English, true);
+    has(&t, "2 new 1 missed");
+    has(&bar(2, 0, false, English, true), "2 new");
+    has(&bar(0, 1, false, English, true), "1 missed");
+    let t = bar(2, 1, true, English, true);
+    // Being located stays spelled out; the counts are added up instead.
+    has(&t, "3 new");
+    has(&t, "[@ Sharing location]");
+    let t = bar(2, 0, true, English, false);
+    has(&t, "2 new");
+    has(&t, "[@ Sharing location]");
+    let t = bar(2, 1, true, Korean, true);
+    has(&t, "[@ 위치 공유 중]");
+    has(&t, "새 소식 3");
+    let t = bar(2, 1, true, Korean, false);
+    has(&t, "새 소식 3");
+    has(&t, "[@ 위치 공유 중]");
+    let t = bar(120, 120, true, English, false);
+    has(&t, "99+ new");
+    assert!(t.iter().any(|t| t.starts_with("[@ Sharing")));
 }
 
 /// The look must not change what anything does.

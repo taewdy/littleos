@@ -331,9 +331,11 @@ impl<'a> Ui<'a> {
             self.op(area, if lit { t.ink } else { t.line }, self.t.round(2));
         }
         let mut right = self.app.width - self.m.margin;
+        // Home and the lock screen give the counts in their own places.
+        if with_time && !t.terminal {
+            left = self.marks(left - 8, y);
+        }
         if with_time {
-            // Home and the lock screen say this in words instead.
-            left = self.marks(left - if t.terminal { 0 } else { 8 }, y);
             let now = time::clock_line(self.app.local_now(), &self.app.settings());
             let w = width(self.t.bold, size, &now);
             self.text(
@@ -351,6 +353,9 @@ impl<'a> Ui<'a> {
             (Some(s), _) if s.enabled => Some([S::SharingShort, S::SharingBrief]),
             _ => None,
         };
+        if with_time && t.terminal {
+            left = self.words(left, right, y, sharing);
+        }
         let sharing = sharing.map(|[full, brief]| {
             let frame = if t.terminal { 2 * size } else { 40 };
             let fits = width(t.bold, size, self.s(full)) + frame <= right - left;
@@ -397,41 +402,50 @@ impl<'a> Ui<'a> {
         }
     }
 
+    /// Unread texts and missed calls in words, leaving room for `sharing`.
+    /// Returns where the next thing may start.
+    fn words(&mut self, x: i32, right: i32, y: i32, sharing: Option<[S; 2]>) -> i32 {
+        let font = (self.t.bold, self.m.status);
+        let (unread, missed) = self.app.counts.unwrap_or_default();
+        let mut text = strings::waiting(unread, missed, self.lang);
+        if text.is_empty() {
+            return x;
+        }
+        // "[@ " and "]" and a space between the two. Being located is said in
+        // full before the counts are.
+        let sharing = sharing.map_or(0, |[full, _]| {
+            width(font.0, font.1, self.s(full)) + 5 * font.1 / 2
+        });
+        if x + width(font.0, font.1, &text) + sharing > right {
+            text = strings::waiting_brief(unread.saturating_add(missed), self.lang);
+        }
+        let w = width(font.0, font.1, &text);
+        self.label(
+            (x, y, right - x),
+            Align::Left,
+            font,
+            self.t.attention,
+            &text,
+        );
+        x + w + font.1 / 2
+    }
+
     /// Unread texts and missed calls. Returns where the next thing may start.
     fn marks(&mut self, mut x: i32, y: i32) -> i32 {
         let (t, size) = (self.t, self.m.status);
         let (unread, missed) = self.app.counts.unwrap_or_default();
         let marks = [
-            (
-                unread,
-                Icon::Message,
-                "*",
-                strings::unread(unread, self.lang),
-            ),
-            (
-                missed,
-                Icon::Missed,
-                "<!",
-                strings::missed(missed, self.lang),
-            ),
+            (unread, Icon::Message, strings::unread(unread, self.lang)),
+            (missed, Icon::Missed, strings::missed(missed, self.lang)),
         ];
-        for (count, icon, sign, words) in marks.into_iter().filter(|m| m.0 > 0) {
+        for (count, icon, words) in marks.into_iter().filter(|m| m.0 > 0) {
             self.view.said.push(words);
-            let count = if count > 99 {
-                "99+".into()
-            } else {
-                format!("{count}")
-            };
-            let (text, color) = if t.terminal {
-                (format!("{sign}{count}"), t.attention)
-            } else {
-                self.icon(icon, x, (STATUS - 21) / 2 + 1, 21, t.ink);
-                x += 23;
-                (count, t.ink)
-            };
+            self.icon(icon, x, (STATUS - 21) / 2 + 1, 21, t.ink);
+            x += 23;
+            let text = strings::up_to_99(count);
             let w = width(t.bold, size, &text);
-            self.raw_text(x, y, t.bold, size, color, text);
-            x += w + if t.terminal { size / 2 } else { 7 };
+            self.raw_text(x, y, t.bold, size, t.ink, text);
+            x += w + 7;
         }
         x
     }

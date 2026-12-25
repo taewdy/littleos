@@ -91,7 +91,7 @@ A sender or caller that `check::number` refuses is shown by its own name, or "Un
 
 While sharing is on, "Sharing location" is in the status bar of every lit screen, shortened to "Sharing" if a 12-hour clock or large counts leave no room.
 
-Unread texts and missed calls are counted beside the signal bars on every screen. Home and the lock screen say them in words instead. Nothing pops up or moves.
+Unread texts and missed calls are counted beside the signal bars on every screen. Terminal says "2 new 1 missed", or only the sum ("3 new") when "Sharing location" leaves no room for that. Home and the lock screen say them in words in every appearance. Nothing pops up or moves.
 
 ## Look
 
