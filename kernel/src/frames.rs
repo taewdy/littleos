@@ -2,6 +2,23 @@
 
 pub const FRAME: u64 = 4096;
 
+/// How the RAM after the kernel image is managed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Layout {
+    pub frames: usize,
+    /// Bytes at the start that hold the allocator's bitmap.
+    pub bitmap: u64,
+}
+
+/// `None` if RAM ends before the image or leaves no room for programs. Both
+/// addresses are multiples of [`FRAME`].
+pub fn layout(image_end: u64, ram_end: u64) -> Option<Layout> {
+    let room = ram_end.checked_sub(image_end)?;
+    let frames = usize::try_from(room / FRAME).ok()?;
+    let bitmap = (words(frames) * 8) as u64;
+    (bitmap < room).then_some(Layout { frames, bitmap })
+}
+
 pub struct Frames<'a> {
     base: u64,
     count: usize,

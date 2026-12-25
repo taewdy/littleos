@@ -83,3 +83,16 @@ fn random_use_never_overlaps_or_leaks() {
     held.dedup();
     assert_eq!(held.len(), n);
 }
+
+#[test]
+fn ram_that_ends_before_the_image_or_right_after_it_is_refused() {
+    let end = 0x4050_0000;
+    assert_eq!(layout(end, end - FRAME), None);
+    assert_eq!(layout(end, 0), None);
+    assert_eq!(layout(end, end), None);
+    for count in [1, 63, 64, 65, 40_000] {
+        let made = layout(end, end + count * FRAME).unwrap();
+        assert_eq!(made.frames as u64, count);
+        assert_eq!(made.bitmap, count.div_ceil(64) * 8);
+    }
+}

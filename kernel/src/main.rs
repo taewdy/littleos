@@ -15,7 +15,7 @@ use core::fmt::Write;
 use core::mem::MaybeUninit;
 use core::panic::PanicInfo;
 use littleos_kernel::devices::{Hub, SLOTS};
-use littleos_kernel::frames::{FRAME, Frames, words};
+use littleos_kernel::frames::{self, FRAME, Frames, words};
 use littleos_kernel::kernel::{Frame, Kernel, Next, PROGRAMS, Trap};
 use littleos_kernel::paging::USER_START;
 use littleos_kernel::{fdt, kernel};
@@ -51,16 +51,15 @@ extern "C" fn kernel_main() {
     virt::init_console();
     let ram_end = ram_end();
     let start = entry::image_end();
-    let count = ((ram_end - start) / FRAME) as usize;
-    let bitmap_size = (words(count) * 8) as u64;
-    assert!(bitmap_size < ram_end - start, "not enough memory");
+    let layout = frames::layout(start, ram_end).expect("not enough memory");
     // SAFETY: This range follows the kernel image and lies inside the RAM bank.
     // Nothing else uses it: it is reserved in the allocator below. It is
     // page aligned, and zero is a valid value for every element, which
     // `Frames::new` writes before reading.
-    let bitmap = unsafe { core::slice::from_raw_parts_mut(start as *mut u64, words(count)) };
-    let mut frames = Frames::new(start, count, bitmap);
-    frames.reserve(start, start + bitmap_size);
+    let bitmap =
+        unsafe { core::slice::from_raw_parts_mut(start as *mut u64, words(layout.frames)) };
+    let mut frames = Frames::new(start, layout.frames, bitmap);
+    frames.reserve(start, start + layout.bitmap);
 
     let mut machine = Virt::new();
     let root = entry::map_kernel(&mut machine, &mut frames, ram_end).expect("kernel mappings");
