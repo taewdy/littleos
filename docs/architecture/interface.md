@@ -117,6 +117,8 @@ cargo run --release -p littleos-ui --example shots -- target/shots --sheets
 
 This writes every scene in both languages, themes and text sizes. Use `--cost` for drawing times.
 
+Drawing in the guest, timed on 25 December 2026 at 5b9f0c7 with a temporary trace build in the Light appearance: 8.7 ms for the first whole screen, a median of 1.4 ms (at most 3.8) for 26 redraws of 10,000 to 300,000 pixels and 0.24 ms (at most 0.55) for 11 smaller ones. This is QEMU emulation on a Mac that was also doing other work (load average 7), so it only shows that drawing is not a bottleneck there. It says nothing about a handset.
+
 ## Known limits
 
 - Service calls are synchronous, so the screen does not react while one is waiting: up to 8 seconds for an action and 12 for stopping sharing if a service hangs. The screen says what it is waiting for first. A service that died answers at once.

@@ -427,8 +427,8 @@ fn main() {
 
 fn cost() {
     println!(
-        "{:<22}{:>10}{:>10}{:>12}{:>10}",
-        "scene", "cold us", "warm us", "one key us", "key px %"
+        "{:<22}{:>10}{:>12}{:>10}",
+        "scene", "whole us", "one key us", "key px %"
     );
     for (name, act) in SCENES {
         let mut p = setup(Language::Korean, Theme::Light, true);
@@ -442,9 +442,8 @@ fn cost() {
                 area * 100 / (WIDTH * HEIGHT) as i64,
             )
         };
-        let cold = time(&mut p).0;
         p.app.invalidate();
-        let warm = time(&mut p).0;
+        let whole = time(&mut p).0;
         // Straight to the interface: the test phone draws by itself.
         for value in [1, 0] {
             p.app.input(&[InputEvent {
@@ -454,7 +453,7 @@ fn cost() {
             }]);
         }
         let (key, area) = time(&mut p);
-        println!("{name:<22}{cold:>10}{warm:>10}{key:>12}{area:>10}");
+        println!("{name:<22}{whole:>10}{key:>12}{area:>10}");
     }
 }
 
