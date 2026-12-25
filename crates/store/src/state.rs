@@ -1,5 +1,6 @@
 //! Everything stored, in memory.
 use crate::journal::{Limits, OpenError};
+use crate::pace::Pace;
 use crate::record::{self, Entry, Record, Recovery};
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -165,8 +166,13 @@ impl State {
     }
 
     /// Applies one frame read from disk. The limits bound memory for any disk.
-    pub fn load(&mut self, body: &[u8], limits: Limits) -> Result<(), OpenError> {
-        self.replay(body)?;
+    pub async fn load(
+        &mut self,
+        body: &[u8],
+        limits: Limits,
+        pace: &mut Pace,
+    ) -> Result<(), OpenError> {
+        self.replay(body, pace).await?;
         if self.contacts_fit() && self.messages_fit(limits) && self.calls_fit(limits) {
             Ok(())
         } else {
@@ -174,12 +180,31 @@ impl State {
         }
     }
 
-    fn replay(&mut self, body: &[u8]) -> Result<(), OpenError> {
+    async fn replay(&mut self, body: &[u8], pace: &mut Pace) -> Result<(), OpenError> {
         let mut r = Reader::new(body);
         while !r.is_empty() {
-            self.apply(Record::decode(&mut r)?);
+            let record = Record::decode(&mut r)?;
+            let work = self.work(&record);
+            self.apply(record);
+            pace.spend(work).await;
         }
         Ok(())
+    }
+
+    /// What applying a record costs beyond its own size, which was counted when it
+    /// was read. Deleting looks at every item, and inserting moves later ones.
+    fn work(&self, record: &Record) -> usize {
+        const LOOK: usize = 16;
+        const MOVE: usize = 8;
+        match record {
+            Record::Contact(_) | Record::DeleteContact(_) => self.contacts.len() * LOOK,
+            Record::DeleteMessages(_) => self.messages.len() * LOOK,
+            Record::DeleteCalls(_) | Record::CallsSeen => self.calls.len() * LOOK,
+            Record::Message(m) if self.messages.last().is_some_and(|l| l.id > m.id) => {
+                self.messages.len() * MOVE
+            }
+            _ => 0,
+        }
     }
 
     fn contacts_fit(&self) -> bool {
@@ -196,20 +221,30 @@ impl State {
 
     /// Like `load` when other frames are missing. If those held deletions, there
     /// can be too much, and the items saved first give way.
-    pub fn salvage(&mut self, body: &[u8], limits: Limits) -> Result<(), OpenError> {
-        self.replay(body)?;
+    pub async fn salvage(
+        &mut self,
+        body: &[u8],
+        limits: Limits,
+        pace: &mut Pace,
+    ) -> Result<(), OpenError> {
+        self.replay(body, pace).await?;
         while !self.contacts_fit() {
             let oldest = self.contacts().map(|c| c.id).min().unwrap_or(0);
             self.remove_contact(oldest);
         }
-        while !self.messages_fit(limits) && !self.messages.is_empty() {
-            let old = self.messages.remove(0);
-            self.content_bytes -= record::message_size(&old);
+        // Counted first and removed together: each removal moves all the others.
+        let (mut gone, mut count) = (0, self.messages.len());
+        while (self.content_bytes > limits.content || count > MAX_MESSAGES) && count > 0 {
+            self.content_bytes -= record::message_size(&self.messages[gone]);
+            (gone, count) = (gone + 1, count - 1);
         }
-        while !self.calls_fit(limits) && !self.calls.is_empty() {
-            let old = self.calls.remove(0);
-            self.call_bytes -= record::call_size(&old);
+        self.messages.drain(..gone);
+        let (mut gone, mut count) = (0, self.calls.len());
+        while (self.call_bytes > limits.calls || count > MAX_CALLS) && count > 0 {
+            self.call_bytes -= record::call_size(&self.calls[gone]);
+            (gone, count) = (gone + 1, count - 1);
         }
+        self.calls.drain(..gone);
         Ok(())
     }
 

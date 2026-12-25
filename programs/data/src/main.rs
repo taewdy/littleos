@@ -8,8 +8,8 @@
 extern crate alloc;
 
 use alloc::vec;
-use littleos_store::{Disk, DiskError, Service};
-use rt::{Event, FOREVER};
+use littleos_store::{Answers, Disk, DiskError, Service};
+use rt::{Event, FOREVER, Token};
 
 // The store needs under 8 MiB at every limit at once. The rest allows for
 // fragmentation.
@@ -50,6 +50,16 @@ fn main() -> ! {
     let mut buffer = vec![0; rt::MAX_MESSAGE];
     let mut idle = true;
     loop {
+        if service.is_opening() {
+            // Sleeping, however briefly, ends the turn. A `receive` that only looks
+            // does not, and the kernel ends programs whose turn is too long.
+            if let Ok(Event::Call { from, token, body }) = rt::receive(&mut buffer, 1) {
+                send(service.request(rt::monotonic(), from, token, body));
+            }
+            send(service.step(rt::monotonic()));
+            idle = false;
+            continue;
+        }
         // Nobody notifies this service. After a request it looks for another, and
         // finishes its work on the disk if there is none. That is before it sleeps,
         // so it never has to wake for it.
@@ -62,12 +72,17 @@ fn main() -> ! {
             continue;
         };
         idle = false;
-        let (reply, notices) = service.answer(from, body);
-        // The caller may have given up, and a program that is restarting reads
-        // everything anew, so neither failure matters here.
+        send(service.request(rt::monotonic(), from, token, body));
+    }
+}
+
+/// The caller may have given up, and a program that is restarting reads
+/// everything anew, so neither failure matters here.
+fn send(answers: Answers<Token>) {
+    for (token, reply) in answers.replies {
         let _ = rt::respond(token, &reply);
-        for notice in notices {
-            let _ = rt::notify(notice.to, notice.bits);
-        }
+    }
+    for notice in answers.notices {
+        let _ = rt::notify(notice.to, notice.bits);
     }
 }
