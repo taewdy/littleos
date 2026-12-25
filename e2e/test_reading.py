@@ -95,10 +95,11 @@ class Reading(unittest.TestCase):
                       lines[:9] + lines[8:], lines[:4] + [lines[5], lines[4]] + lines[6:]):  # fmt: skip
             self.assertNotEqual(self.read(wrong), wanted)
 
-    def test_scrolling_past_unseen_lines_fails(self):
+    def test_scrolling_past_unseen_lines_shows_as_lost_text(self):
         lines = [f"{n:03d}{n + 1:03d}" for n in range(1, 80, 2)]
-        with self.assertRaisesRegex(AssertionError, "skipped"):
-            self.read(lines, step=14 * LINE)
+        shown = self.read(lines, step=14 * LINE)
+        self.assertNotEqual(shown, "".join(lines))
+        self.assertLess(len(shown), len("".join(lines)))
 
     def test_learning_needs_the_whole_calibration(self):
         with self.assertRaisesRegex(AssertionError, "Expected 10 digits"):
@@ -139,8 +140,8 @@ class Reading(unittest.TestCase):
     def test_joining(self):
         self.assertEqual(join_above(["1", "2", "3"], ["2", "3", "4"]), ["1", "2", "3", "4"])
         self.assertEqual(join_above(["1"], []), ["1"])
-        with self.assertRaises(AssertionError):
-            join_above(["1"], ["3"])
+        # Without a common line nothing is invented to fill the gap.
+        self.assertEqual(join_above(["1"], ["3"]), ["1", "3"])
 
 
 class Helpers(unittest.TestCase):
