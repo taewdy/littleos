@@ -307,8 +307,23 @@ fn an_abandoned_compaction_leaves_nothing_behind() {
                     number: "111".into(),
                 },
             );
-            for _ in 0..8 {
+            // Cut power at every step of the next change, until one has compacted.
+            // Just after the switch, only stale frames follow the snapshot.
+            for change in 0..8 {
                 let request = toggle(&model);
+                let mut next = model.clone();
+                next.apply(&request);
+                for step in 0..10 {
+                    let copy = Sim::from(sim.image());
+                    let mut store = open(&copy).unwrap();
+                    let count = copy.0.borrow().count;
+                    copy.0.borrow_mut().fail = count + step..u64::MAX;
+                    ask(&mut store, request.clone());
+                    copy.cut_power(&mut Rng(step + 81));
+                    let seen = view(&mut open(&copy).unwrap());
+                    let good = seen == model.view() || seen == next.view();
+                    assert!(good, "failure at {at}, change {change}, cut at {step}");
+                }
                 check(&mut store, &mut model, request);
             }
         }
