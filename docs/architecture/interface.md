@@ -64,7 +64,12 @@ F3 goes round `가나다`, `Abc`, `ABC` and `123` while a text field has the foc
 
 The phone sleeps after 60 seconds, or 10 on the lock screen. Any key or touch lights it and does nothing else. "Hold to unlock" and "Hold to dial" each need 600 ms, by touch or Enter. Holding the green key also opens the dialler.
 
-An incoming call takes over any screen and lights the display. Input is ignored for the first 400 ms so that a press meant for the previous screen cannot answer. On a locked phone the on-screen buttons and Enter have to be held, while the green and red keys act at once. During a call the screen goes dark after 30 seconds; the red key still ends the call.
+An incoming call takes over any screen and lights the display. Only then is all input ignored, for the first 400 ms, so that a press meant for the previous screen cannot answer or decline. On a locked phone the on-screen buttons and Enter have to be held, while the green and red keys act at once. 
+**Ending a call is never held back.** From the moment a call is dialled or answered, the red key and End call act at once, also while the call is changing state. A finger that went down on End call before a change and comes up after it counts. If the call is already over, the same press only closes the screen.
+
+- Double presses are told apart by key and place instead. For 400 ms after a call is dialled, answered or closed, the same key again does nothing, except the red key during a call. For 400 ms after any change, neither does a touch where another button was just before, except on End call and Close. End call is in the same place in every state, and the dialler's Call button is clear of it.
+- During a call the screen goes dark after 30 seconds. The red key still ends the call. A touch only lights the screen, unless it comes within a second of going dark: then it was probably meant for what was there.
+- Requests are carried one at a time. Dialling, answering and ending go before all others that wait, and ending is never given up while waiting. It can still be delayed by the one request being carried: up to 1.5 seconds for reads, 8 for actions and 12 for stopping location sharing, if that service does not answer.
 
 Hanging up shows "Ending…" with the timer standing still until the phone service reports the end; the red key asks again. If dialling or ending takes longer than 5 seconds the screen says that the phone is still trying. Dialling goes on until the person cancels.
 

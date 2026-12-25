@@ -144,8 +144,26 @@ impl Link {
         ticket
     }
 
-    pub fn take(&mut self) -> Option<Outgoing> {
-        self.queue.pop_front()
+    /// What a call needs goes first, in the order it was asked for.
+    pub fn take(&mut self, now: u64) -> Option<Outgoing> {
+        let first = self.queue.iter().position(|o| self.is_urgent(o.ticket));
+        let out = self.queue.remove(first.unwrap_or(0))?;
+        if let Some(w) = self.waiting.iter_mut().find(|w| w.0 == out.ticket)
+            && w.1 == Purpose::HangUp
+        {
+            w.2 = now.saturating_add(out.timeout + GRACE);
+        }
+        Some(out)
+    }
+
+    fn is_urgent(&self, ticket: u32) -> bool {
+        let urgent = |p: &Purpose| matches!(p, Purpose::Dial | Purpose::Answer | Purpose::HangUp);
+        self.waiting.iter().any(|w| w.0 == ticket && urgent(&w.1))
+    }
+
+    /// Ending a call is still wanted however long it had to wait its turn.
+    fn never_given_up(&self, (ticket, purpose, _): &(u32, Purpose, u64)) -> bool {
+        *purpose == Purpose::HangUp && self.queue.iter().any(|o| o.ticket == *ticket)
     }
 
     pub fn settle(&mut self, ticket: u32) -> Option<Purpose> {
@@ -158,13 +176,15 @@ impl Link {
     }
 
     pub fn deadline(&self) -> Option<u64> {
-        self.waiting.iter().map(|w| w.2).min()
+        let given_up = self.waiting.iter().filter(|w| !self.never_given_up(w));
+        given_up.map(|w| w.2).min()
     }
 
     /// A request nobody answered. It is withdrawn if it was never collected,
     /// so that a call or text is not made long after the user gave up on it.
     pub fn overdue(&mut self, now: u64) -> Option<u32> {
-        let ticket = self.waiting.iter().find(|w| w.2 <= now)?.0;
+        let late = |w: &&(u32, Purpose, u64)| w.2 <= now && !self.never_given_up(w);
+        let ticket = self.waiting.iter().find(late)?.0;
         self.queue.retain(|o| o.ticket != ticket);
         Some(ticket)
     }
@@ -356,7 +376,7 @@ mod tests {
         let ticket = link.send(Request::Phone(PhoneRequest::Answer), Purpose::Answer, 5);
         assert_eq!(link.overdue(5 + ACTION + GRACE - 1), None);
         assert_eq!(link.overdue(5 + ACTION + GRACE), Some(ticket));
-        assert_eq!(link.take(), None);
+        assert_eq!(link.take(0), None);
         assert_eq!(link.settle(ticket), Some(Purpose::Answer));
         assert_eq!(link.overdue(u64::MAX), None);
     }

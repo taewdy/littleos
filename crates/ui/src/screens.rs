@@ -22,6 +22,10 @@ use crate::strings::{self, S};
 use crate::theme::{Color, Metrics, SOFT, STATUS, TOUCH, Theme, metrics, theme};
 use crate::time;
 
+/// Height of the large buttons on call screens, and the space below them.
+const CALL_BUTTON: i32 = 96;
+const CALL_EDGE: i32 = 20;
+
 /// Something that can be pressed.
 #[derive(Clone, Debug)]
 pub struct Item {
@@ -1546,9 +1550,9 @@ impl<'a> Ui<'a> {
                 );
         }
         // Ending sits lowest in every state, so a second press never redials.
-        let h = 96;
+        let h = CALL_BUTTON;
         let guarded = app.call_guarded();
-        let mut top = app.height - 20 - h * pair.len() as i32;
+        let mut top = app.height - CALL_EDGE - h * pair.len() as i32;
         if guarded {
             let text = self.s(S::HoldButton);
             let size = self.m.small;
@@ -1595,10 +1599,10 @@ impl<'a> Ui<'a> {
         let back = (self.s(S::Back), Act::Back);
         let save = (!editor.is_empty()).then(|| (self.s(S::Save), Act::SaveTyped));
         self.soft_bar(save, Some(back));
-        let bottom = app.height - SOFT;
         let call_h = 88;
-        let key_h = ((bottom - STATUS - call_h - 172) / 4).clamp(TOUCH, 92);
-        let call_top = bottom - call_h - 6;
+        // Clear of End call, which a second tap would otherwise press.
+        let call_top = app.height - CALL_EDGE - CALL_BUTTON - call_h;
+        let key_h = ((call_top - 6 - STATUS - 172) / 4).clamp(TOUCH, 92);
         let pad_top = call_top - 4 * key_h - 6;
         // Number, name and any trouble share the space above the keys.
         let area = Rect::new(INSET, STATUS + 6, w - 2 * INSET, pad_top - STATUS - 12);

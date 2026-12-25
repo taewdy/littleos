@@ -346,6 +346,13 @@ pub struct App {
     pub(crate) touching: bool,
     active_at: u64,
     guard: u64,
+    /// The key pressed last, and until when pressing it again does nothing.
+    last_key: u16,
+    again: Option<(u16, u64)>,
+    /// What could be touched before the call screen last changed, and until
+    /// when a touch there may have been meant for it.
+    before: (Vec<(Rect, Act)>, u64),
+    dark_since: u64,
     held: Vec<u16>,
     shift: bool,
     repeat: Option<(u16, u64, u64)>,
@@ -415,6 +422,10 @@ impl App {
             touching: false,
             active_at: 0,
             guard: 0,
+            last_key: 0,
+            again: None,
+            before: (Vec::new(), 0),
+            dark_since: 0,
             held: Vec::new(),
             shift: false,
             repeat: None,
@@ -502,7 +513,12 @@ impl App {
                 (1, code) => match event.value {
                     0 => self.key_up(code),
                     // Repeats are timed here, the same for every keyboard.
-                    1 if !self.held.contains(&code) => self.key_down(code),
+                    // A lost release must not keep a call going.
+                    1 if !self.held.contains(&code)
+                        || (code == keys::END && self.in_call_screen()) =>
+                    {
+                        self.key_down(code);
+                    }
                     _ => {}
                 },
                 (3, 0) => self.pointer.x = event.value,
@@ -540,7 +556,7 @@ impl App {
 
     /// Takes the next request to carry to a service. Take them all.
     pub fn next_request(&mut self) -> Option<Outgoing> {
-        self.link.take()
+        self.link.take(self.now)
     }
 
     /// Hands back the answer to a request, or that there was none.
@@ -870,6 +886,7 @@ impl App {
     fn sleep(&mut self) {
         self.release_all();
         self.screen_on = false;
+        self.dark_since = self.now;
         if self.in_call_screen() {
             if matches!(self.call, CallState::Active { .. }) && self.attempt.is_none() {
                 return;
@@ -1418,11 +1435,33 @@ impl App {
     }
 
     /// The call screen appeared, changed or went away.
+    ///
+    /// Only an incoming call that takes over the screen holds back all input.
+    /// Otherwise a second press of the same key or place does nothing for a
+    /// moment if its meaning changed. Ending a call is never held back.
     fn new_call_phase(&mut self) {
+        let until = self.now + GUARD;
+        let in_call = self.in_call_screen();
+        let incoming = matches!(self.call, CallState::Incoming { .. });
+        // A finger on End call stays there: the button does not move.
+        let ending = self.touch.take().filter(|t| {
+            in_call && t.act == Some(Act::HangUp) && !(incoming && self.attempt.is_none())
+        });
         self.release_all();
+        self.touch = ending;
         self.call_page = Page::new(Screen::Home);
         self.call_since = self.now;
-        self.guard = self.now + GUARD;
+        let taken_over = in_call && incoming && self.attempt.is_none();
+        self.guard = if taken_over { until } else { 0 };
+        // The view is still the one from before.
+        let items = &self.view.items;
+        let answering = items.iter().any(|i| i.act == Act::Answer);
+        let dialling = self.attempt.as_ref().is_some_and(|a| a.failed.is_none());
+        if answering || dialling || !in_call {
+            self.again = Some((self.last_key, until));
+        }
+        let seen = items.iter().map(|i| (self.seen(i), i.act.clone()));
+        self.before = (seen.collect(), until);
         if !matches!(self.call, CallState::Active { .. }) {
             self.tones.clear();
             self.tone_pad = false;
@@ -1712,14 +1751,20 @@ impl App {
         }
         let was_on = self.screen_on;
         if !was_on {
-            self.wake();
             // Ending a call works even when the screen has gone dark.
-            if !(code == keys::END && self.in_call_screen()) {
+            let seen = self.just_went_dark() || (code == keys::END && self.in_call_screen());
+            self.wake();
+            if !seen {
                 return;
             }
         }
         self.active_at = self.now;
         if self.now < self.guard {
+            return;
+        }
+        self.last_key = code;
+        let again = self.again.is_some_and(|(k, t)| k == code && self.now < t);
+        if again && !(code == keys::END && self.in_call_screen()) {
             return;
         }
         if matches!(
@@ -1947,9 +1992,31 @@ impl App {
         }
     }
 
+    /// Whether another button was here until just now. End call and Close
+    /// always do what they say.
+    fn meant_for_before(&self, x: i32, y: i32) -> bool {
+        let (items, until) = &self.before;
+        let now = self.under(x, y).map(|i| &i.act);
+        if self.now >= *until || matches!(now, None | Some(Act::HangUp | Act::CloseCall)) {
+            return false;
+        }
+        let was = items.iter().rev().find(|(r, _)| r.contains(x, y));
+        was.is_some_and(|(_, act)| Some(act) != now)
+    }
+
+    /// During a call the screen goes dark by itself, perhaps under a finger
+    /// that was already on its way.
+    fn just_went_dark(&self) -> bool {
+        self.in_call_screen() && self.now < self.dark_since + SECOND
+    }
+
     fn touch_down(&mut self, x: i32, y: i32) {
         if !self.screen_on {
-            return self.wake();
+            let seen = self.just_went_dark();
+            self.wake();
+            if !seen {
+                return;
+            }
         }
         self.active_at = self.now;
         self.repeat = None;
@@ -1957,6 +2024,9 @@ impl App {
             return;
         }
         self.settle_view();
+        if self.meant_for_before(x, y) {
+            return;
+        }
         let act = self.under(x, y).map(|i| i.act.clone());
         let scrolls = self.view.window.contains(x, y) && self.view.content > self.view.window.h;
         self.touch = Some(Touch {
@@ -2015,7 +2085,12 @@ impl App {
         self.active_at = self.now;
         let on = self.under(x, y).map(|i| i.act.clone());
         let focusable = self.under(x, y).is_some_and(|i| i.focusable);
-        if let (false, Some(act)) = (touch.dragging, touch.act)
+        // If the call ended under the finger, all that is left is to close it.
+        let act = match (touch.act, &on) {
+            (Some(Act::HangUp), Some(Act::CloseCall)) => Some(Act::CloseCall),
+            (act, _) => act,
+        };
+        if let (false, Some(act)) = (touch.dragging, act)
             && on.as_ref() == Some(&act)
             && !self.must_hold(&act)
             && !matches!(act, Act::Key(_) | Act::Tone(_))

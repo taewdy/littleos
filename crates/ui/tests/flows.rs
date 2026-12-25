@@ -5,7 +5,7 @@ mod phone;
 use littleos_abi::{InputEvent, notify};
 use littleos_proto::*;
 use littleos_ui::keys::*;
-use littleos_ui::{Reply, Request};
+use littleos_ui::{Reply, Request, Unreachable};
 use phone::*;
 
 fn lived_in() -> Phone {
@@ -426,6 +426,287 @@ fn journeys() -> Vec<Journey> {
 }
 
 /// A call takes any screen and gives it back exactly as it was.
+fn hang_ups(p: &Phone) -> usize {
+    p.services
+        .asked(|r| *r == Request::Phone(PhoneRequest::HangUp))
+}
+
+/// Where End call and Close are, in every state of a call.
+const END_AT: (i32, i32) = (240, 740);
+const ANSWER_AT: (i32, i32) = (240, 636);
+
+/// How somebody ends a call.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Ending {
+    Key,
+    Touch,
+    /// The finger goes down before the change and comes up after it.
+    Across,
+}
+
+fn call_states() -> [CallState; 5] {
+    let number = || MINA.to_string();
+    [
+        CallState::Dialing { number: number() },
+        CallState::Ringing { number: number() },
+        CallState::Active {
+            number: number(),
+            since: 0,
+        },
+        CallState::Ending { number: number() },
+        CallState::Ended {
+            number: number(),
+            reason: EndReason::Remote,
+            seconds: 3,
+        },
+    ]
+}
+
+/// Presses `ending` `after` the call went from one state to another.
+fn end_across(from: &CallState, to: &CallState, ending: Ending, after: u64) -> Phone {
+    let mut p = lived_in();
+    p.type_keys("112");
+    p.key(CALL);
+    p.services.set_call(from.clone());
+    p.wait(SECOND);
+    let (x, y) = END_AT;
+    if ending == Ending::Across {
+        p.touch(x, y, true);
+    }
+    p.services.set_call(to.clone());
+    p.serve();
+    p.wait(after);
+    match ending {
+        Ending::Key => p.events(&[(1, END, 1), (0, 0, 0)]),
+        Ending::Touch => {
+            p.touch(x, y, true);
+            p.touch(x, y, false);
+        }
+        Ending::Across => p.touch(x, y, false),
+    }
+    p
+}
+
+#[test]
+fn ending_a_call_works_in_every_moment_of_every_change() {
+    let states = call_states();
+    let own = [(0, 1), (0, 2), (1, 2), (2, 3), (1, 3), (0, 3)];
+    for after in (0..=600).step_by(5) {
+        for ending in [Ending::Key, Ending::Touch, Ending::Across] {
+            for (from, to) in own {
+                let p = end_across(&states[from], &states[to], ending, after * MS);
+                assert_eq!(
+                    hang_ups(&p),
+                    1,
+                    "state {from} to {to}, {ending:?} after {after} ms"
+                );
+            }
+            // Too late: that only closes the screen.
+            for from in 0..4 {
+                let p = end_across(&states[from], &states[4], ending, after * MS);
+                assert_eq!(hang_ups(&p), 0);
+                p.on("dialler");
+                assert_eq!(dials(&p).len(), 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_call_can_be_ended_from_the_first_moment() {
+    for after in (0..=600).step_by(5) {
+        for ending in [Ending::Key, Ending::Touch] {
+            // Just dialled.
+            let mut p = lived_in();
+            p.type_keys("112");
+            p.events(&[(1, CALL, 1), (1, CALL, 0), (0, 0, 0)]);
+            p.wait(after * MS);
+            match ending {
+                Ending::Key => p.key(END),
+                _ => p.tap_at(END_AT.0, END_AT.1),
+            }
+            assert_eq!(hang_ups(&p), 1, "dialled, {ending:?} after {after} ms");
+            // Just answered, however slowly the service follows.
+            let mut p = lived_in();
+            ring(&mut p, MINA);
+            p.events(&[(1, CALL, 1), (1, CALL, 0), (0, 0, 0)]);
+            p.wait(after * MS);
+            match ending {
+                Ending::Key => p.key(END),
+                _ => p.tap_at(END_AT.0, END_AT.1),
+            }
+            assert_eq!(hang_ups(&p), 1, "answered, {ending:?} after {after} ms");
+        }
+    }
+}
+
+/// The second press may come before or after the service has answered.
+#[test]
+fn pressing_answer_twice_only_answers() {
+    for slow in [0, 100, 700] {
+        for after in (0..400).step_by(5) {
+            for press in [CALL, SELECT, 0] {
+                let mut p = lived_in();
+                ring(&mut p, MINA);
+                p.silent = slow > 0;
+                let twice = |p: &mut Phone| {
+                    if press == 0 {
+                        p.touch(ANSWER_AT.0, ANSWER_AT.1, true);
+                        p.touch(ANSWER_AT.0, ANSWER_AT.1, false);
+                    } else {
+                        p.events(&[(1, press, 1), (1, press, 0), (0, 0, 0)]);
+                    }
+                };
+                twice(&mut p);
+                p.wait(slow * MS);
+                p.silent = false;
+                p.serve();
+                p.wait(after * MS);
+                twice(&mut p);
+                p.wait(20 * MS);
+                p.on("active");
+                let what = format!("{press} again {after} ms after {slow} ms");
+                assert_eq!(hang_ups(&p), 0, "{what}");
+                assert!(!p.shows("Hide keypad"), "{what}");
+            }
+        }
+    }
+}
+
+/// What the caller's giving up puts under the finger must not call them.
+#[test]
+fn answering_too_late_does_not_call_back() {
+    for after in (0..400).step_by(5) {
+        for press in [CALL, SELECT, 0] {
+            let mut p = lived_in();
+            ring(&mut p, MINA);
+            p.services.set_call(CallState::Ended {
+                number: MINA.into(),
+                reason: EndReason::Remote,
+                seconds: 0,
+            });
+            p.serve();
+            p.wait(after * MS);
+            if press == 0 {
+                p.tap_at(ANSWER_AT.0, ANSWER_AT.1);
+            } else {
+                p.key(press);
+            }
+            assert!(dials(&p).is_empty(), "{press} after {after} ms");
+        }
+    }
+}
+
+#[test]
+fn dialling_twice_does_not_hang_up_and_ending_twice_does_not_redial() {
+    for after in (0..400).step_by(5) {
+        for press in [CALL, SELECT, 0] {
+            let mut p = lived_in();
+            p.type_keys("112");
+            let call = p.target("Call");
+            // The lowest edge is nearest to End call.
+            let at = (call.x + call.w / 2, call.bottom() - 1);
+            for _ in 0..2 {
+                if press == 0 {
+                    p.touch(at.0, at.1, true);
+                    p.touch(at.0, at.1, false);
+                } else {
+                    p.events(&[(1, press, 1), (1, press, 0), (0, 0, 0)]);
+                }
+                p.wait(after * MS);
+            }
+            p.on("dialing");
+            assert_eq!((dials(&p).len(), hang_ups(&p)), (1, 0), "{press} {after}");
+        }
+        // Cancelled before the phone service even answered.
+        for touch in [false, true] {
+            let mut p = lived_in();
+            p.type_keys("112");
+            p.silent = true;
+            p.key(CALL);
+            for _ in 0..2 {
+                if touch {
+                    p.touch(END_AT.0, END_AT.1, true);
+                    p.touch(END_AT.0, END_AT.1, false);
+                } else {
+                    p.events(&[(1, END, 1), (1, END, 0), (0, 0, 0)]);
+                }
+                p.wait(after * MS);
+            }
+            p.on("dialler");
+            p.sees("112");
+        }
+    }
+}
+
+/// A key whose release was lost still ends the call.
+#[test]
+fn a_lost_release_does_not_keep_a_call_going() {
+    let mut p = lived_in();
+    p.events(&[(1, END, 1), (0, 0, 0)]);
+    p.wait(SECOND);
+    p.key(SELECT);
+    p.hold(CALL, 700 * MS);
+    p.on("dialler");
+    p.type_keys("112");
+    p.key(CALL);
+    p.wait(SECOND);
+    p.events(&[(1, END, 1), (0, 0, 0)]);
+    assert_eq!(hang_ups(&p), 1);
+}
+
+/// The screen goes dark after 30 seconds, perhaps just before a touch.
+#[test]
+fn a_touch_as_the_screen_goes_dark_still_ends_the_call() {
+    for (after, ends) in [(0, 1), (300, 1), (900, 1), (1500, 0)] {
+        let mut p = lived_in();
+        ring(&mut p, MINA);
+        p.key(CALL);
+        while p.app.is_screen_on() {
+            p.wait(10 * MS);
+        }
+        p.wait(after * MS);
+        p.tap_at(END_AT.0, END_AT.1);
+        assert_eq!(hang_ups(&p), ends, "{after} ms after going dark");
+        assert!(p.app.is_screen_on());
+        p.tap_at(END_AT.0, END_AT.1);
+        assert!(hang_ups(&p) >= 1);
+    }
+}
+
+/// Requests are carried one at a time, so what a call needs goes first and
+/// ending is never given up while something else is being carried.
+#[test]
+fn ending_goes_before_everything_else_that_waits() {
+    let mut p = lived_in();
+    p.type_keys("112");
+    p.key(CALL);
+    p.wait(SECOND);
+    p.silent = true;
+    // The program is busy with one request for as long as any may take.
+    p.app.notified(notify::CONTACTS_CHANGED);
+    let busy = p.app.next_request().expect("a request");
+    p.app
+        .notified(notify::MESSAGES_CHANGED | notify::SETTINGS_CHANGED | notify::HEALTH_CHANGED);
+    p.now += 10 * MS;
+    let events =
+        [(1, END, 1), (0, 0, 0)].map(|(kind, code, value)| InputEvent { kind, code, value });
+    p.app.advance(p.now, NOW);
+    p.app.input(&events);
+    for _ in 0..13 {
+        p.now += SECOND;
+        p.app.advance(p.now, NOW);
+        p.app.input(&[]);
+    }
+    p.app.reply(busy.ticket, Err(Unreachable));
+    let next = p.app.next_request().expect("the ending");
+    assert_eq!(next.request, Request::Phone(PhoneRequest::HangUp));
+    // Its time starts now, so its answer still counts.
+    p.now += SECOND;
+    p.app.advance(p.now, NOW);
+    assert!(!p.shows("That didn't work"));
+}
+
 #[test]
 fn a_call_returns_to_the_screen_it_interrupted() {
     for (name, go) in journeys().into_iter().take(16) {
