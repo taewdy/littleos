@@ -6,7 +6,7 @@ from pathlib import Path
 
 from person import CLOCK, DURATION, LIST, WAYS, Person, home_picture, ready
 
-# In the order that the setting goes through, starting from a new phone.
+# In the order of the list.
 THEMES = ("light", "dark", "terminal")
 
 
@@ -35,16 +35,18 @@ def scenario(phone, case: Theme, references) -> None:
     ready(phone)
     person = Person(phone, case.way)
     person.open("settings")
-    # Once round for the first one, so that something is really chosen.
-    presses = THEMES.index(case.theme) or len(THEMES)
-    if not person.by_touch:
-        person.press("down", "down")
-    for _ in range(presses):
+    person.row(2)
+    # A new phone is light, so choosing that means coming back to it.
+    for theme in ("dark", "light") if case.theme == "light" else (case.theme,):
         before = phone.settled()
-        person.tap(240, LIST + 92 * 2) if person.by_touch else person.press("select")
+        at = THEMES.index(theme)
+        if person.by_touch:
+            person.tap(240, LIST + 92 * at)
+        else:
+            person.press("up", "up", *["down"] * at, "select")
         phone.changed_from(before, [CLOCK])
     phone.look(references, f"theme-{case.theme}", [CLOCK])
-    person.back()
+    person.back(2)
     home_picture(phone, references, f"theme-{case.theme}-home")
     phone.cut_power_losing_unflushed_writes()
     ready(phone)

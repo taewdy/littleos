@@ -48,19 +48,41 @@ QEMU prints an ESR value for interrupts, but it is left over from an earlier exc
 ## Phone scenarios
 
 ```sh
-python3 run_phone.py --image ELF [--only dialling] [--match TEXT]
+python3 run_phone.py --image ELF [--crash-image ELF] [--only dialling] [--match TEXT]
 ```
 
-A scenario holds the phone as a person would. [handset.py](handset.py) presses keys and touches the screen through QMP, takes a numbered picture at every step, cuts the power and switches on again with the same disk. The [simulator](../sim/README.md) records what the phone did. The clock is fixed so that pictures repeat. Each step also applies the exception and serial criteria above. Pictures and logs go to `results/phone/`.
+A scenario holds the phone as a person would. [handset.py](handset.py) presses keys and touches the screen through QMP, takes a numbered picture at every step, cuts the power and switches on again with the same disk. [person.py](person.py) does the same things by keypad alone or by touch alone, going by the visible layout of the default large text. The [simulator](../sim/README.md) records what the phone did. The clock goes on while the phone is off. Each step also applies the exception and serial criteria above. Pictures and logs go to `results/phone/`.
 
-| Scenario | Requirement | Cases |
+| Scenario | Requirement | What it shows |
 | --- | --- | --- |
-| [dialling](scenarios/dialling.py) | TEL-001 | Ordinary and emergency numbers in every SIM and network state. Each must reach the modem |
-| [incoming_sms](scenarios/incoming_sms.py) | MSG-001, REL-001 | Named senders, long, Korean, emoji, reordered and repeated parts, each again with power lost between any two parts |
+| [dialling](scenarios/dialling.py) | TEL-001 | Ordinary and emergency numbers reach the modem in every SIM and network state |
+| [calls](scenarios/calls.py) | TEL-001 | Answer, decline, miss, end, be left, lose the network, busy, refused, no answer |
+| [busy_modem](scenarios/busy_modem.py) | TEL-001, MSG-001 | Calls while a text is in flight, hanging up that fails, results that come late |
+| [outgoing_sms](scenarios/outgoing_sms.py) | MSG-001 | Sent, delivered, failed and retried, in English and Korean, also long |
+| [incoming_sms](scenarios/incoming_sms.py) | MSG-001, REL-001 | Every digit of long texts is read from the screen, also with power lost between parts |
+| [threads](scenarios/threads.py) | MSG-001 | Numbers that only look alike stay apart |
+| [contacts](scenarios/contacts.py) | CON-001 | Create, edit, call and delete, with a power cut after each |
+| [home_settings](scenarios/home_settings.py), [themes](scenarios/themes.py) | UI-001 | Clock, signal and counts; every setting and appearance lasts |
+| [location](scenarios/location.py), [revoking](scenarios/revoking.py) | LOC-001 | Only chosen people, only while it is on, nothing after it stopped |
+| [damage](scenarios/damage.py) | REL-001 | One flipped bit on the disk loses at most the record it hit |
+| [crash](scenarios/crash.py) | REL-001 | Each service crashes when idle, in a call, sending and sharing |
 
-**These have not yet run on a real phone image.** So far they are checked against a scripted phone, including one that makes known mistakes. Calls to emergency numbers go only to the simulator and say nothing about real emergency calling.
+Calls to emergency numbers go only to the simulator and say nothing about real emergency calling. Nothing here is evidence about hardware.
 
-Pictures are compared with approved ones in `references/`. A missing one fails. `--approve` saves the current pictures and always exits 1, because approving is not testing. Look at every picture before committing it.
+**A crash scenario needs the separate crash-test image** (`tools/build.py --variant crash`), where a digit on the serial line crashes a service. It expects exactly one EL0 fault. Without `--crash-image` the runner prints `NOT RUN`. A service that panics on its own exits without a processor fault, so the exception log does not show it. Such a restart is noticed only through the screen or the modem.
+
+### Reading the screen
+
+Pictures are compared with approved ones in `references/`, leaving out the time of day. A missing one fails. `--approve` saves the current pictures and always exits 1, because approving is not testing. To collect candidates for review:
+
+```sh
+python3 run_phone.py --image ELF --approve --references results/candidates
+python3 sheet.py results/candidates
+```
+
+[sheet.py](sheet.py) joins them into numbered sheets with an index. Look at every one before copying it to `references/`. While collecting, a picture used twice must already match itself. **No picture is approved yet, so a run without `--approve` fails.**
+
+[reading.py](reading.py) reads the digits of a message from the screen, scrolls through all of it and joins the pages. It learns the digits from a calibration message whose picture is approved like the others. The texts carry numbered words, so lost, repeated or swapped text shows. It does not read letters.
 
 Killing QEMU does not lose writes that the guest forgot to flush. [disk.py](disk.py) therefore records writes with QEMU's blklogwrites driver and rebuilds the disk from flushed ones only.
 
