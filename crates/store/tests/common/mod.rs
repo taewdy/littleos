@@ -452,7 +452,7 @@ impl Model {
                 self.messages.retain(|m| !ids.contains(&m.id));
             }
             DataRequest::SaveCall { call } => {
-                if call.kind == CallKind::Outgoing {
+                if call.kind == CallKind::Outgoing && !call.number.is_empty() {
                     check::number(&call.number)?;
                 } else {
                     check::sender(&call.number)?;

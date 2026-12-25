@@ -373,6 +373,7 @@ enums! {
         3 Incoming { number: Number },
         4 Active { number: Number, since: Plain },
         5 Ended { number: Number, reason: Plain, seconds: Plain },
+        6 Ending { number: Number },
     }
     DataRequest {
         0 ListContacts { offset: Plain },
@@ -394,6 +395,9 @@ enums! {
         16 SetSettings { settings: Plain },
         17 GetSharing,
         18 SetSharing { sharing: Plain },
+        19 GetHealth,
+        20 AcknowledgeRecovery,
+        21 SetHomeCountry { code: Plain },
     }
     DataReply {
         0 Done,
@@ -407,6 +411,7 @@ enums! {
         8 Settings(settings: Plain),
         9 Sharing(sharing: Plain),
         10 Fault(fault: Plain),
+        11 Health { recovered: Plain, messages_full: Plain, home_country: Plain },
     }
     PhoneRequest {
         0 Status,
@@ -418,6 +423,7 @@ enums! {
         6 SendSms { number: Number, text: Text },
         7 RetrySms { id: Plain },
         8 Position,
+        9 CancelQueued,
     }
     PhoneReply {
         0 Done,
@@ -425,6 +431,7 @@ enums! {
         2 Queued(id: Plain),
         3 Position(fix: Plain),
         4 Fault(fault: Plain),
+        5 Cancelled { in_flight: Plain },
     }
     LocationRequest {
         0 Status,

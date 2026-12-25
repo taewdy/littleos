@@ -35,8 +35,8 @@ use littleos_abi::notify::{
     CALLS_CHANGED, CONTACTS_CHANGED, MESSAGES_CHANGED, SETTINGS_CHANGED, SHARING_CHANGED,
 };
 use littleos_proto::{
-    CallKind, CallRecord, Contact, DataReply, DataRequest, Fault, Id, MAX_CONTACTS, Message,
-    MessageState, Settings, Sharing, Thread, Writer, check, page,
+    CallRecord, Contact, DataReply, DataRequest, Fault, Id, MAX_CONTACTS, Message, MessageState,
+    Settings, Sharing, Thread, Writer, check, page,
 };
 use record::Record;
 use state::State;
@@ -127,6 +127,14 @@ impl<D: Disk> Store<D> {
             },
             DataRequest::GetSettings => DataReply::Settings(state.settings),
             DataRequest::GetSharing => DataReply::Sharing(state.sharing.clone()),
+            DataRequest::GetHealth => DataReply::Health {
+                recovered: false,
+                messages_full: false,
+                home_country: None,
+            },
+            DataRequest::AcknowledgeRecovery | DataRequest::SetHomeCountry { .. } => {
+                return Err(Fault::Unavailable);
+            }
             DataRequest::SaveContact { contact } => return self.save_contact(contact),
             DataRequest::DeleteContact { id } => return self.delete_contact(id),
             DataRequest::SaveMessage { message } => return self.save_message(message),
@@ -284,14 +292,7 @@ impl<D: Disk> Store<D> {
     }
 
     fn save_call(&mut self, mut call: CallRecord) -> Outcome {
-        if call.kind == CallKind::Outgoing {
-            check::number(&call.number)?;
-        } else {
-            check::sender(&call.number)?;
-        }
-        if call.unseen && call.kind != CallKind::Missed {
-            return Err(Fault::Invalid);
-        }
+        check::call(&call)?;
         let old = self.state.call(call.id);
         match old {
             None if call.id != 0 => return Err(Fault::NotFound),

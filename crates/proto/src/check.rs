@@ -1,6 +1,7 @@
 //! Limits and grammar shared by every service. Each returns `Fault::Invalid`.
 use crate::{
-    Fault, MAX_CONTACTS, MAX_NAME_CHARS, MAX_NUMBER_CHARS, MAX_TEXT_CHARS, Settings, Sharing,
+    CallKind, CallRecord, Fault, MAX_CONTACTS, MAX_NAME_CHARS, MAX_NUMBER_CHARS, MAX_TEXT_CHARS,
+    Settings, Sharing,
 };
 
 fn ensure(good: bool) -> Result<(), Fault> {
@@ -38,6 +39,16 @@ pub fn sender(value: &str) -> Result<(), Fault> {
     let hidden =
         |c: char| c.is_control() || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
     ensure(within(value, MAX_NUMBER_CHARS) && !value.chars().any(hidden))
+}
+
+/// A call-log entry. An outgoing number may be unknown after a restart, but if
+/// there is one it was dialled.
+pub fn call(value: &CallRecord) -> Result<(), Fault> {
+    if value.kind == CallKind::Outgoing && !value.number.is_empty() {
+        number(&value.number)?;
+    }
+    sender(&value.number)?;
+    ensure(!value.unseen || value.kind == CallKind::Missed)
 }
 
 /// Text to send.

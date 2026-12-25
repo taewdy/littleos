@@ -117,3 +117,33 @@ fn sharing_rules() {
     assert_eq!(check::sharing(&make(true, &ids[1..], 15)), OK);
     assert_eq!(check::sharing(&make(true, &ids, 15)), BAD);
 }
+
+#[test]
+fn calls() {
+    let make = |kind, number: &str, unseen| CallRecord {
+        id: 0,
+        number: number.into(),
+        kind,
+        time: 1,
+        seconds: 0,
+        unseen,
+    };
+    for kind in [
+        CallKind::Outgoing,
+        CallKind::Incoming,
+        CallKind::Missed,
+        CallKind::Rejected,
+    ] {
+        let missed = kind == CallKind::Missed;
+        // After a restart the phone may not know whom it was calling.
+        for number in ["", "0491570006", "*100#"] {
+            assert_eq!(check::call(&make(kind, number, false)), OK);
+            let unseen = make(kind, number, true);
+            assert_eq!(check::call(&unseen), if missed { OK } else { BAD });
+        }
+        let named = make(kind, "LittleBank", false);
+        let outgoing = kind == CallKind::Outgoing;
+        assert_eq!(check::call(&named), if outgoing { BAD } else { OK });
+        assert_eq!(check::call(&make(kind, "a\n", false)), BAD);
+    }
+}

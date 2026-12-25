@@ -7,6 +7,7 @@ extern crate alloc;
 
 pub mod check;
 mod codec;
+pub mod number;
 mod permission;
 
 pub use codec::{Field, Reader, Wire, Writer, page};
@@ -186,6 +187,13 @@ pub enum DataRequest {
     /// [location] Silently drops recipients that are not existing contacts. If
     /// that leaves nobody, sharing is saved as off. Contact IDs are never reused.
     SetSharing { sharing: Sharing },
+    /// [ui, phone]
+    GetHealth,
+    /// [ui] The person has seen that data was damaged. Clears `recovered`.
+    AcknowledgeRecovery,
+    /// [phone] The country calling code of the SIM, such as 61. `Invalid` if
+    /// there is no such code. Kept across restarts.
+    SetHomeCountry { code: u16 },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -217,6 +225,16 @@ pub enum DataReply {
     Settings(Settings),
     Sharing(Sharing),
     Fault(Fault),
+    /// Changes are announced with `HEALTH_CHANGED`.
+    Health {
+        /// Damaged data was found and what could be read was kept. Sharing was
+        /// turned off. Stays set until acknowledged.
+        recovered: bool,
+        /// A message of the longest kind would be refused with `Full`.
+        messages_full: bool,
+        /// For [`number::same`]. `None` until the phone service knows it.
+        home_country: Option<u16>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -252,6 +270,10 @@ pub enum CallState {
         number: String,
         reason: EndReason,
         seconds: u32,
+    },
+    /// Hang-up requested, not yet confirmed by the modem.
+    Ending {
+        number: String,
     },
 }
 
@@ -301,15 +323,25 @@ pub enum PhoneRequest {
     RetrySms { id: Id },
     /// [location] `NotFound` without a fix.
     Position,
+    /// [location] Cancels every message this sender queued that is not already
+    /// on its way. Replies `Cancelled`.
+    CancelQueued,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PhoneReply {
     Done,
-    Status { call: CallState, network: Network },
+    Status {
+        call: CallState,
+        network: Network,
+    },
     Queued(Id),
     Position(Fix),
     Fault(Fault),
+    /// `in_flight` messages were already on their way and could not be stopped.
+    Cancelled {
+        in_flight: u32,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

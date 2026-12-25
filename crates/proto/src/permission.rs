@@ -17,12 +17,15 @@ impl DataRequest {
             | Self::ListCalls { .. }
             | Self::MarkCallsSeen
             | Self::Counts
+            | Self::AcknowledgeRecovery
             | Self::SetSettings { .. } => &[Ui],
             Self::SaveMessage { .. }
             | Self::SetMessageState { .. }
             | Self::ListSending
+            | Self::SetHomeCountry { .. }
             | Self::SaveCall { .. } => &[Phone],
             Self::GetSharing => &[Ui, Location],
+            Self::GetHealth => &[Ui, Phone],
             Self::SetSharing { .. } => &[Location],
         }
     }
@@ -42,7 +45,7 @@ impl PhoneRequest {
             | Self::DismissEnded
             | Self::Tone { .. }
             | Self::RetrySms { .. } => &[Ui],
-            Self::Position => &[Location],
+            Self::Position | Self::CancelQueued => &[Location],
         }
     }
 

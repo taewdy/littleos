@@ -100,6 +100,7 @@ pub mod notify {
     pub const CONTACTS_CHANGED: u64 = 1 << 19;
     pub const SETTINGS_CHANGED: u64 = 1 << 20;
     pub const SHARING_CHANGED: u64 = 1 << 21;
+    pub const HEALTH_CHANGED: u64 = 1 << 22;
 }
 
 #[repr(C)]

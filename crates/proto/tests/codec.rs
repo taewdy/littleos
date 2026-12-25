@@ -143,6 +143,9 @@ fn data_requests() -> Vec<DataRequest> {
         Counts,
         GetSettings,
         GetSharing,
+        GetHealth,
+        AcknowledgeRecovery,
+        SetHomeCountry { code: 999 },
         SetSharing {
             sharing: sharing(MAX_CONTACTS),
         },
@@ -188,6 +191,16 @@ fn data_replies() -> Vec<DataReply> {
             total: 9,
             items: KINDS.map(call).to_vec(),
         },
+        Health {
+            recovered: true,
+            messages_full: false,
+            home_country: None,
+        },
+        Health {
+            recovered: false,
+            messages_full: true,
+            home_country: Some(61),
+        },
         Counts {
             unread: 1,
             missed: 2,
@@ -215,6 +228,7 @@ fn phone_requests() -> Vec<PhoneRequest> {
         },
         RetrySms { id: 1 },
         Position,
+        CancelQueued,
     ]
 }
 fn phone_replies() -> Vec<PhoneReply> {
@@ -223,6 +237,7 @@ fn phone_replies() -> Vec<PhoneReply> {
         CallState::Idle,
         CallState::Dialing { number: number() },
         CallState::Ringing { number: number() },
+        CallState::Ending { number: number() },
         CallState::Incoming {
             number: String::new(),
         },
@@ -249,6 +264,9 @@ fn phone_replies() -> Vec<PhoneReply> {
     let mut all = vec![
         PhoneReply::Done,
         PhoneReply::Queued(4),
+        PhoneReply::Cancelled {
+            in_flight: u32::MAX,
+        },
         PhoneReply::Position(Fix {
             latitude_e6: i32::MIN,
             longitude_e6: i32::MAX,
@@ -378,7 +396,7 @@ fn message_types_are_not_interchangeable() {
 #[test]
 fn unknown_tags_and_bad_text_are_refused() {
     let request = DataRequest::ListSending.encode().unwrap();
-    for tag in 19..=255 {
+    for tag in 22..=255 {
         assert_eq!(
             DataRequest::decode(&[request[0], request[1], tag]),
             Err(Fault::Malformed)

@@ -131,6 +131,9 @@ fn data() {
         SetSettings { settings },
         GetSharing,
         SetSharing { sharing },
+        GetHealth,
+        AcknowledgeRecovery,
+        SetHomeCountry { code: 61 },
     ];
     verify("DataRequest", Program::Data, &all, DataRequest::permits);
 }
@@ -153,6 +156,7 @@ fn phone() {
         },
         RetrySms { id: 1 },
         Position,
+        CancelQueued,
     ];
     verify("PhoneRequest", Program::Phone, &all, PhoneRequest::permits);
 }
