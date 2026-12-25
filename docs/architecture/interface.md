@@ -24,8 +24,9 @@ A screen is a flat list of drawing steps. Comparing the new list with the last o
 - Saving a new number for someone who receives the location ends sharing with them. The form says so before saving. Once the service confirms it, the phone offers to choose them again, which still goes through the usual question.
 - If the location service is down, the data service is asked whether sharing is on. If neither answers three times in a row, the status bar says "Sharing unknown".
 
-- If the data service found damaged data, home says once that some information may be missing and that location sharing was turned off. It waits until home is showing. Digits and the green key work through it, and calls cover it. Closing it sends `AcknowledgeRecovery`. If that fails it stays closed until the interface restarts.
-- If no more texts can be received, home and Messages say so until some are deleted.
+- If the data service found damaged data, home says once that some information may be missing, that deleted items may be back and that location sharing was turned off. It waits until home is showing. Digits and the green key work through it, and calls cover it. Closing it sends `AcknowledgeRecovery`. If that fails it stays closed until the interface restarts.
+- If the longest text would no longer fit, home and Messages say that new texts may not arrive until some are deleted. Shorter ones may still fit.
+- Different forms of one number share a draft and count as one conversation while a text is being sent, because the data service may regroup conversations when the home country becomes known.
 
 **Dialling is never blocked by what the phone believes about its network, SIM or modem.** Any valid number is sent to the phone service, and the result is shown. This keeps emergency numbers reachable when that belief is wrong. Tests cover every `Registration` with every signal level.
 

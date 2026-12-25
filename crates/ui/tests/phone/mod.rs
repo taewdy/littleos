@@ -5,6 +5,7 @@
 use std::collections::VecDeque;
 
 use littleos_abi::{InputEvent, notify};
+use littleos_proto::number::same;
 use littleos_proto::*;
 use littleos_ui::{App, Description, Rect, Reply, Request, Unreachable, keys};
 
@@ -172,7 +173,10 @@ impl Services {
         let mut out: Vec<Thread> = Vec::new();
         for m in self.newest() {
             let unread = u32::from(m.state == MessageState::ReceivedUnread);
-            match out.iter_mut().find(|t| t.number == m.number) {
+            match out
+                .iter_mut()
+                .find(|t| same(&t.number, &m.number, self.home_country))
+            {
                 Some(t) => t.unread += unread,
                 None => out.push(Thread {
                     number: m.number.clone(),
@@ -300,12 +304,14 @@ impl Services {
             }
             DataRequest::ListMessages { number, offset } => {
                 let mut all = self.newest();
-                all.retain(|m| m.number == *number);
+                all.retain(|m| same(&m.number, number, self.home_country));
                 let (total, items) = page(&all, *offset);
                 DataReply::Messages { total, items }
             }
             DataRequest::MarkRead { number } => {
-                for m in self.messages.iter_mut().filter(|m| m.number == *number) {
+                let home = self.home_country;
+                let ours = |m: &&mut Message| same(&m.number, number, home);
+                for m in self.messages.iter_mut().filter(ours) {
                     if m.state == MessageState::ReceivedUnread {
                         m.state = MessageState::ReceivedRead;
                     }
@@ -313,7 +319,8 @@ impl Services {
                 DataReply::Done
             }
             DataRequest::DeleteThread { number } => {
-                self.messages.retain(|m| m.number != *number);
+                let home = self.home_country;
+                self.messages.retain(|m| !same(&m.number, number, home));
                 DataReply::Done
             }
             DataRequest::ListCalls { offset } => {

@@ -721,6 +721,7 @@ fn damaged_data_is_said_once_and_plainly() {
         p.on("confirm");
         p.sees("Some information was damaged");
         p.sees("may be missing");
+        p.sees("deleted ones may be back");
         p.sees("Location sharing was turned off");
         assert_eq!(acknowledged(&p), 0, "not before it was seen");
         leave(&mut p);
@@ -807,19 +808,19 @@ fn news_of_damage_never_stands_in_the_way_of_a_call() {
 #[test]
 fn full_messages_are_said_on_home_and_in_messages() {
     let mut p = lived_in();
-    assert!(!p.shows("No room for new texts"));
+    assert!(!p.shows("Little room for new texts"));
     p.services.messages_full = true;
     p.services.notes |= notify::HEALTH_CHANGED;
     p.wait(SECOND);
-    p.sees("No room for new texts");
+    p.sees("Little room for new texts");
     p.keys(&[DOWN, SELECT]);
-    p.sees("New texts can't be received until you delete some messages.");
+    p.sees("New texts may not arrive until you delete some messages.");
     p.services.messages_full = false;
     p.services.notes |= notify::HEALTH_CHANGED;
     p.wait(SECOND);
-    assert!(!p.shows("New texts can't be received"));
+    assert!(!p.shows("New texts may not arrive"));
     p.key(BACK);
-    assert!(!p.shows("No room for new texts"));
+    assert!(!p.shows("Little room for new texts"));
 }
 
 #[test]
@@ -866,6 +867,68 @@ fn names_follow_the_country_of_the_sim() {
     p.services.notes |= notify::HEALTH_CHANGED;
     p.wait(SECOND);
     assert!(!p.shows("Mina Park"));
+}
+
+/// The data service then lists the conversation under the other form.
+fn regroup(p: &mut Phone) {
+    p.services.home_country = Some(82);
+    for m in &mut p.services.messages {
+        if m.number == MINA {
+            m.number = "+821055501234".into();
+        }
+    }
+    p.services.notes |= notify::HEALTH_CHANGED | notify::MESSAGES_CHANGED;
+    p.wait(SECOND);
+}
+
+#[test]
+fn a_draft_is_kept_when_its_conversation_gets_another_form_of_the_number() {
+    let mut p = lived_in();
+    p.keys(&[DOWN, SELECT]);
+    p.tap("Mina Park");
+    p.type_keys("44 444");
+    p.sees("Hi");
+    p.key(BACK);
+    regroup(&mut p);
+    p.tap("Mina Park");
+    p.on("conversation");
+    p.sees("Hi");
+}
+
+#[test]
+fn a_text_on_its_way_is_not_sent_again_under_another_form_of_the_number() {
+    let is_send = |r: &Request| matches!(r, Request::Phone(PhoneRequest::SendSms { .. }));
+    let mut p = lived_in();
+    regroup(&mut p);
+    // Written from the contact, which has the local form...
+    p.tap("Contacts");
+    p.tap("Mina Park");
+    p.tap("Message");
+    p.on("conversation");
+    p.type_keys("44 444");
+    p.wait(2 * SECOND);
+    p.silent = true;
+    p.tap("Send");
+    let at = p.pending.iter().position(|o| is_send(&o.request));
+    let held = p.pending.remove(at.expect("sent")).unwrap();
+    p.silent = false;
+    // ...and opened again from the list, which has the international one.
+    p.key(END);
+    p.tap("Messages");
+    p.tap("Mina Park");
+    p.on("conversation");
+    p.sees("Hi");
+    p.tap("Send");
+    assert_eq!(
+        p.services.asked(is_send),
+        0,
+        "the first is still on its way"
+    );
+    let reply = p.services.answer(&held.request, p.now);
+    p.app.reply(held.ticket, reply);
+    p.wait(SECOND);
+    assert_eq!(p.services.asked(is_send), 1);
+    p.sees("Write a message");
 }
 
 // Lock

@@ -1207,10 +1207,12 @@ impl App {
         match outcome {
             Ok(_) => {
                 let language = self.settings().language;
-                self.drafts.retain(|d| d.0 != number || d.1 != text);
+                let home = self.health.home_country;
+                self.drafts
+                    .retain(|d| !same_line(&d.0, &number, home) || d.1 != text);
                 for page in &mut self.stack {
                     if let Screen::Conversation { number: n, editor } = &mut page.screen
-                        && *n == number
+                        && same_line(n, &number, home)
                         && editor.text() == text
                     {
                         *editor = new_editor(Kind::Text, "", language);
@@ -1494,7 +1496,6 @@ impl App {
             ..
         }) = self.stack.pop()
         {
-            self.drafts.retain(|d| d.0 != number);
             let text = editor.text();
             if !text.is_empty() {
                 self.drafts.push((number, text));
@@ -1566,8 +1567,11 @@ impl App {
     }
 
     fn open_conversation(&mut self, number: String) {
-        let same =
-            |p: &Page| matches!(&p.screen, Screen::Conversation { number: n, .. } if *n == number);
+        let home = self.health.home_country;
+        let same = |p: &Page| match &p.screen {
+            Screen::Conversation { number: n, .. } => same_line(n, &number, home),
+            _ => false,
+        };
         if let Some(at) = self.stack.iter().position(same) {
             return self.cut_to(at + 1);
         }
@@ -1578,8 +1582,14 @@ impl App {
         ) {
             self.pop();
         }
-        let draft = self.drafts.iter().find(|d| d.0 == number);
-        let text = draft.map(|d| d.1.clone()).unwrap_or_default();
+        // One line may have been written to under two forms of its number. The
+        // draft is taken out, so that closing cannot drop the other one.
+        let drafts = &self.drafts;
+        let draft = drafts
+            .iter()
+            .position(|d| d.0 == number)
+            .or_else(|| drafts.iter().position(|d| same_line(&d.0, &number, home)));
+        let text = draft.map_or_else(String::new, |at| self.drafts.remove(at).1);
         let editor = new_editor(Kind::Text, &text, self.settings().language);
         self.push(Screen::Conversation { number, editor });
     }
@@ -1643,7 +1653,11 @@ impl App {
     fn sending_here(&self) -> bool {
         match &self.top().screen {
             Screen::Conversation { number, .. } => {
-                self.waiting(|p| matches!(p, Purpose::Send { number: n, .. } if n == number))
+                let home = self.health.home_country;
+                self.waiting(|p| match p {
+                    Purpose::Send { number: n, .. } => same_line(n, number, home),
+                    _ => false,
+                })
             }
             Screen::EditContact(_) => self.waiting(|p| *p == Purpose::SaveContact),
             _ => false,
