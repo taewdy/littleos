@@ -5,12 +5,12 @@
 //! written again while its region is in use. The spare region's header is zero
 //! before anything is appended, so an unfinished compaction cannot replace the
 //! region that later changes went to.
-use crate::record::{MAX_FIXED, MAX_ITEM};
+use crate::record::{MAX_ITEM, Record};
 use crate::state::State;
 use alloc::vec;
 use alloc::vec::Vec;
 use littleos_abi::SECTOR;
-use littleos_proto::{Fault, Writer};
+use littleos_proto::{Fault, Reader, Writer};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DiskError;
@@ -25,6 +25,7 @@ pub trait Disk {
 }
 
 /// The disk was not written, except that `Storage` may follow a failed format.
+/// Damage to a disk that is ours is not an error: see `Journal::salvage`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpenError {
     /// A request failed. Trying again may work.
@@ -32,7 +33,7 @@ pub enum OpenError {
     TooSmall,
     /// Written by a different format version.
     Unsupported,
-    /// Not blank, and not a LittleOS disk or a damaged one.
+    /// Not blank and not recognisable, or sound but with contents unknown to us.
     Corrupt,
 }
 
@@ -60,6 +61,10 @@ const MAX_FRAME: usize = 65_536;
 const SNAPSHOT_FRAME: usize = 32_768;
 const MAX_CONTENT: usize = 4 << 20;
 
+/// `MAX_FIXED` before two records were added. The limits must not shrink, or a
+/// full disk would no longer open.
+const OLD_FIXED: usize = 2_027;
+
 const SNAPSHOT: u8 = 1;
 const CHANGE: u8 = 2;
 
@@ -78,7 +83,7 @@ impl Limits {
     fn new(region: u32) -> Self {
         let space = (region as usize - 1) * SECTOR;
         let frames = (space - space / 4) / SNAPSHOT_FRAME;
-        let total = frames * (SNAPSHOT_FRAME - HEADER - MAX_ITEM) - MAX_FIXED;
+        let total = frames * (SNAPSHOT_FRAME - HEADER - MAX_ITEM) - OLD_FIXED;
         let total = total.min(MAX_CONTENT);
         let calls = (total / 16).min(crate::MAX_CALLS * 100);
         Self {
@@ -167,6 +172,19 @@ fn frame_sectors(body: usize) -> u64 {
     (HEADER + body).div_ceil(SECTOR) as u64
 }
 
+struct Frame {
+    kind: u8,
+    generation: u64,
+    sequence: u32,
+    body: Vec<u8>,
+}
+
+impl Frame {
+    fn sectors(&self) -> u64 {
+        frame_sectors(self.body.len())
+    }
+}
+
 /// Sequential reads in large requests.
 struct Window {
     start: u64,
@@ -198,14 +216,14 @@ impl Window {
         self.bytes[from..].first_chunk().ok_or(OpenError::Storage)
     }
 
-    /// The body of the frame that starts at `at`, if it is whole and as expected.
+    /// The frame that starts at `at`, if it is whole and as expected.
     fn frame<D: Disk>(
         &mut self,
         disk: &mut D,
         at: u64,
         end: u64,
         expect: impl Fn(u8, u64, u32) -> bool,
-    ) -> Result<Option<Vec<u8>>, OpenError> {
+    ) -> Result<Option<Frame>, OpenError> {
         if at >= end {
             return Ok(None);
         }
@@ -227,8 +245,14 @@ impl Window {
         }
         bytes.truncate(HEADER + body);
         bytes.drain(..HEADER);
-        let whole = header == frame_header(header[4], generation, sequence, &bytes);
-        Ok(whole.then_some(bytes))
+        let kind = header[4];
+        let whole = header == frame_header(kind, generation, sequence, &bytes);
+        Ok(whole.then_some(Frame {
+            kind,
+            generation,
+            sequence,
+            body: bytes,
+        }))
     }
 }
 
@@ -242,10 +266,19 @@ pub struct Journal<D: Disk> {
     /// Next frame's number and position on disk.
     sequence: u32,
     next: u64,
-    /// The spare region's header may be something other than zero.
+    /// The spare region's header may be something other than zero, which
+    /// compaction does not allow.
     spare_marked: bool,
+    /// It may also be valid, which no change allows, unless it is the damaged
+    /// region that a recovery left: that one is found damaged again.
+    spare_rival: bool,
     /// A failed change may be readable at `next`.
     tail_marked: bool,
+    /// The second copy of the last frame, if it could not be written.
+    owed: Option<Vec<u8>>,
+    /// Recovered from damage, but the disk does not have the result yet.
+    unsaved: bool,
+    bad_disk_header: bool,
 }
 
 impl<D: Disk> Journal<D> {
@@ -256,16 +289,17 @@ impl<D: Disk> Journal<D> {
         }
         let mut first = [0; SECTOR];
         disk.read(0, &mut first)?;
+        let version = u32_at(&first, 8);
         // Version 0 was never used, but is what a torn version 1 header can show.
-        if first[..8] == *DISK_MAGIC && !matches!(u32_at(&first, 8), 0 | VERSION) {
+        if first[..8] == *DISK_MAGIC && !matches!(version, 0 | VERSION) {
             return Err(OpenError::Unsupported);
         }
-        let region = u32_at(&first, 12);
+        let mut region = u32_at(&first, 12);
         let known = first[..20] == disk_header(region)[..20]
             && (MIN_REGION..=MAX_REGION).contains(&region)
             && 2 * (region as u64) < sectors;
         if !known {
-            return Self::format(disk);
+            region = default_region(sectors);
         }
         let mut headers = [[0; SECTOR]; 2];
         for (at, header) in headers.iter_mut().enumerate() {
@@ -274,9 +308,19 @@ impl<D: Disk> Journal<D> {
         let found = [0, 1].map(|at: usize| read_region_header(&headers[at]));
         // `None` sorts below every generation.
         let active = (found[1] > found[0]) as usize;
-        let Some((generation, frames)) = found[active] else {
-            return Self::format(disk);
-        };
+        let current = found[active];
+        if !known || current.is_none() {
+            if is_blank(&mut disk, sectors)? {
+                return Self::format(disk);
+            }
+            // A bad disk header is only believed to have been ours if nothing in
+            // it says otherwise and a region is.
+            let ours = known || current.is_some() && (version == VERSION || first == [0; SECTOR]);
+            if !ours {
+                return Err(OpenError::Corrupt);
+            }
+        }
+        let (generation, frames) = current.unwrap_or((0, 0));
         let mut journal = Self {
             disk,
             region,
@@ -286,14 +330,28 @@ impl<D: Disk> Journal<D> {
             sequence: 0,
             next: 0,
             spare_marked: headers[1 - active].iter().any(|b| *b != 0),
+            spare_rival: false,
             tail_marked: false,
+            owed: None,
+            unsaved: false,
+            bad_disk_header: !known,
         };
         journal.next = journal.start(journal.active) + 1;
-        journal.load(frames, state)?;
+        let read = current.is_some() && journal.load(frames, state)?;
+        if known && read {
+            let spare = found[1 - active];
+            journal.spare_rival = spare.is_some_and(|(g, _)| g != state.recovery.damaged);
+        } else {
+            *state = State::default();
+            journal.salvage(found, (!read).then_some(current.map(|h| h.0)), state)?;
+            // If this fails, reading works and every change tries again.
+            let _ = journal.save_recovery(state);
+        }
         Ok(journal)
     }
 
-    fn load(&mut self, frames: u32, state: &mut State) -> Result<(), OpenError> {
+    /// Replays the region in use. False if any of it is damaged.
+    fn load(&mut self, frames: u32, state: &mut State) -> Result<bool, OpenError> {
         let end = self.end();
         let generation = self.generation;
         let mut window = Window::new();
@@ -301,49 +359,130 @@ impl<D: Disk> Journal<D> {
             let snapshot = self.sequence < frames;
             let kind = if snapshot { SNAPSHOT } else { CHANGE };
             let sequence = self.sequence;
-            let body = window.frame(&mut self.disk, self.next, end, |k, g, s| {
+            let frame = window.frame(&mut self.disk, self.next, end, |k, g, s| {
                 (k, g, s) == (kind, generation, sequence)
             })?;
-            let Some(body) = body else {
+            let Some(frame) = frame else {
                 if snapshot {
-                    return Err(OpenError::Corrupt);
+                    return Ok(false);
                 }
                 break;
             };
-            state.load(&body, self.limits)?;
-            self.next += frame_sectors(body.len());
+            state.load(&frame.body, self.limits)?;
+            self.next += frame.sectors();
             self.sequence += 1;
         }
         // An interrupted write is always the last. If a later change is intact,
-        // an acknowledged one before it was damaged: refuse, do not forget it.
+        // an acknowledged one before it was damaged.
         for at in self.next..end {
             let later = window.frame(&mut self.disk, at, end, |k, g, s| {
                 k == CHANGE && g == generation && s > self.sequence
             })?;
             if later.is_some() {
-                return Err(OpenError::Corrupt);
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Rebuilds `state` from every frame of the region in use that has a correct
+    /// checksum. `damaged` is the generation that failed to load, if
+    /// one did, which is unknown without a header.
+    ///
+    /// The region in use is the one with the newest change. A newer snapshot
+    /// without changes is an unfinished compaction, or adds nothing to the other.
+    fn salvage(
+        &mut self,
+        headers: [Option<(u64, u32)>; 2],
+        damaged: Option<Option<u64>>,
+        state: &mut State,
+    ) -> Result<(), OpenError> {
+        let mut newest = headers.iter().flatten().map(|h| h.0).max().unwrap_or(0);
+        let mut best = (false, 0, 0);
+        let mut highest_id = 0;
+        for region in 0..2 {
+            self.frames(region, |frame| {
+                newest = newest.max(frame.generation);
+                best = best.max((frame.kind == CHANGE, frame.generation, region));
+                let mut r = Reader::new(&frame.body);
+                while let Ok(record) = Record::decode(&mut r) {
+                    highest_id = highest_id.max(record.highest_id());
+                }
+                Ok(())
+            })?;
+        }
+        let (_, generation, region) = best;
+        // Known unless the header is what was damaged.
+        let count = headers[region as usize].filter(|h| h.0 == generation);
+        let mut changes = false;
+        let limits = self.limits;
+        self.frames(region, |frame| {
+            // Older changes, and snapshot frames of a compaction that was
+            // abandoned before a shorter one took its place.
+            let stale = frame.kind == SNAPSHOT
+                && (changes || count.is_some_and(|(_, frames)| frame.sequence >= frames));
+            if frame.generation != generation || stale {
+                return Ok(());
+            }
+            changes |= frame.kind == CHANGE;
+            state.salvage(&frame.body, limits)
+        })?;
+        state.apply(Record::NextId(highest_id.saturating_add(1)));
+        let keep = damaged.is_some_and(|known| known.is_none_or(|g| g == generation));
+        state.recovered(if keep { generation } else { 0 });
+        self.active = region;
+        self.generation = newest;
+        self.spare_marked = true;
+        self.unsaved = true;
+        Ok(())
+    }
+
+    /// Every frame of one region with a correct checksum, in disk order.
+    fn frames(
+        &mut self,
+        region: u64,
+        mut each: impl FnMut(Frame) -> Result<(), OpenError>,
+    ) -> Result<(), OpenError> {
+        let mut at = self.start(region) + 1;
+        let end = self.start(region + 1);
+        let mut window = Window::new();
+        while at < end {
+            match window.frame(&mut self.disk, at, end, |k, _, _| {
+                matches!(k, SNAPSHOT | CHANGE)
+            })? {
+                Some(frame) => {
+                    at += frame.sectors();
+                    each(frame)?;
+                }
+                None => at += 1,
             }
         }
         Ok(())
     }
 
-    /// Prepares a blank disk, or finishes an interrupted format. Any byte that
-    /// formatting itself would not have left there means the disk is not ours.
-    fn format(mut disk: D) -> Result<Self, OpenError> {
-        let sectors = disk.sectors();
-        let region = ((sectors - 1) / 2).min(MAX_REGION as u64) as u32;
-        let first = [disk_header(region), region_header(1, 0)];
-        let mut window = Window::new();
-        for at in 0..sectors {
-            let sector = window.sector(&mut disk, at, sectors)?;
-            let ours = match first.get(at as usize) {
-                Some(new) => sector.iter().zip(new).all(|(b, n)| *b == 0 || b == n),
-                None => sector.iter().all(|b| *b == 0),
-            };
-            if !ours {
-                return Err(OpenError::Corrupt);
-            }
+    /// Writes what was recovered to the other region.
+    fn save_recovery(&mut self, state: &State) -> Result<(), Fault> {
+        if self.unsaved {
+            self.compact(state)?;
+            // The next change removes a valid header, unless the region behind it
+            // is known to be damaged.
+            self.spare_rival = state.recovery.damaged == 0;
+            self.unsaved = false;
         }
+        if self.bad_disk_header {
+            let header = disk_header(self.region);
+            let written = self.disk.write(0, &header);
+            let written = written.and_then(|()| self.disk.flush());
+            written.map_err(|_| Fault::Storage)?;
+            self.bad_disk_header = false;
+        }
+        Ok(())
+    }
+
+    /// Prepares a blank disk, or finishes an interrupted format.
+    fn format(mut disk: D) -> Result<Self, OpenError> {
+        let region = default_region(disk.sectors());
+        let first = [disk_header(region), region_header(1, 0)];
         disk.write(0, first.as_flattened())?;
         disk.flush()?;
         Ok(Self {
@@ -355,7 +494,11 @@ impl<D: Disk> Journal<D> {
             sequence: 0,
             next: 2,
             spare_marked: false,
+            spare_rival: false,
             tail_marked: false,
+            owed: None,
+            unsaved: false,
+            bad_disk_header: false,
         })
     }
 
@@ -371,37 +514,61 @@ impl<D: Disk> Journal<D> {
         self.start(self.active + 1)
     }
 
-    /// Makes `body` durable as one unit. `state` is everything before it.
-    pub fn append(&mut self, body: &[u8], state: &State) -> Result<(), Fault> {
+    /// Makes `body` durable as one unit. `state` is everything before it. With
+    /// `twice` it also survives damage to any one sector.
+    pub fn append(&mut self, body: &[u8], twice: bool, state: &State) -> Result<(), Fault> {
         if HEADER + body.len() > MAX_FRAME {
             return Err(Fault::Full);
         }
-        if self.next + frame_sectors(body.len()) > self.end() {
+        self.save_recovery(state)?;
+        let sectors = frame_sectors(body.len()) * (1 + twice as u64);
+        if self.next + sectors > self.end() {
             self.compact(state)?;
-            if self.next + frame_sectors(body.len()) > self.end() {
+            if self.next + sectors > self.end() {
                 return Err(Fault::Full);
             }
         }
-        self.clear_spare().map_err(|_| Fault::Storage)?;
-        let header = frame_header(CHANGE, self.generation, self.sequence, body);
-        self.tail_marked = true;
-        let written = write_frame(&mut self.disk, self.next, &header, body);
-        if written.and_then(|()| self.disk.flush()).is_err() {
-            self.cancel_failed();
+        if self.spare_rival {
+            self.clear_spare().map_err(|_| Fault::Storage)?;
+        }
+        if self.write_change(body).is_err() {
+            self.settle();
             return Err(Fault::Storage);
         }
+        // Whatever follows a frame protects it as a second copy does.
+        self.owed = None;
+        // Flushed on its own, so that an interrupted write is still the last one.
+        // The change is durable already, so a failure here is not the client's.
+        if twice && self.write_change(body).is_err() {
+            self.owed = Some(body.into());
+        }
+        Ok(())
+    }
+
+    fn write_change(&mut self, body: &[u8]) -> Result<(), DiskError> {
+        let header = frame_header(CHANGE, self.generation, self.sequence, body);
+        self.tail_marked = true;
+        write_frame(&mut self.disk, self.next, &header, body)?;
+        self.disk.flush()?;
         self.tail_marked = false;
         self.next += frame_sectors(body.len());
         self.sequence += 1;
         Ok(())
     }
 
-    /// Erases a change that was reported as failed, so that a restart cannot
-    /// bring it back. Tried again on each request until the disk accepts it.
-    pub fn cancel_failed(&mut self) {
+    /// Finishes what a failing disk prevented. Erases a change that was reported
+    /// as failed, so that a restart cannot bring it back, and writes a missing
+    /// second copy. Tried again on each request until the disk accepts it.
+    pub fn settle(&mut self) {
         if self.tail_marked {
             let erased = self.disk.write(self.next, &[0; SECTOR]);
             self.tail_marked = erased.and_then(|()| self.disk.flush()).is_err();
+        }
+        if !self.tail_marked
+            && let Some(body) = self.owed.take()
+            && self.write_change(&body).is_err()
+        {
+            self.owed = Some(body);
         }
     }
 
@@ -412,6 +579,7 @@ impl<D: Disk> Journal<D> {
             self.disk.flush()?;
             self.spare_marked = false;
         }
+        self.spare_rival = false;
         Ok(())
     }
 
@@ -421,7 +589,7 @@ impl<D: Disk> Journal<D> {
         let storage = |_: DiskError| Fault::Storage;
         self.clear_spare().map_err(storage)?;
         let spare = 1 - self.active;
-        let generation = self.generation + 1;
+        let generation = self.generation.checked_add(1).ok_or(Fault::Full)?;
         let end = self.start(spare + 1);
         let mut at = self.start(spare) + 1;
         let mut frames = 0;
@@ -446,6 +614,7 @@ impl<D: Disk> Journal<D> {
         }
         self.disk.flush().map_err(storage)?;
         self.spare_marked = true;
+        self.spare_rival = true;
         let header = region_header(generation, frames);
         self.disk
             .write(self.start(spare), &header)
@@ -456,8 +625,31 @@ impl<D: Disk> Journal<D> {
         self.sequence = frames;
         self.next = at;
         self.tail_marked = false;
+        self.owed = None;
         Ok(())
     }
+}
+
+fn default_region(sectors: u64) -> u32 {
+    ((sectors - 1) / 2).min(MAX_REGION as u64) as u32
+}
+
+/// Whether every byte is zero or what formatting would have put there. Any other
+/// means that the disk holds something.
+fn is_blank<D: Disk>(disk: &mut D, sectors: u64) -> Result<bool, OpenError> {
+    let first = [disk_header(default_region(sectors)), region_header(1, 0)];
+    let mut window = Window::new();
+    for at in 0..sectors {
+        let sector = window.sector(disk, at, sectors)?;
+        let blank = match first.get(at as usize) {
+            Some(new) => sector.iter().zip(new).all(|(b, n)| *b == 0 || b == n),
+            None => sector.iter().all(|b| *b == 0),
+        };
+        if !blank {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn write_frame<D: Disk>(
@@ -475,6 +667,7 @@ fn write_frame<D: Disk>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::record::MAX_FIXED;
 
     /// For every region size: the largest snapshot leaves room for the largest
     /// change, which names every message that fits.
@@ -483,13 +676,17 @@ mod tests {
         for region in MIN_REGION..=MAX_REGION {
             let limits = Limits::new(region);
             let live = limits.content + limits.calls + MAX_FIXED;
-            let frames = live.div_ceil(SNAPSHOT_FRAME - HEADER - MAX_ITEM);
-            let snapshot = (frames * SNAPSHOT_FRAME / SECTOR) as u64;
+            // Every frame but the last holds more than this, whatever the sizes.
+            let least = SNAPSHOT_FRAME - HEADER - MAX_ITEM;
+            let full = (live / least * SNAPSHOT_FRAME / SECTOR) as u64;
+            let snapshot = full + frame_sectors(live % least);
             let messages = (limits.content / 17).min(crate::MAX_MESSAGES);
             let lists = HEADER + 4 + messages * 4;
             let largest = lists.max(HEADER + 5 + MAX_FIXED).max(HEADER + MAX_ITEM);
             assert!(largest <= MAX_FRAME);
-            assert!(1 + snapshot + frame_sectors(largest - HEADER) <= region as u64);
+            let twice = 2 * frame_sectors(MAX_FIXED + MAX_ITEM);
+            let sectors = frame_sectors(largest - HEADER).max(twice);
+            assert!(1 + snapshot + sectors <= region as u64);
             assert!(limits.calls >= 100);
         }
     }

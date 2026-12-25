@@ -8,7 +8,7 @@ use littleos_proto::{DataReply, DataRequest, Fault, Wire};
 pub struct Service<D: Disk, F: FnMut() -> Option<D>> {
     find: F,
     store: Option<Store<D>>,
-    /// The disk is too small, foreign, damaged or of another version. Left alone.
+    /// The disk is too small, foreign or of another version. Left alone.
     refused: bool,
 }
 

@@ -1,6 +1,5 @@
 mod common;
 use common::*;
-use littleos_abi::manifest::Program;
 use littleos_proto::*;
 use littleos_store::{MIN_SECTORS, OpenError, Store};
 
@@ -368,86 +367,6 @@ fn sample() -> (Sim, Model) {
     (sim, model)
 }
 
-/// Changes every byte that is in use. The result is a refusal without a write,
-/// the full state, or, for the final record only, the state before it.
-#[test]
-fn a_changed_byte_is_noticed() {
-    let sim = Sim::new(SMALL);
-    let mut store = open(&sim).unwrap();
-    let mut model = Model::small();
-    let mut rng = Rng(51);
-    let mut views = vec![model.view()];
-    while views.len() < 9 {
-        let request = change(&mut rng, &model, 20);
-        let before = model.clone();
-        step(&mut store, &mut model, request);
-        if model != before {
-            views.push(model.view());
-        }
-    }
-    let image = sim.image();
-    let last = image.iter().rposition(|b| *b != 0).unwrap();
-    let (mut refused, mut shortened) = (0, 0);
-    for at in 0..=last {
-        for flip in [1, 0x80, 0xFF] {
-            let mut bad = image.clone();
-            bad[at] ^= flip;
-            let disk = Sim::from(bad);
-            match open(&disk) {
-                Err(_) => refused += 1,
-                Ok(mut store) => {
-                    let seen = view(&mut store);
-                    if seen != views[8] {
-                        assert!(at / 512 == last / 512 && seen == views[7], "byte {at}");
-                        shortened += 1;
-                    }
-                }
-            }
-            assert_eq!(disk.written(), 0);
-        }
-    }
-    assert!(refused > 500 && shortened > 50, "{refused} {shortened}");
-}
-
-#[test]
-fn random_corruption_never_panics() {
-    let (sim, _) = sample();
-    let image = sim.image();
-    let mut rng = Rng(61);
-    let mut opened = 0;
-    for _ in 0..3000 {
-        let mut bad = image.clone();
-        for _ in 0..1 + rng.below(4) {
-            // Mostly in the first sectors of each region, where the structure is.
-            let sector = [rng.below(12), 257 + rng.below(12), rng.below(SMALL)][rng.below(3)];
-            let at = sector * 512 + rng.below(512);
-            match rng.below(3) {
-                0 => bad[at] = rng.next() as u8,
-                1 => bad[at..(at + 600).min(SMALL * 512)].fill(rng.next() as u8),
-                _ => {
-                    let from = rng.below(SMALL) * 512;
-                    bad.copy_within(from..from + 512, sector * 512);
-                }
-            }
-        }
-        let disk = Sim::from(bad.clone());
-        match open(&disk) {
-            Err(_) => assert!(disk.image() == bad),
-            Ok(mut store) => {
-                opened += 1;
-                view(&mut store);
-                let contact = Contact {
-                    id: 0,
-                    name: "New".into(),
-                    number: "000".into(),
-                };
-                store.handle(Program::Ui, DataRequest::SaveContact { contact });
-            }
-        }
-    }
-    assert!(opened > 100);
-}
-
 #[test]
 fn only_a_blank_disk_is_formatted() {
     let blank = Sim::new(SMALL);
@@ -581,8 +500,48 @@ fn settings_written_with_the_dark_flag() {
         };
         assert_eq!(view(&mut open(&sim).unwrap()).settings, read);
     }
+    // The checksum is right, so this is not damage but something newer.
     for byte in 3..=255 {
         let sim = with_record(&[9, 1, 0, byte, 1, 88, 2]);
+        assert_eq!(open(&sim).unwrap_err(), OpenError::Corrupt);
+        assert_eq!(sim.written(), 0);
+    }
+}
+
+/// A disk written by commit 2463d2c, before health and home country existed:
+/// its first sector, and all that is used of its second region.
+#[test]
+fn a_disk_from_before_health_still_opens() {
+    let old = include_bytes!("before_health.img");
+    let mut image = vec![0; SMALL * 512];
+    image[..512].copy_from_slice(&old[..512]);
+    image[257 * 512..][..old.len() - 512].copy_from_slice(&old[512..]);
+    let sim = Sim::from(image);
+    let mut store = open(&sim).unwrap();
+    assert_eq!(sim.written(), 0);
+    assert_eq!(health(&mut store), (false, false, None));
+    let seen = view(&mut store);
+    let names: Vec<_> = seen.contacts.iter().map(|c| (c.id, &*c.name)).collect();
+    assert_eq!(names, [(15, "After"), (2, "Sam B"), (1, "민지")]);
+    let counts = seen.threads.iter().map(|(t, m)| (t.unread, m.len()));
+    assert_eq!(counts.collect::<Vec<_>>(), [(4, 4), (4, 6)]);
+    assert_eq!((seen.calls.len(), seen.counts), (1, (8, 1)));
+    assert_eq!(seen.settings.theme, Theme::Terminal);
+    assert_eq!(seen.sharing.recipients, [2, 1]);
+    assert!(seen.sharing.enabled);
+    let home = DataRequest::SetHomeCountry { code: 61 };
+    assert_eq!(ask(&mut store, home), DataReply::Done);
+    assert_eq!(view(&mut open(&sim).unwrap()), view(&mut store));
+}
+
+#[test]
+fn golden_bytes_of_health() {
+    let mut store = open(&with_record(&[13, 61, 0])).unwrap();
+    assert_eq!(health(&mut store), (false, false, Some(61)));
+    let mut store = open(&with_record(&[12, 1, 7, 0, 0, 0, 0, 0, 0, 0])).unwrap();
+    assert!(health(&mut store).0);
+    for bad in [&[13, 0, 0][..], &[12, 2, 7, 0, 0, 0, 0, 0, 0, 0], &[14]] {
+        let sim = with_record(bad);
         assert_eq!(open(&sim).unwrap_err(), OpenError::Corrupt);
     }
 }

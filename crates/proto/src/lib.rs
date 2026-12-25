@@ -191,8 +191,8 @@ pub enum DataRequest {
     GetHealth,
     /// [ui] The person has seen that data was damaged. Clears `recovered`.
     AcknowledgeRecovery,
-    /// [phone] The country calling code of the SIM, such as 61. `Invalid` if
-    /// there is no such code. Kept across restarts.
+    /// [phone] The country calling code of the SIM, such as 61. `Invalid` unless
+    /// `number::is_country_code`. Kept across restarts.
     SetHomeCountry { code: u16 },
 }
 

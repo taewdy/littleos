@@ -1,6 +1,9 @@
 //! The data service: contacts, messages, call log, settings and sharing policy
 //! (CON-001, MSG-001, PRI-001), kept in memory and in a crash-safe journal.
 //!
+//! Damage to the disk costs what was damaged, not the rest. The person is told and
+//! location sharing is turned off, because its end may be what was lost.
+//!
 //! The disk layout is durable: see `docs/architecture/storage-format.md`.
 //!
 //! Limits. Contacts, messages and calls share about two thirds of one region,
@@ -32,13 +35,14 @@ use core::cmp::Reverse;
 use journal::Journal;
 use littleos_abi::manifest::Program;
 use littleos_abi::notify::{
-    CALLS_CHANGED, CONTACTS_CHANGED, MESSAGES_CHANGED, SETTINGS_CHANGED, SHARING_CHANGED,
+    CALLS_CHANGED, CONTACTS_CHANGED, HEALTH_CHANGED, MESSAGES_CHANGED, SETTINGS_CHANGED,
+    SHARING_CHANGED,
 };
 use littleos_proto::{
     CallRecord, Contact, DataReply, DataRequest, Fault, Id, MAX_CONTACTS, Message, MessageState,
-    Settings, Sharing, Thread, Writer, check, page,
+    Settings, Sharing, Thread, Writer, check, number, page,
 };
-use record::Record;
+use record::{Record, Recovery};
 use state::State;
 
 /// A notification to send after the reply. Every program that may read the
@@ -65,7 +69,8 @@ impl<D: Disk> core::fmt::Debug for Store<D> {
 type Outcome = Result<(DataReply, u64), Fault>;
 
 impl<D: Disk> Store<D> {
-    /// Formats a blank disk. Never writes to any other disk.
+    /// Formats a blank disk and repairs a damaged one of ours. Never writes to any
+    /// other disk.
     pub fn open(disk: D) -> Result<Self, OpenError> {
         let mut state = State::default();
         let journal = Journal::open(disk, &mut state)?;
@@ -77,9 +82,15 @@ impl<D: Disk> Store<D> {
         if !request.permits(sender) {
             return (DataReply::Fault(Fault::Denied), Vec::new());
         }
-        self.journal.cancel_failed();
+        self.journal.settle();
+        let full = self.messages_full();
         match self.run(request) {
-            Ok((reply, changed)) => (reply, notices(changed)),
+            Ok((reply, mut changed)) => {
+                if self.messages_full() != full {
+                    changed |= HEALTH_CHANGED;
+                }
+                (reply, notices(changed))
+            }
             Err(fault) => (DataReply::Fault(fault), Vec::new()),
         }
     }
@@ -128,13 +139,12 @@ impl<D: Disk> Store<D> {
             DataRequest::GetSettings => DataReply::Settings(state.settings),
             DataRequest::GetSharing => DataReply::Sharing(state.sharing.clone()),
             DataRequest::GetHealth => DataReply::Health {
-                recovered: false,
-                messages_full: false,
-                home_country: None,
+                recovered: state.recovery.unseen,
+                messages_full: self.messages_full(),
+                home_country: state.home_country,
             },
-            DataRequest::AcknowledgeRecovery | DataRequest::SetHomeCountry { .. } => {
-                return Err(Fault::Unavailable);
-            }
+            DataRequest::AcknowledgeRecovery => return self.acknowledge_recovery(),
+            DataRequest::SetHomeCountry { code } => return self.set_home_country(code),
             DataRequest::SaveContact { contact } => return self.save_contact(contact),
             DataRequest::DeleteContact { id } => return self.delete_contact(id),
             DataRequest::SaveMessage { message } => return self.save_message(message),
@@ -156,7 +166,10 @@ impl<D: Disk> Store<D> {
     fn commit(&mut self, records: Vec<Record>) -> Result<(), Fault> {
         let mut body = Writer::new();
         records.iter().for_each(|record| record.put(&mut body));
-        self.journal.append(&body.finish()?, &self.state)?;
+        // Who receives the location must survive damage to the newest frame, which
+        // otherwise looks like an interrupted write.
+        let twice = records.iter().any(|r| matches!(r, Record::Sharing(_)));
+        self.journal.append(&body.finish()?, twice, &self.state)?;
         for record in records {
             self.state.apply(record);
         }
@@ -181,6 +194,35 @@ impl<D: Disk> Store<D> {
         }
     }
 
+    /// Whether the longest message would be refused.
+    fn messages_full(&self) -> bool {
+        self.state.messages.len() >= MAX_MESSAGES
+            || self.state.next_id == Id::MAX
+            || self.make_room(record::MAX_MESSAGE, 0).is_err()
+    }
+
+    /// The sharing policy without this contact, if that is a change.
+    fn unshared(&self, id: Id) -> Option<Record> {
+        let old = &self.state.sharing;
+        if !old.recipients.contains(&id) {
+            return None;
+        }
+        let mut sharing = old.clone();
+        sharing.recipients.retain(|r| *r != id);
+        sharing.enabled &= !sharing.recipients.is_empty();
+        Some(Record::Sharing(sharing))
+    }
+
+    /// Changes a contact and, in the same frame, perhaps the sharing policy.
+    fn commit_contact(&mut self, contact: Record, sharing: Option<Record>) -> Result<u64, Fault> {
+        let changed = match sharing {
+            Some(_) => CONTACTS_CHANGED | SHARING_CHANGED,
+            None => CONTACTS_CHANGED,
+        };
+        self.commit([contact].into_iter().chain(sharing).collect())?;
+        Ok(changed)
+    }
+
     fn save_contact(&mut self, mut contact: Contact) -> Outcome {
         check::name(&contact.name)?;
         check::number(&contact.number)?;
@@ -195,24 +237,18 @@ impl<D: Disk> Store<D> {
             record::contact_size(&contact),
             old.map_or(0, record::contact_size),
         )?;
+        // The new number may be somebody else's, who was never agreed to.
+        let moved = old.is_some_and(|old| old.number != contact.number);
+        let sharing = moved.then(|| self.unshared(contact.id)).flatten();
         contact.id = self.id_for(contact.id)?;
         let reply = DataReply::Id(contact.id);
-        self.commit(vec![Record::Contact(contact)])?;
-        Ok((reply, CONTACTS_CHANGED))
+        let changed = self.commit_contact(Record::Contact(contact), sharing)?;
+        Ok((reply, changed))
     }
 
     fn delete_contact(&mut self, id: Id) -> Outcome {
         self.state.contact(id).ok_or(Fault::NotFound)?;
-        let mut records = vec![Record::DeleteContact(id)];
-        let mut changed = CONTACTS_CHANGED;
-        if self.state.sharing.recipients.contains(&id) {
-            let mut sharing = self.state.sharing.clone();
-            sharing.recipients.retain(|r| *r != id);
-            sharing.enabled &= !sharing.recipients.is_empty();
-            records.push(Record::Sharing(sharing));
-            changed |= SHARING_CHANGED;
-        }
-        self.commit(records)?;
+        let changed = self.commit_contact(Record::DeleteContact(id), self.unshared(id))?;
         Ok((DataReply::Done, changed))
     }
 
@@ -255,7 +291,7 @@ impl<D: Disk> Store<D> {
     }
 
     fn list_threads(&self, offset: u32) -> DataReply {
-        let mut threads = threads::threads(&self.state.messages);
+        let mut threads = threads::threads(&self.state.messages, self.state.home_country);
         threads.sort_unstable_by_key(|t| Reverse((t.last.time, t.last.id)));
         DataReply::Threads {
             total: threads.len() as u32,
@@ -269,7 +305,7 @@ impl<D: Disk> Store<D> {
 
     /// Everything in the same thread as `number`, in ID order.
     fn thread(&self, number: &str) -> Vec<&Message> {
-        threads::thread(&self.state.messages, number)
+        threads::thread(&self.state.messages, number, self.state.home_country)
     }
 
     fn mark_read(&mut self, number: &str) -> Outcome {
@@ -353,6 +389,29 @@ impl<D: Disk> Store<D> {
         self.commit(vec![Record::Sharing(sharing)])?;
         Ok((DataReply::Done, SHARING_CHANGED))
     }
+
+    fn acknowledge_recovery(&mut self) -> Outcome {
+        if !self.state.recovery.unseen {
+            return Ok((DataReply::Done, 0));
+        }
+        self.commit(vec![Record::Recovery(Recovery {
+            unseen: false,
+            ..self.state.recovery
+        })])?;
+        Ok((DataReply::Done, HEALTH_CHANGED))
+    }
+
+    fn set_home_country(&mut self, code: u16) -> Outcome {
+        if !number::is_country_code(code) {
+            return Err(Fault::Invalid);
+        }
+        if self.state.home_country == Some(code) {
+            return Ok((DataReply::Done, 0));
+        }
+        self.commit(vec![Record::HomeCountry(code)])?;
+        // Conversations are grouped by it.
+        Ok((DataReply::Done, HEALTH_CHANGED | MESSAGES_CHANGED))
+    }
 }
 
 fn is_received(state: MessageState) -> bool {
@@ -369,11 +428,11 @@ fn is_unread(message: &Message) -> bool {
 fn notices(changed: u64) -> Vec<Notice> {
     let everyone = CONTACTS_CHANGED | SETTINGS_CHANGED;
     [
-        (Program::Phone, everyone),
+        (Program::Phone, everyone | HEALTH_CHANGED),
         (Program::Location, everyone | SHARING_CHANGED),
         (
             Program::Ui,
-            everyone | SHARING_CHANGED | MESSAGES_CHANGED | CALLS_CHANGED,
+            everyone | SHARING_CHANGED | MESSAGES_CHANGED | CALLS_CHANGED | HEALTH_CHANGED,
         ),
     ]
     .into_iter()

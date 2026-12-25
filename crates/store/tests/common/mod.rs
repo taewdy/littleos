@@ -4,7 +4,7 @@
 use littleos_proto::*;
 use littleos_store::{Disk, DiskError, MAX_CALLS, OpenError, Store};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 pub struct Rng(pub u64);
@@ -150,6 +150,8 @@ pub struct View {
     pub counts: (u32, u32),
     pub settings: Settings,
     pub sharing: Sharing,
+    pub recovered: bool,
+    pub home: Option<u16>,
 }
 
 pub fn ask<D: Disk>(store: &mut Store<D>, request: DataRequest) -> DataReply {
@@ -202,6 +204,18 @@ pub fn sharing<D: Disk>(store: &mut Store<D>) -> Sharing {
     }
 }
 
+/// Recovered, messages full, home country.
+pub fn health<D: Disk>(store: &mut Store<D>) -> (bool, bool, Option<u16>) {
+    match ask(store, DataRequest::GetHealth) {
+        DataReply::Health {
+            recovered,
+            messages_full,
+            home_country,
+        } => (recovered, messages_full, home_country),
+        other => panic!("{other:?}"),
+    }
+}
+
 pub fn view<D: Disk>(store: &mut Store<D>) -> View {
     let threads = threads(store);
     let threads = threads
@@ -220,6 +234,7 @@ pub fn view<D: Disk>(store: &mut Store<D>) -> View {
     let DataReply::Settings(settings) = ask(store, DataRequest::GetSettings) else {
         panic!()
     };
+    let (recovered, _, home) = health(store);
     View {
         contacts: contacts(store),
         threads,
@@ -228,6 +243,8 @@ pub fn view<D: Disk>(store: &mut Store<D>) -> View {
         counts: (unread, missed),
         settings,
         sharing: sharing(store),
+        recovered,
+        home,
     }
 }
 
@@ -244,6 +261,8 @@ pub struct Model {
     pub settings: Settings,
     pub sharing: Sharing,
     pub next: Id,
+    pub recovered: bool,
+    pub home: Option<u16>,
     /// The call log gives up its oldest entries beyond this size.
     pub call_bytes: usize,
 }
@@ -267,6 +286,8 @@ impl Default for Model {
                 last_sent: None,
             },
             next: 1,
+            recovered: false,
+            home: None,
             call_bytes: usize::MAX,
         }
     }
@@ -278,23 +299,20 @@ pub fn received(state: MessageState) -> bool {
         MessageState::ReceivedRead | MessageState::ReceivedUnread
     )
 }
-/// Country codes used by the test numbers.
-const CODES: [&str; 5] = ["+61", "+82", "+1", "+39", "+353"];
+/// Home countries to choose from. The last two are not country codes.
+const HOMES: [u16; 8] = [61, 61, 82, 1, 39, 353, 0, 612];
 
-fn key(number: &str, all: &BTreeSet<&str>) -> String {
-    if number.len() < 8 || !number.bytes().all(|b| b.is_ascii_digit()) {
-        return number.into();
-    }
-    let mut same = BTreeSet::new();
-    for code in CODES {
-        same.insert(format!("{code}{number}"));
-        if number.starts_with('0') && number.len() > 8 {
-            same.insert(format!("{code}{}", &number[1..]));
-        }
-    }
-    same.retain(|full| all.contains(full.as_str()));
-    if same.len() == 1 {
-        same.pop_first().unwrap()
+/// The number to call from abroad, if this is a national number at home.
+fn abroad(number: &str, home: Option<u16>) -> String {
+    let digits = !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit());
+    let national = match (home, number.strip_prefix('0')) {
+        (Some(1), None) if number.len() == 10 => number,
+        (Some(39), _) if number.len() >= 8 => number,
+        (Some(61 | 82 | 353), Some(rest)) if rest.len() >= 8 => rest,
+        _ => return number.into(),
+    };
+    if digits {
+        format!("+{}{national}", home.unwrap())
     } else {
         number.into()
     }
@@ -308,19 +326,10 @@ impl Model {
             ..Model::default()
         }
     }
-    /// Every number in the messages with the number that names its thread.
-    fn keys(&self) -> BTreeMap<String, String> {
-        let numbers: BTreeSet<&str> = self.messages.iter().map(|m| m.number.as_str()).collect();
-        let all = numbers.iter().copied().chain(NUMBERS);
-        all.map(|number| (number.to_string(), key(number, &numbers)))
-            .collect()
-    }
     fn thread(&self, number: &str) -> Vec<Id> {
-        let keys = self.keys();
-        let ours = self
-            .messages
-            .iter()
-            .filter(|m| keys[&m.number] == keys[number]);
+        let key = abroad(number, self.home);
+        let all = self.messages.iter();
+        let ours = all.filter(|m| abroad(&m.number, self.home) == key);
         ours.map(|m| m.id).collect()
     }
     pub fn view(&self) -> View {
@@ -333,15 +342,18 @@ impl Model {
                 .filter(|m| m.state == MessageState::ReceivedUnread)
                 .count() as u32
         };
-        let keys = self.keys();
-        let mut grouped: BTreeMap<&str, Vec<Message>> = BTreeMap::new();
+        let mut grouped: BTreeMap<String, Vec<Message>> = BTreeMap::new();
         for m in &self.messages {
-            grouped.entry(&keys[&m.number]).or_default().push(m.clone());
+            let key = abroad(&m.number, self.home);
+            grouped.entry(key).or_default().push(m.clone());
         }
         let mut threads = vec![];
-        for (number, mut all) in grouped {
+        for (key, mut all) in grouped {
             all.sort_by_key(|m| std::cmp::Reverse((m.time, m.id)));
-            let (number, unread) = (number.into(), unread(&all));
+            // The international form if it was ever used, or else the latest.
+            let known = all.iter().any(|m| m.number == key);
+            let number = if known { key } else { all[0].number.clone() };
+            let unread = unread(&all);
             threads.push((
                 Thread {
                     number,
@@ -366,7 +378,14 @@ impl Model {
             counts: (unread(&self.messages), missed),
             settings: self.settings,
             sharing: self.sharing.clone(),
+            recovered: self.recovered,
+            home: self.home,
         }
+    }
+
+    fn unshare(&mut self, id: Id) {
+        self.sharing.recipients.retain(|r| *r != id);
+        self.sharing.enabled &= !self.sharing.recipients.is_empty();
     }
 
     /// Applies a permitted change. Reads are compared through `view`.
@@ -402,6 +421,10 @@ impl Model {
             DataRequest::SaveContact { contact } => {
                 check::name(&contact.name)?;
                 check::number(&contact.number)?;
+                let moved = |c: &Contact| c.id == contact.id && c.number != contact.number;
+                if self.contacts.iter().any(moved) {
+                    self.unshare(contact.id);
+                }
                 return put(&mut self.contacts, &mut self.next, contact, |c| &mut c.id);
             }
             DataRequest::DeleteContact { id } => {
@@ -411,8 +434,7 @@ impl Model {
                     .position(|c| c.id == id)
                     .ok_or(Fault::NotFound)?;
                 self.contacts.remove(at);
-                self.sharing.recipients.retain(|r| *r != id);
-                self.sharing.enabled &= !self.sharing.recipients.is_empty();
+                self.unshare(id);
             }
             DataRequest::SaveMessage { message } => {
                 if received(message.state) {
@@ -473,6 +495,13 @@ impl Model {
                     self.calls.remove(oldest);
                 }
                 return reply;
+            }
+            DataRequest::AcknowledgeRecovery => self.recovered = false,
+            DataRequest::SetHomeCountry { code } => {
+                if !HOMES[..HOMES.len() - 2].contains(&code) {
+                    return Err(Fault::Invalid);
+                }
+                self.home = Some(code);
             }
             DataRequest::MarkCallsSeen => self.calls.iter_mut().for_each(|c| c.unseen = false),
             DataRequest::SetSettings { settings } => {
@@ -589,7 +618,11 @@ pub fn change(rng: &mut Rng, model: &Model, long: usize) -> DataRequest {
             DataRequest::SaveCall { call }
         }
         87..=89 => DataRequest::MarkCallsSeen,
-        90..=93 => DataRequest::SetSettings {
+        90 => DataRequest::SetHomeCountry {
+            code: rng.pick(&HOMES),
+        },
+        91 => DataRequest::AcknowledgeRecovery,
+        92..=93 => DataRequest::SetSettings {
             settings: Settings {
                 language: rng.pick(&[Language::English, Language::Korean]),
                 large_text: rng.below(2) == 0,

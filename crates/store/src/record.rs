@@ -24,13 +24,28 @@ pub enum Record {
     Sharing(Sharing),
     /// Every lower ID has been used, even if nothing has it now.
     NextId(Id),
+    /// Damage was found and repaired.
+    Recovery(Recovery),
+    HomeCountry(u16),
 }
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Recovery {
+    /// Nobody has acknowledged it.
+    pub unseen: bool,
+    /// Generation of the damaged region, which is kept until its space is
+    /// needed. 0 if there is none.
+    pub damaged: u64,
+}
+
+pub const MAX_MESSAGE: usize = 17 + MAX_NUMBER_CHARS * 4 + MAX_TEXT_CHARS * 4;
 
 /// Largest contact, message or call record.
 pub const MAX_ITEM: usize = 18 + MAX_NUMBER_CHARS * 4 + MAX_TEXT_CHARS * 4;
 
-/// The rest of a snapshot at its largest: next ID, settings and sharing.
-pub const MAX_FIXED: usize = 5 + 7 + 15 + MAX_CONTACTS * 4;
+/// The rest of a snapshot at its largest: next ID, settings, sharing, recovery
+/// and home country.
+pub const MAX_FIXED: usize = 5 + 7 + 15 + MAX_CONTACTS * 4 + 10 + 3;
 
 pub fn contact_size(contact: &Contact) -> usize {
     7 + contact.name.len() + contact.number.len()
@@ -96,7 +111,7 @@ pub enum Entry<'a> {
     Contact(&'a Contact),
     Message(&'a Message),
     Call(&'a CallRecord),
-    /// Next ID, settings or sharing.
+    /// Anything there is one of.
     Fixed(Record),
 }
 
@@ -122,6 +137,22 @@ impl Entry<'_> {
 }
 
 impl Record {
+    /// The highest ID mentioned, or 0. For the next ID, the one before it.
+    pub fn highest_id(&self) -> Id {
+        match self {
+            Self::Contact(contact) => contact.id,
+            Self::Message(message) => message.id,
+            Self::Call(call) => call.id,
+            Self::DeleteContact(id) => *id,
+            Self::MessageStates(_, ids) | Self::DeleteMessages(ids) | Self::DeleteCalls(ids) => {
+                ids.last().copied().unwrap_or(0)
+            }
+            Self::Sharing(sharing) => sharing.recipients.iter().copied().max().unwrap_or(0),
+            Self::NextId(id) => id.saturating_sub(1),
+            Self::CallsSeen | Self::Settings(_) | Self::Recovery(_) | Self::HomeCountry(_) => 0,
+        }
+    }
+
     pub fn put(&self, w: &mut Writer) {
         match self {
             Self::Contact(contact) => put_contact(w, contact),
@@ -164,6 +195,14 @@ impl Record {
             Self::NextId(id) => {
                 w.raw(&[11]);
                 w.raw(&id.to_le_bytes());
+            }
+            Self::Recovery(recovery) => {
+                w.raw(&[12, recovery.unseen as u8]);
+                w.raw(&recovery.damaged.to_le_bytes());
+            }
+            Self::HomeCountry(code) => {
+                w.raw(&[13]);
+                w.raw(&code.to_le_bytes());
             }
         }
     }
@@ -232,6 +271,14 @@ impl Record {
                 })
             }
             11 => Self::NextId(id(r)?),
+            12 => Self::Recovery(Recovery {
+                unseen: flag(r)?,
+                damaged: u64::from_le_bytes(r.array()?),
+            }),
+            13 => match u16::from_le_bytes(r.array()?) {
+                0 => return Err(Fault::Malformed),
+                code => Self::HomeCountry(code),
+            },
             _ => return Err(Fault::Malformed),
         })
     }
