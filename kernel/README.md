@@ -54,7 +54,7 @@ All logic apart from registers and raw memory is safe code in the library half o
 - `Notify` to a program that is not running returns `PeerGone` and the bits are lost.
 - `Spawn` returns `Busy` until an ended child has been reaped. If init ends, the kernel starts it again after one second and the other services keep running.
 - `ExitInfo.code` holds ESR_EL1 after a fault.
-- `PortRead` and `PortWrite` return `Unavailable` while the modem link is down, once any bytes already received have been read.
+- `PortRead` and `PortWrite` return `Unavailable` while the modem link is down, once any bytes already received have been read. If the modem device itself fails and is reset, unread bytes are lost.
 - After an input overflow, ui receives the latest touch position and a release for every key it missed. Presses in between are lost.
 - Floating point, EL0 counter access and `svc` with a non-zero immediate end the process.
 

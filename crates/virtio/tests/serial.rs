@@ -411,3 +411,39 @@ fn hostile_control_streams_never_panic_or_break_the_handshake() {
         connect(&fake, &mut driver, 1);
     }
 }
+
+/// A restart discards what was received, so the owner must read it first.
+#[test]
+fn a_restart_for_lost_buffers_waits_until_everything_is_read() {
+    let (fake, mut driver) = open();
+    connect(&fake, &mut driver, 1);
+    driver.write(b"AT\r").unwrap();
+    fake.take(tx(1)).unwrap();
+    assert!(!driver.needs_restart(), "merely busy");
+    deliver(&fake, 1, b"last ");
+    deliver(&fake, 1, b"words");
+    control(&fake, 1, OPEN, 0, &[]);
+    driver.handle_interrupt().unwrap();
+    assert_eq!(driver.lost_transmit_buffers(), 1);
+    assert!(!driver.needs_restart(), "unread bytes");
+    let mut out = [0; 7];
+    assert_eq!(driver.read(&mut out), Ok(7));
+    assert!(!driver.needs_restart(), "still unread bytes");
+    assert_eq!(driver.read(&mut out), Ok(3));
+    assert!(driver.needs_restart());
+    // With the link back, seven buffers are enough to go on with.
+    control(&fake, 1, OPEN, 1, &[]);
+    driver.handle_interrupt().unwrap();
+    assert!(!driver.needs_restart());
+    for expected in 2..=8 {
+        driver.write(b"AT\r").unwrap();
+        fake.take(tx(1)).unwrap();
+        control(&fake, 1, OPEN, 0, &[]);
+        control(&fake, 1, OPEN, 1, &[]);
+        driver.handle_interrupt().unwrap();
+        assert_eq!(driver.lost_transmit_buffers(), expected);
+        assert_eq!(driver.needs_restart(), expected == 8);
+    }
+    driver.restart().unwrap();
+    assert!(!driver.needs_restart());
+}

@@ -327,8 +327,11 @@ def check_devices(image):
                     used += 1
                     seen(used, b"port in use")
                 seen(2 * count, b"port ended")
+            left = re.findall(rb"port ended, (\d+) left", machine.serial())
+            # Every other session ended with the guest stuck sending.
+            assert len(left) == 24 and all(int(n) > 0 for n in left[::2]), left
             check_echo(scratch / "modem", 4)
-            print("PASS port: still works after 12 hang-ups in mid-transfer")
+            print("PASS port: works after 12 hang-ups, which lost no received bytes")
 
             control = Control(scratch / "qmp")
             for life in (1, 2):

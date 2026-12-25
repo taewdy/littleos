@@ -27,14 +27,19 @@ fn main() -> i64 {
                 if send(&buffer[..count]) {
                     echoed += count;
                 } else {
-                    rt::log!("port ended");
+                    // What arrived before the link dropped must still be here.
+                    let mut left = 0;
+                    while let Ok(count) = rt::port_read(&mut buffer) {
+                        left += count;
+                    }
+                    rt::log!("port ended, {left} left");
                     (up, echoed) = (false, 0);
                 }
                 continue;
             }
             Err(Error::Unavailable) if echoed > 100_000 => panic!("port down"),
             Err(_) if up => {
-                rt::log!("port ended");
+                rt::log!("port ended, 0 left");
                 (up, echoed) = (false, 0);
             }
             Err(_) => {}

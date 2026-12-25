@@ -367,11 +367,11 @@ impl<B: Board> Hub<B> {
         }
         if let Some(unit) = &mut self.port
             && !unit.broken
-            && !unit.device.link_up()
-            && unit.device.lost_transmit_buffers() > 0
+            && unit.device.needs_restart()
         {
             // Buffers the host kept when it closed the port come back only
             // through a reset. That is no fault of the device.
+            self.events.port_changed |= unit.device.link_up();
             unit.broken = unit.device.restart().is_err();
         }
         if is_broken(&self.port) {

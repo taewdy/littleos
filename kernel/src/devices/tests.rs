@@ -317,6 +317,42 @@ fn an_abandoned_request_leaves_no_event_for_the_next_one() {
     assert_eq!((events.block, events.display), (Some(Ok(())), Some(Ok(()))));
 }
 
+/// Hanging up with output pending costs QEMU's half-sent buffer. Getting it
+/// back takes a reset, which must wait for the last received bytes.
+#[test]
+fn bytes_received_before_a_hang_up_survive_a_stuck_transmit_buffer() {
+    let mut r = healthy();
+    r.connect();
+    assert_eq!(r.hub.port_write(b"AT\r"), Ok(3));
+    r.fakes[PORT].take(5).unwrap();
+    let chain = r.fakes[PORT].take(4).unwrap();
+    r.fakes[PORT].finish(4, &chain, b"NO CARRIER");
+    r.control(6, 0, b"");
+    let before = r.resets(PORT);
+    let events = r.hub.poll();
+    assert!(events.port_changed && events.port_readable);
+    let mut out = [0; 6];
+    assert_eq!(r.hub.port_read(&mut out), Ok(6));
+    assert_eq!(&out, b"NO CAR");
+    r.hub.poll();
+    assert_eq!(r.hub.port_read(&mut out), Ok(4));
+    assert_eq!(&out[..4], b"RIER");
+    assert_eq!(r.resets(PORT), before);
+    r.hub.poll();
+    assert_eq!(r.resets(PORT), before + 1);
+    assert_eq!(r.hub.port_read(&mut out), Err(Error::Unavailable));
+    // This is routine, so it never uses up the resets for faults.
+    for _ in 0..20 {
+        r.connect();
+        r.hub.port_write(b"AT\r").unwrap();
+        r.fakes[PORT].take(5).unwrap();
+        r.control(6, 0, b"");
+        r.hub.poll();
+    }
+    r.connect();
+    assert_eq!(r.hub.port_write(b"AT\r"), Ok(3));
+}
+
 #[test]
 fn input_and_modem_come_back_after_a_fault() {
     let mut r = healthy();

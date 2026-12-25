@@ -59,7 +59,7 @@ Events match `abi::InputEvent` field for field. Unknown events, key values other
 
 The driver answers port announcements and opens only `littleos.modem`, which must have a port number below 8. QEMU numbers ports from 1 in command-line order. `write` accepts up to 2048 bytes at a time and nothing while `link_up` is false. Accepted bytes are lost if the host hangs up first.
 
-When the link closes and `lost_transmit_buffers` is not zero, call `restart`. QEMU 11.1 never returns a transmit buffer it was half-way through when the host hung up; after eight of those, nothing could be sent. A restart runs the handshake again, so `changed` is reported when the link returns.
+After each `handle_interrupt` and `read`, call `restart` if `needs_restart` says so. QEMU 11.1 never returns a transmit buffer it was half-way through when the host hung up; after eight of those, nothing could be sent. A restart also discards received bytes, so `needs_restart` waits until they have been read. It runs the handshake again, so `changed` is reported when the link returns.
 
 ## Untrusted devices
 

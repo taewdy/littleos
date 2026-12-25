@@ -213,12 +213,19 @@ impl<M: Mmio, D: Dma, B: Barrier> Serial<M, D, B> {
     }
 
     /// Transmit buffers the device kept when the host closed the port. QEMU
-    /// never returns a half-sent one. Once all eight are gone nothing can be
-    /// sent, so call [`Self::restart`] when this is not zero and the link has
-    /// closed.
+    /// never returns a half-sent one. Only a restart brings them back.
     pub fn lost_transmit_buffers(&self) -> usize {
         let lost = |port: &Port| port.lost.iter().filter(|lost| **lost).count();
         self.ports.iter().map(lost).sum()
+    }
+
+    /// True once [`Self::restart`] would bring back lost transmit buffers
+    /// without losing anything: every received byte has been read, and the
+    /// link is down or nothing can be sent any more. Ask after each
+    /// `handle_interrupt` and `read`.
+    pub fn needs_restart(&self) -> bool {
+        let lost = self.lost_transmit_buffers();
+        self.received.count == 0 && lost > 0 && (!self.link_up() || lost >= BUFFERS)
     }
 
     /// Acknowledges the interrupt, runs the port handshake and collects data.
