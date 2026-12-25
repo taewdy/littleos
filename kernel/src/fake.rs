@@ -32,16 +32,6 @@ pub struct Machine {
     pub time: u64,
     pub root: u64,
     pub log: Vec<u8>,
-    pub display: Option<Display>,
-    pub disk: Option<Vec<u8>>,
-    pub buffer: u64,
-    pub started: Vec<Operation>,
-    pub events: Events,
-    pub in_flight: [Option<Operation>; 2],
-    pub abandoned: Vec<Device>,
-    pub input: Option<VecDeque<InputEvent>>,
-    pub received: Option<VecDeque<u8>>,
-    pub sent: Vec<u8>,
 }
 
 impl Machine {
@@ -52,35 +42,40 @@ impl Machine {
             time: 0,
             root: 0,
             log: Vec::new(),
-            display: None,
-            disk: None,
-            buffer: 0,
-            started: Vec::new(),
-            events: Events::default(),
-            in_flight: [None; 2],
-            abandoned: Vec::new(),
-            input: None,
-            received: None,
-            sent: Vec::new(),
         }
     }
     fn index(&self, address: u64) -> usize {
         address.checked_sub(RAM).expect("address below RAM") as usize
     }
+}
+
+#[derive(Default)]
+pub struct Phone {
+    pub display: Option<Display>,
+    pub disk: Option<Vec<u8>>,
+    pub buffer: Vec<u8>,
+    pub started: Vec<Operation>,
+    pub events: Events,
+    pub in_flight: [Option<Operation>; 2],
+    pub abandoned: Vec<Device>,
+    pub input: Option<VecDeque<InputEvent>>,
+    pub received: Option<VecDeque<u8>>,
+    pub sent: Vec<u8>,
+}
+
+impl Phone {
     /// Finish the operation in flight and raise its event.
     pub fn complete(&mut self, device: Device, result: Result<(), Error>) {
         let operation = self.in_flight[device as usize].take().expect("idle");
-        let buffer = self.index(self.buffer);
-        if result.is_ok() {
-            let disk = self.disk.as_mut();
+        if let (Ok(()), Some(disk)) = (result, &mut self.disk) {
             match operation {
                 Operation::Read { sector, len } => {
                     let at = sector as usize * 512;
-                    self.ram[buffer..buffer + len].copy_from_slice(&disk.unwrap()[at..at + len]);
+                    self.buffer = disk[at..at + len].to_vec();
                 }
                 Operation::Write { sector, len } => {
                     let at = sector as usize * 512;
-                    disk.unwrap()[at..at + len].copy_from_slice(&self.ram[buffer..buffer + len]);
+                    disk[at..at + len].copy_from_slice(&self.buffer);
                 }
                 _ => {}
             }
@@ -129,16 +124,26 @@ impl Hardware for Machine {
     fn forget(&mut self, _: u16) {}
 }
 
-impl Devices for Machine {
+impl Devices for Phone {
     fn poll(&mut self) -> Events {
         core::mem::take(&mut self.events)
     }
-    fn start(&mut self, operation: Operation) -> Result<(), Error> {
+    fn start(
+        &mut self,
+        operation: Operation,
+        fill: &mut dyn FnMut(usize, &mut [u8]),
+    ) -> Result<(), Error> {
         let slot = &mut self.in_flight[operation.device() as usize];
         if slot.is_some() {
             return Err(Error::Busy);
         }
         *slot = Some(operation);
+        if let Operation::Write { len, .. } = operation {
+            self.buffer = std::vec![0; len];
+            for (i, chunk) in self.buffer.chunks_mut(100).enumerate() {
+                fill(i * 100, chunk);
+            }
+        }
         self.started.push(operation);
         Ok(())
     }
@@ -155,8 +160,16 @@ impl Devices for Machine {
     fn sectors(&self) -> Option<u64> {
         self.disk.as_ref().map(|d| d.len() as u64 / 512)
     }
-    fn block_buffer(&self) -> u64 {
-        self.buffer
+    fn read_data(&mut self, offset: usize, out: &mut [u8]) -> Result<(), Error> {
+        out.copy_from_slice(&self.buffer[offset..offset + out.len()]);
+        Ok(())
+    }
+    fn waiting(&self) -> Events {
+        Events {
+            input: self.input.is_some(),
+            port_changed: self.received.is_some(),
+            ..Events::default()
+        }
     }
     fn input_read(&mut self) -> Result<Option<InputEvent>, Error> {
         Ok(self.input.as_mut().ok_or(Error::Unavailable)?.pop_front())

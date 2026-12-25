@@ -39,12 +39,12 @@ pub struct Display {
 /// A device request that ends with a later interrupt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Operation {
-    /// Fill the block buffer from disk.
+    /// Afterwards the bytes come from `Devices::read_data`.
     Read {
         sector: u64,
         len: usize,
     },
-    /// Write the block buffer to disk.
+    /// The bytes come from the `fill` callback of `Devices::start`.
     Write {
         sector: u64,
         len: usize,
@@ -88,14 +88,21 @@ pub struct Events {
 pub trait Devices {
     /// Collect completions after an interrupt.
     fn poll(&mut self) -> Events;
-    /// Start one operation. `Busy` while an earlier one is in flight on that device.
-    fn start(&mut self, operation: Operation) -> Result<(), Error>;
-    /// The operation in flight took too long. Stop using the device for good.
+    /// Start one operation. `Busy` while an earlier one is in flight on that
+    /// device. A write calls `fill(offset, chunk)` until it has every byte.
+    fn start(
+        &mut self,
+        operation: Operation,
+        fill: &mut dyn FnMut(usize, &mut [u8]),
+    ) -> Result<(), Error>;
+    /// Bytes of the read that just completed, until the next `start`.
+    fn read_data(&mut self, offset: usize, out: &mut [u8]) -> Result<(), Error>;
+    /// The operation in flight took too long. Reset the device or stop using it.
     fn abandon(&mut self, device: Device);
+    /// What a newly started owner should look at first.
+    fn waiting(&self) -> Events;
     fn display(&self) -> Option<Display>;
     fn sectors(&self) -> Option<u64>;
-    /// Physical address of the 64 KiB transfer buffer.
-    fn block_buffer(&self) -> u64;
     fn input_read(&mut self) -> Result<Option<InputEvent>, Error>;
     fn port_read(&mut self, out: &mut [u8]) -> Result<usize, Error>;
     fn port_write(&mut self, data: &[u8]) -> Result<usize, Error>;

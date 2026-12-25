@@ -1,0 +1,991 @@
+//! Drives the whole kernel through register frames, as EL0 would.
+//! Expected values come from the documentation in `littleos_abi`.
+
+use super::*;
+use crate::elf::tests::{R, W, X, build};
+use crate::fake::{Machine, Phone, RAM, Random, frames};
+use crate::hardware::{Display, Events};
+use littleos_abi::InputEvent;
+use std::vec::Vec;
+
+const CODE: u64 = paging::USER_START;
+/// Four writable pages, then nothing.
+const DATA: u64 = CODE + 0x1000;
+const DATA_END: u64 = DATA + 4 * FRAME;
+const COUNT: usize = 2048;
+
+type Test = Kernel<'static, Machine, Phone>;
+
+struct Rig {
+    k: Test,
+    f: Frame,
+}
+
+use Program::*;
+
+fn rig_with(phone: Phone) -> Rig {
+    let image: &'static [u8] = build(
+        CODE,
+        &[
+            (CODE, R | X, &[0x11; 64], 64),
+            (DATA, R | W, &[0x22; 8], 4 * FRAME),
+        ],
+    )
+    .leak();
+    let mut machine = Machine::new(COUNT);
+    let mut frames = frames(COUNT);
+    let root = paging::create(&mut machine, &mut frames).unwrap();
+    let mut k = Kernel::new(machine, phone, frames, root, [image; PROGRAMS]);
+    k.boot().unwrap();
+    let mut r = Rig {
+        k,
+        f: Frame::default(),
+    };
+    for p in [Data, Phone_, Location, Ui] {
+        assert_eq!(r.call(Init, Syscall::Spawn, &[p as u64]), 0);
+    }
+    r
+}
+
+#[allow(non_upper_case_globals)]
+const Phone_: Program = Program::Phone;
+
+fn rig() -> Rig {
+    rig_with(Phone::default())
+}
+
+fn err(e: Error) -> i64 {
+    -(e as i64)
+}
+
+impl Rig {
+    /// Run other programs' time slices until `p` is on the CPU.
+    fn on(&mut self, p: Program) {
+        for _ in 0..20 {
+            self.k.resume(&mut self.f);
+            if self.k.current() == Some(p) {
+                return;
+            }
+            self.k.hardware.time += SLICE;
+            if self.k.current().is_some() {
+                let f = self.f;
+                self.k.trap(&f, Trap::Interrupt);
+            }
+        }
+        panic!("{p:?} never ran");
+    }
+    /// Issue a system call without waiting for its result.
+    fn issue(&mut self, p: Program, call: Syscall, args: &[u64]) {
+        self.on(p);
+        let mut f = self.f;
+        f.x[8] = call as u64;
+        f.x[..args.len()].copy_from_slice(args);
+        self.k.trap(&f, Trap::SystemCall);
+    }
+    fn result(&mut self, p: Program) -> i64 {
+        self.on(p);
+        self.f.x[0] as i64
+    }
+    fn call(&mut self, p: Program, call: Syscall, args: &[u64]) -> i64 {
+        self.issue(p, call, args);
+        self.result(p)
+    }
+    fn blocked(&mut self, p: Program) -> bool {
+        // Without moving time: is it chosen in a full round?
+        for _ in 0..PROGRAMS + 1 {
+            self.k.resume(&mut self.f);
+            if self.k.current() == Some(p) {
+                return false;
+            }
+            if self.k.current().is_some() {
+                let mut f = self.f;
+                let saved = f.x;
+                f.x[8] = Syscall::Yield as u64;
+                self.k.trap(&f, Trap::SystemCall);
+                // Yield writes x0. Put the program's view back.
+                self.k.slots[self.k.last].frame.x = saved;
+            }
+        }
+        true
+    }
+    fn poke(&mut self, p: Program, at: u64, bytes: &[u8]) {
+        let root = self.k.slots[p as usize].root;
+        for (i, b) in bytes.iter().enumerate() {
+            let a = paging::user_address(&self.k.hardware, root, at + i as u64, true).unwrap();
+            self.k.hardware.write(a, &[*b]);
+        }
+    }
+    fn peek(&self, p: Program, at: u64, len: usize) -> Vec<u8> {
+        let root = self.k.slots[p as usize].root;
+        (0..len as u64)
+            .map(|i| {
+                let a = paging::user_address(&self.k.hardware, root, at + i, false).unwrap();
+                let mut b = [0];
+                self.k.hardware.read(a, &mut b);
+                b[0]
+            })
+            .collect()
+    }
+    fn kill(&mut self, p: Program) {
+        self.on(p);
+        let f = self.f;
+        self.k.trap(
+            &f,
+            Trap::Fault {
+                syndrome: 0x9200_0046,
+                address: 0,
+            },
+        );
+    }
+    fn reap(&mut self) -> Option<(u32, u32, i64)> {
+        match self.call(Init, Syscall::ReapChild, &[DATA]) {
+            0 => None,
+            1 => {
+                let b = self.peek(Init, DATA, 16);
+                Some((
+                    u32::from_le_bytes(b[0..4].try_into().unwrap()),
+                    u32::from_le_bytes(b[4..8].try_into().unwrap()),
+                    i64::from_le_bytes(b[8..16].try_into().unwrap()),
+                ))
+            }
+            other => panic!("{other}"),
+        }
+    }
+    /// Ui sends `len` bytes to Phone, which must already be receiving.
+    fn rendezvous(&mut self, len: u64) -> u64 {
+        self.issue(Phone_, Syscall::Receive, &[DATA, 8192, FOREVER]);
+        self.issue(Ui, Syscall::Call, &[2, DATA, len, DATA, 64, FOREVER]);
+        assert_eq!(self.result(Phone_), len as i64);
+        assert_eq!(self.f.x[1], Ui as u64);
+        self.f.x[2]
+    }
+}
+
+#[test]
+fn process_starts_with_clean_registers_and_zeroed_memory() {
+    let mut r = rig();
+    for p in Program::ALL {
+        let mut r = rig();
+        r.k.resume(&mut r.f);
+        while r.k.current() != Some(p) {
+            let f = r.f;
+            r.k.hardware.time += SLICE;
+            r.k.trap(&f, Trap::Interrupt);
+            r.k.resume(&mut r.f);
+        }
+        if p != Init {
+            let start = Frame {
+                pc: CODE,
+                sp: STACK_TOP,
+                ..Frame::default()
+            };
+            assert_eq!(r.f, start);
+        }
+    }
+    let data = r.peek(Data, DATA, 4 * FRAME as usize);
+    assert_eq!(data[..8], [0x22; 8]);
+    assert!(data[8..].iter().all(|b| *b == 0));
+    let stack = r.peek(Data, STACK_TOP - STACK_SIZE, STACK_SIZE as usize);
+    assert!(stack.iter().all(|b| *b == 0));
+    let root = r.k.slots[1].root;
+    for guard in [STACK_TOP, STACK_TOP - STACK_SIZE - 1, DATA_END] {
+        assert_eq!(
+            paging::user_address(&r.k.hardware, root, guard, false),
+            None
+        );
+    }
+    r.on(Data);
+    assert_eq!(r.k.hardware.root, root);
+}
+
+#[test]
+fn unknown_syscalls_fail_and_registers_survive() {
+    let mut r = rig();
+    for number in [20, 21, 255, 1 << 32, u64::MAX] {
+        r.on(Ui);
+        let mut f = r.f;
+        f.x = core::array::from_fn(|i| 1000 + i as u64);
+        f.x[8] = number;
+        (f.pc, f.sp, f.tls, f.pstate) = (CODE + 8, DATA + 16, 77, 0x6000_0000);
+        r.k.trap(&f, Trap::SystemCall);
+        r.on(Ui);
+        f.x[0] = err(Error::BadSyscall) as u64;
+        assert_eq!(r.f, f);
+    }
+}
+
+#[test]
+fn interrupts_preserve_every_register() {
+    let mut r = rig();
+    r.on(Ui);
+    let mut f = r.f;
+    f.x = core::array::from_fn(|i| 0x100 + i as u64);
+    f.tls = 5;
+    r.k.hardware.time += SLICE;
+    r.k.trap(&f, Trap::Interrupt);
+    r.k.resume(&mut r.f);
+    assert_ne!(r.k.current(), Some(Ui));
+    r.on(Ui);
+    assert_eq!(r.f, f);
+}
+
+#[test]
+fn manifest_decides_every_call_and_notify() {
+    for from in Program::ALL {
+        for to in 0..7u64 {
+            let mut r = rig();
+            let target = Program::from_raw(to);
+            let calls = target.map(|t| manifest(from).may_call.contains(&t));
+            let got = r.call(from, Syscall::Call, &[to, DATA, 1, DATA, 8, 0]);
+            let expected = match calls {
+                None => Error::BadArgument,
+                Some(false) => Error::Denied,
+                Some(true) => Error::TimedOut,
+            };
+            assert_eq!(got, err(expected), "{from:?} calls {to}");
+            let got = r.call(from, Syscall::Notify, &[to, notify::CALLS_CHANGED]);
+            let expected = match target.map(|t| manifest(from).may_notify.contains(&t)) {
+                None => err(Error::BadArgument),
+                Some(false) => err(Error::Denied),
+                Some(true) => 0,
+            };
+            assert_eq!(got, expected, "{from:?} notifies {to}");
+        }
+    }
+}
+
+#[test]
+fn only_owners_reach_devices_and_absent_ones_are_unavailable() {
+    use Syscall::*;
+    let cases: &[(Syscall, &[u64], Program)] = &[
+        (DisplayMap, &[DATA], Ui),
+        (DisplayFlush, &[0, 0, 1, 1], Ui),
+        (InputRead, &[DATA, 4], Ui),
+        (BlockSize, &[], Data),
+        (BlockRead, &[0, DATA, 512], Data),
+        (BlockWrite, &[0, DATA, 512], Data),
+        (BlockFlush, &[], Data),
+        (PortRead, &[DATA, 8], Phone_),
+        (PortWrite, &[DATA, 8], Phone_),
+    ];
+    let mut r = rig();
+    for (call, args, owner) in cases {
+        for p in Program::ALL {
+            let e = if p == *owner {
+                Error::Unavailable
+            } else {
+                Error::Denied
+            };
+            assert_eq!(r.call(p, *call, args), err(e), "{p:?} {call:?}");
+        }
+    }
+    for p in Program::ALL {
+        if p != Init {
+            assert_eq!(r.call(p, Spawn, &[1]), err(Error::Denied));
+            assert_eq!(r.call(p, ReapChild, &[DATA]), err(Error::Denied));
+        }
+    }
+}
+
+#[test]
+fn every_pointer_argument_is_checked() {
+    let mut phone = Phone {
+        display: Some(Display {
+            address: RAM + 1024 * FRAME,
+            width: 16,
+            height: 16,
+            stride: 64,
+        }),
+        disk: Some(std::vec![0; 8192]),
+        input: Some(Default::default()),
+        received: Some(Default::default()),
+        ..Phone::default()
+    };
+    phone
+        .input
+        .as_mut()
+        .unwrap()
+        .push_back(InputEvent::default());
+    phone.received.as_mut().unwrap().extend([1; 600]);
+    let mut r = rig_with(phone);
+    use Syscall::*;
+    // Null, kernel RAM, device registers, just unmapped, straddling the end,
+    // guard page, end of the address space, wrapping.
+    let bad = |len: u64| {
+        [
+            0,
+            RAM,
+            0x0900_0000,
+            DATA_END,
+            DATA_END - len + 1,
+            STACK_TOP,
+            STACK_TOP - STACK_SIZE - 1,
+            paging::USER_END,
+            u64::MAX,
+            u64::MAX - len + 1,
+            1 << 63 | DATA,
+        ]
+    };
+    for at in bad(8) {
+        let p = err(Error::BadPointer);
+        assert_eq!(r.call(Ui, Log, &[at, 8]), p, "{at:#x}");
+        assert_eq!(r.call(Ui, Call, &[1, at, 8, DATA, 8, 0]), p, "{at:#x}");
+        assert_eq!(r.call(Ui, Call, &[1, DATA, 8, at, 8, 0]), p, "{at:#x}");
+        assert_eq!(r.call(Ui, Receive, &[at, 8, 0]), p, "{at:#x}");
+        assert_eq!(r.call(Ui, InputRead, &[at, 1]), p, "{at:#x}");
+        assert_eq!(r.call(Phone_, PortRead, &[at, 8]), p, "{at:#x}");
+        assert_eq!(r.call(Phone_, PortWrite, &[at, 8]), p, "{at:#x}");
+    }
+    for at in bad(512) {
+        let p = err(Error::BadPointer);
+        assert_eq!(r.call(Data, BlockRead, &[0, at, 512]), p, "{at:#x}");
+        assert_eq!(r.call(Data, BlockWrite, &[0, at, 512]), p, "{at:#x}");
+    }
+    for at in bad(24) {
+        assert_eq!(r.call(Ui, DisplayMap, &[at]), err(Error::BadPointer));
+    }
+    // Code is readable but not writable.
+    assert_eq!(r.call(Ui, Receive, &[CODE, 8, 0]), err(Error::BadPointer));
+    assert_eq!(r.call(Phone_, PortWrite, &[CODE, 8]), 8);
+    assert_eq!(
+        r.call(Ui, InputRead, &[DATA, u64::MAX]),
+        err(Error::BadPointer)
+    );
+    assert_eq!(
+        r.call(Ui, InputRead, &[DATA, 1 << 61]),
+        err(Error::BadPointer)
+    );
+    // A bad exit-record pointer must not lose the record.
+    r.kill(Ui);
+    for at in bad(16) {
+        assert_eq!(r.call(Init, ReapChild, &[at]), err(Error::BadPointer));
+    }
+    assert_eq!(r.reap(), Some((4, 1, 0x9200_0046)));
+}
+
+#[test]
+fn call_and_reply_carry_bytes_across_page_boundaries() {
+    let mut r = rig();
+    let mut rng = Random(5);
+    for len in [0, 1, 7, 4095, 4096, 4097, 8191, 8192] {
+        let message: Vec<u8> = (0..len).map(|_| rng.next() as u8).collect();
+        let (from, to) = (DATA + rng.below(4096), DATA + rng.below(4096));
+        r.poke(Ui, from, &message);
+        r.issue(Ui, Syscall::Call, &[1, from, len, from, 8192, FOREVER]);
+        assert_eq!(
+            r.call(Data, Syscall::Receive, &[to, 8192, FOREVER]),
+            len as i64
+        );
+        let (sender, token) = (r.f.x[1], r.f.x[2]);
+        assert_eq!(sender, Ui as u64);
+        assert_eq!(r.peek(Data, to, len as usize), message);
+        let reply: Vec<u8> = message.iter().map(|b| !b).collect();
+        r.poke(Data, to, &reply);
+        assert!(r.blocked(Ui));
+        assert_eq!(r.call(Data, Syscall::Reply, &[token, to, len]), 0);
+        assert_eq!(r.result(Ui), len as i64);
+        assert_eq!(r.peek(Ui, from, len as usize), reply);
+    }
+}
+
+#[test]
+fn message_size_limits() {
+    let mut r = rig();
+    let big = MAX_MESSAGE as u64 + 1;
+    let too = err(Error::TooLarge);
+    assert_eq!(r.call(Ui, Syscall::Call, &[1, DATA, big, DATA, 8, 0]), too);
+    assert_eq!(r.call(Ui, Syscall::Log, &[DATA, big]), too);
+    // Larger than the receiver's buffer: the caller fails, the receiver waits on.
+    r.issue(Data, Syscall::Receive, &[DATA, 4, FOREVER]);
+    assert_eq!(
+        r.call(Ui, Syscall::Call, &[1, DATA, 5, DATA, 8, FOREVER]),
+        too
+    );
+    assert!(r.blocked(Data));
+    r.issue(Ui, Syscall::Call, &[1, DATA, 4, DATA, 8, FOREVER]);
+    assert_eq!(r.result(Data), 4);
+    let token = r.f.x[2];
+    // An impossible reply does not use up the token.
+    assert_eq!(r.call(Data, Syscall::Reply, &[token, DATA, big]), too);
+    assert_eq!(
+        r.call(Data, Syscall::Reply, &[token, 0, 1]),
+        err(Error::BadPointer)
+    );
+    assert!(r.blocked(Ui));
+    // A reply larger than the caller's buffer ends the call for both.
+    assert_eq!(r.call(Data, Syscall::Reply, &[token, DATA, 9]), too);
+    assert_eq!(r.result(Ui), too);
+    assert_eq!(
+        r.call(Data, Syscall::Reply, &[token, DATA, 1]),
+        err(Error::BadArgument)
+    );
+    // Same check when the oversized caller was queued first.
+    r.issue(Ui, Syscall::Call, &[1, DATA, 5, DATA, 8, FOREVER]);
+    r.issue(Location, Syscall::Call, &[1, DATA, 3, DATA, 8, FOREVER]);
+    assert_eq!(r.call(Data, Syscall::Receive, &[DATA, 4, FOREVER]), 3);
+    assert_eq!(r.f.x[1], Location as u64);
+    assert_eq!(r.result(Ui), too);
+}
+
+#[test]
+fn callers_are_served_in_order() {
+    let mut r = rig();
+    for order in [
+        [Phone_, Location, Ui],
+        [Ui, Phone_, Location],
+        [Location, Ui, Phone_],
+    ] {
+        for p in order {
+            r.issue(p, Syscall::Call, &[1, DATA, 1, DATA, 8, FOREVER]);
+        }
+        for p in order {
+            r.call(Data, Syscall::Receive, &[DATA, 8, FOREVER]);
+            assert_eq!(r.f.x[1], p as u64);
+            let token = r.f.x[2];
+            assert_eq!(r.call(Data, Syscall::Reply, &[token, DATA, 0]), 0);
+            assert_eq!(r.result(p), 0);
+        }
+    }
+}
+
+#[test]
+fn tokens_work_once_for_their_holder_only() {
+    let mut r = rig();
+    let token = r.rendezvous(1);
+    let bad = err(Error::BadArgument);
+    for wrong in [0, token.wrapping_add(1), token.wrapping_sub(1), u64::MAX] {
+        assert_eq!(r.call(Phone_, Syscall::Reply, &[wrong, DATA, 0]), bad);
+    }
+    // Another process cannot answer with a stolen token.
+    assert_eq!(r.call(Data, Syscall::Reply, &[token, DATA, 0]), bad);
+    assert_eq!(r.call(Phone_, Syscall::Reply, &[token, DATA, 0]), 0);
+    assert_eq!(r.call(Phone_, Syscall::Reply, &[token, DATA, 0]), bad);
+    let second = r.rendezvous(1);
+    assert_ne!(second, token);
+    // A restarted receiver cannot use its predecessor's token.
+    r.kill(Phone_);
+    assert_eq!(r.result(Ui), err(Error::PeerGone));
+    assert_eq!(r.reap().unwrap().0, 2);
+    assert_eq!(r.call(Init, Syscall::Spawn, &[2]), 0);
+    r.issue(Ui, Syscall::Call, &[2, DATA, 1, DATA, 8, FOREVER]);
+    assert_eq!(r.call(Phone_, Syscall::Reply, &[second, DATA, 0]), bad);
+    assert!(r.blocked(Ui));
+}
+
+#[test]
+fn receiver_death_releases_queued_and_waiting_callers() {
+    let mut r = rig();
+    let _token = r.rendezvous(1);
+    r.issue(Location, Syscall::Call, &[2, DATA, 1, DATA, 8, FOREVER]);
+    r.kill(Phone_);
+    for p in [Ui, Location] {
+        let gone = err(Error::PeerGone);
+        assert_eq!(r.result(p), gone);
+        // And at once while it stays dead.
+        assert_eq!(
+            r.call(p, Syscall::Call, &[2, DATA, 1, DATA, 8, FOREVER]),
+            gone
+        );
+    }
+    assert_eq!(
+        r.call(Data, Syscall::Notify, &[2, notify::CONTACTS_CHANGED]),
+        err(Error::PeerGone)
+    );
+}
+
+#[test]
+fn dead_caller_leaves_nothing_behind() {
+    let mut r = rig();
+    r.issue(
+        Location,
+        Syscall::Call,
+        &[2, DATA, 1, DATA, 8, 1_000_000_000],
+    );
+    // Queued, then timed out: the receiver must not see it.
+    r.k.hardware.time += 1_000_000_000;
+    assert_eq!(r.result(Location), err(Error::TimedOut));
+    assert_eq!(
+        r.call(Phone_, Syscall::Receive, &[DATA, 8, 0]),
+        err(Error::TimedOut)
+    );
+}
+
+#[test]
+fn timeouts_fire_at_the_deadline_and_not_before() {
+    let mut r = rig();
+    for p in [Data, Phone_, Location, Init] {
+        r.issue(p, Syscall::Receive, &[DATA, 8, FOREVER]);
+    }
+    r.on(Ui);
+    let start = r.k.hardware.time;
+    r.issue(Ui, Syscall::Receive, &[DATA, 8, 50_000_000]);
+    let deadline = start + 50_000_000;
+    // Nothing runs until then: the CPU may sleep.
+    assert_eq!(
+        r.k.resume(&mut r.f),
+        Next::Idle {
+            until: Some(deadline)
+        }
+    );
+    r.k.hardware.time = deadline - 1;
+    assert!(matches!(r.k.resume(&mut r.f), Next::Idle { .. }));
+    r.k.hardware.time = deadline;
+    assert_eq!(r.k.resume(&mut r.f), Next::Run { until: None });
+    assert_eq!(r.f.x[0] as i64, err(Error::TimedOut));
+    // A call past its deadline makes its token useless.
+    r.issue(Ui, Syscall::Call, &[2, DATA, 1, DATA, 8, 1000]);
+    r.k.resume(&mut r.f);
+    let token = r.f.x[2];
+    assert_eq!(r.k.current(), Some(Phone_));
+    r.k.hardware.time += 1000;
+    assert_eq!(r.result(Ui), err(Error::TimedOut));
+    assert_eq!(
+        r.call(Phone_, Syscall::Reply, &[token, DATA, 1]),
+        err(Error::BadArgument)
+    );
+    // Near-infinite timeouts must not wrap round to the past.
+    r.issue(Ui, Syscall::Receive, &[DATA, 8, FOREVER - 1]);
+    assert!(r.blocked(Ui));
+}
+
+#[test]
+fn notifications_coalesce_and_come_first() {
+    let mut r = rig();
+    for bit in 0..64 {
+        let want = if bit < 16 { err(Error::Denied) } else { 0 };
+        assert_eq!(
+            r.call(Data, Syscall::Notify, &[4, 1 << bit]),
+            want,
+            "bit {bit}"
+        );
+    }
+    assert_eq!(r.call(Ui, Syscall::Receive, &[DATA, 8, 0]), 0);
+    assert_eq!((r.f.x[1], r.f.x[2]), (KERNEL_SENDER, !0xffff));
+    assert_eq!(
+        r.call(Ui, Syscall::Receive, &[DATA, 8, 0]),
+        err(Error::TimedOut)
+    );
+    // Location hears from Data and is called by Ui: the notification wins.
+    r.issue(Ui, Syscall::Call, &[3, DATA, 2, DATA, 8, FOREVER]);
+    assert_eq!(r.call(Data, Syscall::Notify, &[3, 1 << 20]), 0);
+    assert_eq!(r.call(Data, Syscall::Notify, &[3, 1 << 21]), 0);
+    assert_eq!(r.call(Location, Syscall::Receive, &[0, 0, FOREVER]), 0);
+    assert_eq!((r.f.x[1], r.f.x[2]), (KERNEL_SENDER, 3 << 20));
+    assert_eq!(r.call(Location, Syscall::Receive, &[DATA, 8, FOREVER]), 2);
+    assert_eq!(r.f.x[1], Ui as u64);
+    // Wakes a blocked receiver.
+    r.issue(Phone_, Syscall::Receive, &[DATA, 8, FOREVER]);
+    assert!(r.blocked(Phone_));
+    assert_eq!(r.call(Data, Syscall::Notify, &[2, 1 << 16]), 0);
+    assert_eq!(r.result(Phone_), 0);
+    assert_eq!(r.f.x[2], 1 << 16);
+}
+
+#[test]
+fn exits_are_reported_once_each() {
+    let mut r = rig();
+    assert_eq!(r.reap(), None);
+    r.issue(Init, Syscall::Receive, &[DATA, 8, FOREVER]);
+    r.issue(Location, Syscall::Exit, &[-7i64 as u64]);
+    assert_eq!(r.result(Init), 0);
+    assert_eq!((r.f.x[1], r.f.x[2]), (KERNEL_SENDER, notify::CHILD_EXITED));
+    // Unreaped children keep their slot, so no record is lost.
+    assert_eq!(r.call(Init, Syscall::Spawn, &[3]), err(Error::Busy));
+    r.kill(Ui);
+    let mut got = [r.reap().unwrap(), r.reap().unwrap()];
+    got.sort();
+    assert_eq!(got, [(3, 0, -7), (4, 1, 0x9200_0046)]);
+    assert_eq!(r.reap(), None);
+    assert_eq!(r.call(Init, Syscall::Spawn, &[3]), 0);
+    assert_eq!(r.call(Init, Syscall::Spawn, &[3]), err(Error::Busy));
+    assert_eq!(r.call(Init, Syscall::Spawn, &[0]), err(Error::Busy));
+    assert_eq!(r.call(Init, Syscall::Spawn, &[5]), err(Error::BadArgument));
+}
+
+#[test]
+fn restarts_return_every_frame() {
+    let phone = Phone {
+        display: Some(Display {
+            address: RAM + 1500 * FRAME,
+            width: 480,
+            height: 800,
+            stride: 1920,
+        }),
+        ..Phone::default()
+    };
+    let mut r = rig_with(phone);
+    // The framebuffer lies outside what the allocator may hand out.
+    r.k.frames.reserve(RAM + 1500 * FRAME, RAM + 1875 * FRAME);
+    let before = r.k.free_frames();
+    for i in 0..200 {
+        for p in [Data, Phone_, Location, Ui] {
+            if p == Ui {
+                assert_eq!(r.call(Ui, Syscall::DisplayMap, &[DATA]), 0);
+            }
+            r.kill(p);
+            assert!(r.reap().is_some());
+            assert_eq!(r.call(Init, Syscall::Spawn, &[p as u64]), 0);
+        }
+        assert_eq!(r.k.free_frames(), before, "round {i}");
+    }
+}
+
+#[test]
+fn spawn_without_memory_fails_cleanly() {
+    let mut r = rig();
+    r.kill(Ui);
+    r.reap();
+    let mut held = Vec::new();
+    while let Some(f) = r.k.frames.alloc() {
+        held.push(f);
+    }
+    for free in 0..80 {
+        let n = r.call(Init, Syscall::Spawn, &[4]);
+        if n == 0 {
+            assert!(free >= 70);
+            return;
+        }
+        assert_eq!(n, err(Error::NoMemory));
+        assert_eq!(r.k.free_frames(), free);
+        r.k.frames.free(held.pop().unwrap());
+    }
+    panic!("never fitted");
+}
+
+#[test]
+fn init_comes_back_after_a_pause() {
+    let mut r = rig();
+    r.kill(Ui);
+    r.kill(Init);
+    r.k.resume(&mut r.f);
+    let died = r.k.hardware.time;
+    r.k.hardware.time = died + INIT_RESTART - 1;
+    r.k.resume(&mut r.f);
+    assert!(r.k.slots[0].state == State::Free);
+    r.k.hardware.time = died + INIT_RESTART;
+    // It learns about the child that ended before, and the rest still run.
+    assert_eq!(r.call(Init, Syscall::Receive, &[DATA, 8, 0]), 0);
+    assert_eq!(r.f.x[2], notify::CHILD_EXITED);
+    assert_eq!(r.reap().unwrap().0, 4);
+    assert_eq!(r.call(Init, Syscall::Spawn, &[1]), err(Error::Busy));
+}
+
+#[test]
+fn round_robin_shares_the_cpu_and_stops_ticking_when_alone() {
+    let mut r = rig();
+    let mut turns = [0; PROGRAMS];
+    r.k.resume(&mut r.f);
+    for _ in 0..500 {
+        let p = r.k.current().unwrap();
+        turns[p as usize] += 1;
+        // Mid-slice interrupts do not end a turn.
+        let f = r.f;
+        r.k.hardware.time += SLICE / 2;
+        r.k.trap(&f, Trap::Interrupt);
+        let next = r.k.resume(&mut r.f);
+        assert_eq!(r.k.current(), Some(p));
+        let end = r.k.hardware.time + SLICE / 2;
+        assert_eq!(next, Next::Run { until: Some(end) });
+        r.k.hardware.time = end;
+        let f = r.f;
+        r.k.trap(&f, Trap::Interrupt);
+        r.k.resume(&mut r.f);
+        assert_ne!(r.k.current(), Some(p));
+    }
+    assert_eq!(turns, [100; PROGRAMS]);
+    for p in [Data, Phone_, Location, Init] {
+        r.issue(p, Syscall::Receive, &[DATA, 8, FOREVER]);
+    }
+    assert_eq!(r.k.resume(&mut r.f), Next::Run { until: None });
+    assert_eq!(r.k.current(), Some(Ui));
+}
+
+#[test]
+fn clocks_and_log() {
+    let mut r = rig();
+    r.on(Ui);
+    let now = r.k.hardware.time;
+    assert_eq!(r.call(Ui, Syscall::Monotonic, &[]) as u64, now);
+    assert_eq!(r.call(Ui, Syscall::WallClock, &[]), 1_800_000_000);
+    r.poke(Ui, DATA, b"hi");
+    assert_eq!(r.call(Ui, Syscall::Log, &[DATA, 2]), 0);
+    assert_eq!(r.k.hardware.log, b"hi");
+}
+
+#[test]
+fn disk_transfers_block_only_the_caller() {
+    let mut r = rig_with(Phone {
+        disk: Some((0..100 * 512).map(|i| (i / 512) as u8).collect()),
+        ..Phone::default()
+    });
+    assert_eq!(r.call(Data, Syscall::BlockSize, &[]), 100);
+    let bad = err(Error::BadArgument);
+    for (sector, len, want) in [
+        (0, 0, bad),
+        (0, 511, bad),
+        (100, 512, bad),
+        (99, 1024, bad),
+        (u64::MAX, 512, bad),
+        (u64::MAX / 512, 512, bad),
+        (0, MAX_TRANSFER + 512, err(Error::TooLarge)),
+    ] {
+        for call in [Syscall::BlockRead, Syscall::BlockWrite] {
+            assert_eq!(
+                r.call(Data, call, &[sector, DATA, len]),
+                want,
+                "{sector} {len}"
+            );
+        }
+    }
+    assert!(r.k.devices.started.is_empty());
+    let buffer = DATA + 100;
+    r.issue(Data, Syscall::BlockRead, &[98, buffer, 1024]);
+    assert!(r.blocked(Data));
+    r.k.devices.complete(Device::Block, Ok(()));
+    assert_eq!(r.result(Data), 0);
+    let got = r.peek(Data, buffer, 1024);
+    assert!(got[..512].iter().all(|b| *b == 98) && got[512..].iter().all(|b| *b == 99));
+
+    r.poke(Data, buffer, &[0xee; 9 * 512]);
+    r.issue(Data, Syscall::BlockWrite, &[3, buffer, 9 * 512]);
+    r.k.devices.complete(Device::Block, Ok(()));
+    assert_eq!(r.result(Data), 0);
+    let disk = r.k.devices.disk.as_ref().unwrap();
+    assert!(disk[3 * 512..12 * 512].iter().all(|b| *b == 0xee));
+    assert_eq!((disk[3 * 512 - 1], disk[12 * 512]), (2, 12));
+
+    r.issue(Data, Syscall::BlockFlush, &[]);
+    r.k.devices.complete(Device::Block, Err(Error::Io));
+    assert_eq!(r.result(Data), err(Error::Io));
+}
+
+#[test]
+fn stuck_device_is_given_up() {
+    let mut r = rig_with(Phone {
+        disk: Some(std::vec![0; 512]),
+        ..Phone::default()
+    });
+    r.issue(Data, Syscall::BlockFlush, &[]);
+    assert!(r.blocked(Data));
+    r.k.hardware.time += OPERATION_TIMEOUT;
+    assert_eq!(r.result(Data), err(Error::Io));
+    assert_eq!(r.k.devices.abandoned, [Device::Block]);
+    assert_eq!(
+        r.call(Data, Syscall::BlockFlush, &[]),
+        err(Error::Unavailable)
+    );
+}
+
+#[test]
+fn framebuffer_is_shared_and_cleared_between_owners() {
+    let screen = RAM + 1500 * FRAME;
+    let mut r = rig_with(Phone {
+        display: Some(Display {
+            address: screen,
+            width: 480,
+            height: 800,
+            stride: 1920,
+        }),
+        ..Phone::default()
+    });
+    for _ in 0..2 {
+        for _ in 0..2 {
+            assert_eq!(r.call(Ui, Syscall::DisplayMap, &[DATA]), 0);
+        }
+        let info = r.peek(Ui, DATA, 24);
+        assert_eq!(info[..8], DISPLAY_ADDRESS.to_le_bytes());
+        assert_eq!(info[8..12], 480u32.to_le_bytes());
+        assert_eq!(info[12..16], 800u32.to_le_bytes());
+        assert_eq!(info[16..20], 1920u32.to_le_bytes());
+        let last = DISPLAY_ADDRESS + 1920 * 800 - 1;
+        assert_eq!(r.peek(Ui, last, 1), [0]);
+        r.poke(Ui, last, &[0x5a]);
+        // Mapping again keeps the picture.
+        assert_eq!(r.call(Ui, Syscall::DisplayMap, &[DATA]), 0);
+        let mut b = [0];
+        r.k.hardware.read(screen + 1920 * 800 - 1, &mut b);
+        assert_eq!(b, [0x5a]);
+        let root = r.k.slots[4].root;
+        assert_eq!(
+            paging::user_address(&r.k.hardware, root, last + 1, false),
+            None
+        );
+        r.kill(Ui);
+        r.reap();
+        assert_eq!(r.call(Init, Syscall::Spawn, &[4]), 0);
+    }
+    for (x, y, w, h, ok) in [
+        (0, 0, 480, 800, true),
+        (479, 799, 1, 1, true),
+        (0, 0, 0, 1, false),
+        (0, 0, 1, 0, false),
+        (480, 0, 1, 1, false),
+        (1, 0, 480, 1, false),
+        (0, 1, 1, 800, false),
+        (u64::MAX, 0, 2, 1, false),
+        (1 << 32, 0, 1, 1, false),
+    ] {
+        r.issue(Ui, Syscall::DisplayFlush, &[x, y, w, h]);
+        if ok {
+            assert!(r.blocked(Ui));
+            r.k.devices.complete(Device::Display, Ok(()));
+        }
+        let want = if ok { 0 } else { err(Error::BadArgument) };
+        assert_eq!(r.result(Ui), want, "{x} {y} {w} {h}");
+    }
+}
+
+#[test]
+fn input_and_port_never_block() {
+    let events: Vec<InputEvent> = (0..5)
+        .map(|i| InputEvent {
+            kind: 1,
+            code: i,
+            value: -1,
+        })
+        .collect();
+    let mut r = rig_with(Phone {
+        input: Some(events.into()),
+        received: Some((0..700).map(|i| i as u8).collect()),
+        ..Phone::default()
+    });
+    assert_eq!(r.call(Ui, Syscall::InputRead, &[DATA, 3]), 3);
+    assert_eq!(r.peek(Ui, DATA + 16, 8), [1, 0, 2, 0, 255, 255, 255, 255]);
+    assert_eq!(r.call(Ui, Syscall::InputRead, &[DATA, 100]), 2);
+    assert_eq!(r.call(Ui, Syscall::InputRead, &[DATA, 100]), 0);
+    assert_eq!(r.call(Phone_, Syscall::PortRead, &[DATA + 4000, 600]), 600);
+    let want: Vec<u8> = (0..600).map(|i| i as u8).collect();
+    assert_eq!(r.peek(Phone_, DATA + 4000, 600), want);
+    assert_eq!(r.call(Phone_, Syscall::PortRead, &[DATA, 600]), 100);
+    assert_eq!(r.call(Phone_, Syscall::PortRead, &[DATA, 600]), 0);
+    r.poke(Phone_, DATA, &want);
+    assert_eq!(r.call(Phone_, Syscall::PortWrite, &[DATA, 600]), 600);
+    assert_eq!(r.call(Phone_, Syscall::PortWrite, &[DATA, 600]), 400);
+    assert_eq!(r.call(Phone_, Syscall::PortWrite, &[DATA, 600]), 0);
+    assert_eq!(r.k.devices.sent[..600], want);
+}
+
+#[test]
+fn device_events_notify_their_owner_only() {
+    let all = [
+        (
+            Events {
+                input: true,
+                ..Events::default()
+            },
+            Ui,
+            notify::INPUT,
+        ),
+        (
+            Events {
+                port_readable: true,
+                ..Events::default()
+            },
+            Phone_,
+            notify::PORT_READABLE,
+        ),
+        (
+            Events {
+                port_writable: true,
+                ..Events::default()
+            },
+            Phone_,
+            notify::PORT_WRITABLE,
+        ),
+        (
+            Events {
+                port_changed: true,
+                ..Events::default()
+            },
+            Phone_,
+            notify::PORT_CHANGED,
+        ),
+    ];
+    let mut r = rig();
+    for (event, owner, bit) in all {
+        r.k.devices.events = event;
+        for p in Program::ALL {
+            let got = r.call(p, Syscall::Receive, &[DATA, 8, 0]);
+            if p == owner {
+                assert_eq!((got, r.f.x[2]), (0, bit));
+            } else {
+                assert_eq!(got, err(Error::TimedOut), "{p:?}");
+            }
+        }
+    }
+    // A fresh instance is told to look at devices that are already up.
+    let mut r = rig_with(Phone {
+        input: Some(Default::default()),
+        received: Some(Default::default()),
+        ..Phone::default()
+    });
+    assert_eq!(r.call(Ui, Syscall::Receive, &[DATA, 8, 0]), 0);
+    assert_eq!(r.f.x[2], notify::INPUT);
+    assert_eq!(r.call(Phone_, Syscall::Receive, &[DATA, 8, 0]), 0);
+    assert_eq!(r.f.x[2], notify::PORT_CHANGED);
+}
+
+/// Random calls with hostile arguments: no panic, no escaped frame.
+#[test]
+fn random_system_calls_never_break_the_kernel() {
+    let mut rng = Random(99);
+    let mut r = rig_with(Phone {
+        disk: Some(std::vec![0; 64 * 512]),
+        input: Some(Default::default()),
+        received: Some(Default::default()),
+        ..Phone::default()
+    });
+    let picks = [
+        0,
+        1,
+        2,
+        4,
+        8,
+        512,
+        8192,
+        8193,
+        CODE,
+        DATA,
+        DATA_END - 8,
+        RAM,
+        STACK_TOP - 64,
+    ];
+    let mut idle = 0;
+    for _ in 0..200_000 {
+        if let Some(d) = [Device::Block, Device::Display]
+            .into_iter()
+            .find(|d| r.k.devices.in_flight[*d as usize].is_some())
+            && rng.below(2) == 0
+        {
+            r.k.devices.complete(d, Ok(()));
+        }
+        if matches!(r.k.resume(&mut r.f), Next::Idle { .. }) {
+            idle += 1;
+            r.k.hardware.time += 1 + rng.below(1 << 31);
+            continue;
+        }
+        let mut f = r.f;
+        for x in &mut f.x[..6] {
+            *x = match rng.below(8) {
+                0 => rng.next(),
+                1 => FOREVER,
+                _ => picks[rng.below(picks.len() as u64) as usize],
+            };
+        }
+        f.x[8] = 1 + rng.below(20);
+        if r.k.current() == Some(Init) && rng.below(2) == 0 {
+            f.x[0] = rng.below(5);
+            f.x[8] = Syscall::Spawn as u64;
+        }
+        let trap = match rng.below(50) {
+            0 => Trap::Fault {
+                syndrome: 0,
+                address: 0,
+            },
+            1..10 => Trap::Interrupt,
+            _ => Trap::SystemCall,
+        };
+        r.k.trap(&f, trap);
+    }
+    assert!(idle > 0);
+}

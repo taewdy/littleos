@@ -9,6 +9,7 @@ pub mod elf;
 pub mod fdt;
 pub mod frames;
 pub mod hardware;
+pub mod kernel;
 pub mod paging;
 pub mod uart;
 
