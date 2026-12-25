@@ -48,11 +48,20 @@ impl Disk for Block {
 fn main() -> ! {
     let mut service = Service::new(Block::find);
     let mut buffer = vec![0; rt::MAX_MESSAGE];
+    let mut idle = true;
     loop {
-        // Nobody notifies this service.
-        let Ok(Event::Call { from, token, body }) = rt::receive(&mut buffer, FOREVER) else {
+        // Nobody notifies this service. After a request it looks for another, and
+        // finishes its work on the disk if there is none. That is before it sleeps,
+        // so it never has to wake for it.
+        let timeout = if idle { FOREVER } else { 0 };
+        let Ok(Event::Call { from, token, body }) = rt::receive(&mut buffer, timeout) else {
+            if !idle {
+                service.idle();
+                idle = true;
+            }
             continue;
         };
+        idle = false;
         let (reply, notices) = service.answer(from, body);
         // The caller may have given up, and a program that is restarting reads
         // everything anew, so neither failure matters here.

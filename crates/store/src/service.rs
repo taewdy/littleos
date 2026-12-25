@@ -36,6 +36,14 @@ impl<D: Disk, F: FnMut() -> Option<D>> Service<D, F> {
         }
     }
 
+    /// Call this when no request is waiting, before waiting for the next. It
+    /// does nothing if nothing has changed.
+    pub fn idle(&mut self) {
+        if let Some(store) = &mut self.store {
+            store.idle();
+        }
+    }
+
     /// Tries again on each request while there is no disk or it cannot be read.
     fn store(&mut self) -> Result<&mut Store<D>, Fault> {
         if self.store.is_none() && !self.refused {

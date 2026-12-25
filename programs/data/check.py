@@ -144,6 +144,38 @@ def check_damage(image, disk):
     print(f"PASS damaged change: recovered, all {expected} messages kept")
 
 
+def check_last(image, disk):
+    """The newest change of all, on a disk that filled up and fell quiet."""
+    disk.write_bytes(bytes(513 * 512))
+    with boot(image, "data-last", disk) as machine:
+        wait(machine, rb"full \d+ slowest \d+ us", 300)
+        # Not a limit for the service, which needs no more than a write.
+        time.sleep(1)
+    content = disk.read_bytes()
+    regions = {1: 0, 257: 0}
+    frames = []
+    for sector in range(1, 513):
+        frame = content[sector * 512 :][:512]
+        if frame[:8] == b"\xffREGION1":
+            regions[sector] = int.from_bytes(frame[8:16], "little")
+        elif frame[:5] == b"\xffLJ1\x02":
+            size = int.from_bytes(frame[20:24], "little")
+            order = [int.from_bytes(frame[a:b], "little") for a, b in ((8, 16), (16, 20))]
+            frames.append((*order, size, sector))
+    frames.sort()
+    (*last, size, sector), (*end, nothing, _) = frames[-2:]
+    assert last[0] == end[0] == max(regions.values()) and last[1] + 1 == end[1], frames[-3:]
+    assert size > 0 and nothing == 0, "the end is not marked"
+    bad = bytearray(content)
+    bad[sector * 512 + 30] ^= 1
+    for name, start, noticed in [("sound", content, False), ("damaged", bad, True)]:
+        disk.write_bytes(start)
+        with boot(image, "data-last", disk) as machine:
+            wait(machine, rb"check recovered" if noticed else rb"check read \d+", 60)
+        assert noticed == (b"check recovered" in machine.serial()), name
+    print("PASS newest change: marked, and damage to it is noticed")
+
+
 def check_full(image, disk):
     disk.write_bytes(bytes(16 << 20))
     with boot(image, "data-full", disk) as machine:
@@ -167,6 +199,7 @@ def main():
         check_unusable(image, disk)
         check_kills(image, disk, options.rounds)
         check_damage(image, disk)
+        check_last(image, disk)
         if options.full:
             check_full(image, disk)
 

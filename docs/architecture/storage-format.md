@@ -40,7 +40,7 @@ R is `(sectors - 1) / 2`, from 256 to 16,384 (8 MiB). Its value at format time i
 | 16 | 4 | Sequence: 0 for the first frame in the region, then one more each time |
 | 20 | 4 | Body length, at most 65,508 |
 | 24 | 4 | CRC-32 of bytes 0 to 23 and the body |
-| 28 | | Body: one or more records |
+| 28 | | Body: one or more records, or none in a marker |
 
 CRC-32 is the IEEE 802.3 one (check value `CBF43926`). It detects accidents, not tampering. Text is UTF-8, which never contains `FF`, so a stored message cannot imitate a header.
 
@@ -83,8 +83,8 @@ These bytes are separate from the message codec in `proto`, so either can change
 1. Another version in the disk header: refuse as unsupported.
 2. No valid disk header or no valid region header: format if the disk is blank. Otherwise recover if the disk is ours, and refuse it as corrupt if not. It is ours if the disk header is valid, or if a region header is valid and the disk header either has version 1 or is all zero. Blank means that every byte is zero or is what formatting would have put there, which also completes an interrupted format.
 3. Replay the snapshot frames counted in the region header. They were durable before it was written, so a bad one means damage: recover.
-4. Replay change frames until one is not valid with the next sequence number. That is the end: an interrupted write leaves exactly this.
-5. If a later change frame of this generation is intact, the bad one was not the last, so acknowledged data was damaged: recover. Damage to the very last frame looks the same as an interrupted write, and that one change is dropped.
+4. Flush first, so that everything read is durable even if only the service was restarted. Then replay change frames until one is not valid with the next sequence number. That is the end: an interrupted write leaves exactly this.
+5. If a later change frame of this generation is intact, the bad one was not the last, so acknowledged data was damaged: recover. A marker counts as a later change. Damage to the last change before its marker is durable looks the same as an interrupted write, and that one change is dropped without notice.
 6. A frame with a correct checksum but unknown or oversized content is not damage but something newer: refuse.
 
 Read errors are reported as errors, never as damage. Opening an undamaged disk writes nothing.
@@ -112,7 +112,9 @@ What one damaged sector costs:
 | Region header in use | Nothing is lost, but recovery runs |
 | Snapshot frame | The items in it, up to 32 KiB. Next ID, settings and sharing are in the first one |
 | Change frame | That change |
-| Last change frame | That change, without notice, as after an interrupted write |
+| Last change frame, marked | That change, and recovery runs |
+| Last change frame, not marked yet | That change, without notice, as after an interrupted write |
+| Marker | Nothing |
 | Padding, spare region | Nothing |
 
 The recovery is tested by `crates/store/tests/damage.rs`, which has its own reader for this format.
@@ -121,7 +123,17 @@ The recovery is tested by `crates/store/tests/damage.rs`, which has its own read
 
 **Change.** Make sure the spare header is zero, write the frame after the last one, flush. A sector holding acknowledged data is not written again while its region is in use, so a torn write cannot harm it. The cost is at least one sector per change.
 
-**Sharing changes** are written twice, as two frames with the same body, each flushed before the next step. A damaged last frame is taken for an interrupted write, and without the copy that could undo the end of sharing. Replaying both has the effect of one. If only the first can be written the change counts as made, and the copy is written as soon as the disk allows, unless another change has followed.
+**Marker.** When no request is waiting, the service writes a change frame without records after the last change and flushes it. It has the next sequence number, and the next change overwrites it. It says that the change before it was durable, because that was flushed first. A power cut can only leave the marker whole, torn, missing or replaced by the next change, and none of these looks like damage. If the marker is lost or damaged, no data is lost, only the ability to notice damage to that change. A region always keeps one sector free for it.
+
+The marker is written after the reply and before the service sleeps, so it adds no wakeup. A request that arrives in that moment waits for one write and one flush. In a series of changes without a pause there are no markers, since each change protects the one before.
+
+Damage to the newest change goes unnoticed only in these cases:
+
+- The power was cut, or the service stopped, between the reply and the marker's flush, and that change was then damaged before the next start had marked it.
+- The next change was interrupted while it overwrote the marker, with the same consequence.
+- One fault damages both the change and the marker in the next sector.
+
+**Sharing changes** are written twice, as two frames with the same body, each flushed before the next step. A change that is damaged before it has a marker is taken for an interrupted write, and without the copy that could undo the end of sharing. A sharing change gets no marker, since losing either copy loses nothing. Replaying both has the effect of one. If only the first can be written the change counts as made, and the copy is written as soon as the disk allows, unless another change has followed.
 
 **Compaction**, when a change does not fit:
 

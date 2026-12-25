@@ -274,6 +274,8 @@ pub struct Journal<D: Disk> {
     spare_rival: bool,
     /// A failed change may be readable at `next`.
     tail_marked: bool,
+    /// Nothing on the disk says yet that the last change is durable.
+    unmarked: bool,
     /// The second copy of the last frame, if it could not be written.
     owed: Option<Vec<u8>>,
     /// Recovered from damage, but the disk does not have the result yet.
@@ -332,11 +334,16 @@ impl<D: Disk> Journal<D> {
             spare_marked: headers[1 - active].iter().any(|b| *b != 0),
             spare_rival: false,
             tail_marked: false,
+            unmarked: false,
             owed: None,
             unsaved: false,
             bad_disk_header: !known,
         };
         journal.next = journal.start(journal.active) + 1;
+        // If only this service was restarted, what is read may not be durable yet.
+        // A power cut could then remove it from under later changes, which would
+        // look like damage.
+        journal.disk.flush()?;
         let read = current.is_some() && journal.load(frames, state)?;
         if known && read {
             let spare = found[1 - active];
@@ -355,6 +362,7 @@ impl<D: Disk> Journal<D> {
         let end = self.end();
         let generation = self.generation;
         let mut window = Window::new();
+        let mut marked = false;
         loop {
             let snapshot = self.sequence < frames;
             let kind = if snapshot { SNAPSHOT } else { CHANGE };
@@ -369,9 +377,16 @@ impl<D: Disk> Journal<D> {
                 break;
             };
             state.load(&frame.body, self.limits)?;
+            marked = frame.body.is_empty();
             self.next += frame.sectors();
             self.sequence += 1;
         }
+        // The next change takes the place of a marker.
+        if marked {
+            self.next -= frame_sectors(0);
+            self.sequence -= 1;
+        }
+        self.unmarked = !marked && self.sequence > frames;
         // An interrupted write is always the last. If a later change is intact,
         // an acknowledged one before it was damaged.
         for at in self.next..end {
@@ -496,6 +511,7 @@ impl<D: Disk> Journal<D> {
             spare_marked: false,
             spare_rival: false,
             tail_marked: false,
+            unmarked: false,
             owed: None,
             unsaved: false,
             bad_disk_header: false,
@@ -521,7 +537,8 @@ impl<D: Disk> Journal<D> {
             return Err(Fault::Full);
         }
         self.save_recovery(state)?;
-        let sectors = frame_sectors(body.len()) * (1 + twice as u64);
+        // The last one is for the marker.
+        let sectors = frame_sectors(body.len()) * (1 + twice as u64) + frame_sectors(0);
         if self.next + sectors > self.end() {
             self.compact(state)?;
             if self.next + sectors > self.end() {
@@ -537,6 +554,7 @@ impl<D: Disk> Journal<D> {
         }
         // Whatever follows a frame protects it as a second copy does.
         self.owed = None;
+        self.unmarked = !twice;
         // Flushed on its own, so that an interrupted write is still the last one.
         // The change is durable already, so a failure here is not the client's.
         if twice && self.write_change(body).is_err() {
@@ -563,6 +581,8 @@ impl<D: Disk> Journal<D> {
         if self.tail_marked {
             let erased = self.disk.write(self.next, &[0; SECTOR]);
             self.tail_marked = erased.and_then(|()| self.disk.flush()).is_err();
+            // The marker was there.
+            self.unmarked = self.owed.is_none() && self.sequence > 0;
         }
         if !self.tail_marked
             && let Some(body) = self.owed.take()
@@ -570,6 +590,22 @@ impl<D: Disk> Journal<D> {
         {
             self.owed = Some(body);
         }
+    }
+
+    /// Marks the last change as durable by an empty change after it, which the
+    /// next change overwrites. If the last change is damaged later, the marker
+    /// shows that this was not an interrupted write. A marker that is missing or
+    /// damaged itself only means that this would go unnoticed.
+    pub fn mark(&mut self) {
+        self.settle();
+        let waiting = self.unmarked && !self.tail_marked && self.owed.is_none() && !self.unsaved;
+        if !waiting || self.next >= self.end() {
+            return;
+        }
+        // Everything before it is flushed, so nothing it claims can be untrue.
+        let header = frame_header(CHANGE, self.generation, self.sequence, &[]);
+        let written = write_frame(&mut self.disk, self.next, &header, &[]);
+        self.unmarked = written.and_then(|()| self.disk.flush()).is_err();
     }
 
     fn clear_spare(&mut self) -> Result<(), DiskError> {
@@ -625,6 +661,7 @@ impl<D: Disk> Journal<D> {
         self.sequence = frames;
         self.next = at;
         self.tail_marked = false;
+        self.unmarked = false;
         self.owed = None;
         Ok(())
     }
@@ -685,7 +722,7 @@ mod tests {
             let largest = lists.max(HEADER + 5 + MAX_FIXED).max(HEADER + MAX_ITEM);
             assert!(largest <= MAX_FRAME);
             let twice = 2 * frame_sectors(MAX_FIXED + MAX_ITEM);
-            let sectors = frame_sectors(largest - HEADER).max(twice);
+            let sectors = frame_sectors(largest - HEADER).max(twice) + frame_sectors(0);
             assert!(1 + snapshot + sectors <= region as u64);
             assert!(limits.calls >= 100);
         }

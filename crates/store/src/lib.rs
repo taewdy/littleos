@@ -95,6 +95,12 @@ impl<D: Disk> Store<D> {
         }
     }
 
+    /// For when no request is waiting. Marks the newest change as durable, so that
+    /// later damage to it is not taken for an interrupted write.
+    pub fn idle(&mut self) {
+        self.journal.mark();
+    }
+
     fn run(&mut self, request: DataRequest) -> Outcome {
         let state = &self.state;
         let reply = match request {

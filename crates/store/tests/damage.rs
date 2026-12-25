@@ -234,10 +234,14 @@ fn share(enabled: bool, recipients: Vec<Id>) -> DataRequest {
 }
 
 /// Disks with random contents: one never compacted, others compacted once and
-/// twice with a few changes after. None ends in a sharing change.
+/// twice with a few changes after. None ends in a sharing change. In the second
+/// half the service had time to mark the end.
 fn disks() -> Vec<(Vec<u8>, Model)> {
     let mut disks = vec![];
-    for (seed, compactions, more) in [(51, 0, 40), (52, 1, 12), (53, 2, 25)] {
+    let kinds = [(51, 0, 40), (52, 1, 12), (53, 2, 25)];
+    let marked = kinds.map(|(seed, compactions, more)| (seed + 10, compactions, more, true));
+    let plain = kinds.map(|(seed, compactions, more)| (seed, compactions, more, false));
+    for (seed, compactions, more, idle) in plain.into_iter().chain(marked) {
         let mut rng = Rng(seed);
         let sim = Sim::new(SMALL);
         let mut store = open(&sim).unwrap();
@@ -265,6 +269,11 @@ fn disks() -> Vec<(Vec<u8>, Model)> {
         let last = contact(0, "0491570157");
         model.apply(&last);
         assert!(matches!(ask(&mut store, last), DataReply::Id(_)));
+        if idle {
+            store.idle();
+            // An empty change, so that this reader and older builds need no rule.
+            assert_eq!(layout(&sim.image()).frames.last().unwrap().1, []);
+        }
         disks.push((sim.image(), model));
     }
     disks
@@ -488,8 +497,9 @@ fn the_copy_cannot_be_written() {
                 let ack = DataRequest::AcknowledgeRecovery;
                 assert_eq!(ask(&mut store, ack.clone()), refused);
                 assert_eq!(view(&mut store), expected.view());
-                // The disk works again.
+                // The disk works again. Being idle must not touch what is damaged.
                 sim.0.borrow_mut().fail = 0..0;
+                store.idle();
                 let mut model = expected.clone();
                 model.apply(&ack);
                 assert_eq!(ask(&mut store, ack), DataReply::Done);
@@ -803,4 +813,149 @@ fn an_abandoned_compaction_is_not_recovered() {
         check(&sim.image());
     }
     assert!(abandoned >= 4, "{abandoned}");
+}
+
+/// Damage to the newest change, sector by sector, once the service was idle.
+#[test]
+fn a_lost_last_change_is_noticed() {
+    let message = |time, length| DataRequest::SaveMessage {
+        message: Message {
+            id: 0,
+            number: "000".into(),
+            text: "a".repeat(length),
+            time,
+            state: MessageState::ReceivedUnread,
+        },
+    };
+    // Whether the disk had been closed and opened, and by what the end is marked.
+    for (reopened, length) in [(false, 9), (false, 600), (true, 9), (true, 600)] {
+        let sim = Sim::new(SMALL);
+        let mut store = open(&sim).unwrap();
+        ask(&mut store, message(1, 9));
+        store.idle();
+        ask(&mut store, message(2, length));
+        if reopened {
+            // Killed before it was idle. The next start makes up for it.
+            store = open(&sim).unwrap();
+        }
+        let ended = sim.image();
+        store.idle();
+        let marked = sim.image();
+        assert_eq!(
+            layout(&ended).frames.len() + 1,
+            layout(&marked).frames.len()
+        );
+        let (sectors, _) = layout(&ended).frames.last().unwrap().clone();
+        for sector in sectors {
+            for (image, noticed) in [(&ended, false), (&marked, true)] {
+                let mut bad = image.clone();
+                bad[sector * 512 + 20] ^= 1;
+                let mut store = open(&Sim::from(bad)).unwrap();
+                assert_eq!(messages(&mut store, "000").len(), 1);
+                assert_eq!(health(&mut store).0, noticed);
+            }
+        }
+        // Without its marker the change is only unprotected, however that is lost.
+        let at = layout(&marked).frames.last().unwrap().0.start * 512;
+        for byte in 0..28 {
+            let mut bad = marked.clone();
+            bad[at + byte] ^= 0x10;
+            let mut store = open(&Sim::from(bad)).unwrap();
+            assert_eq!(messages(&mut store, "000").len(), 2);
+            assert!(!health(&mut store).0);
+        }
+    }
+}
+
+/// The marker takes one write and one flush after a change, and nothing else.
+#[test]
+fn being_idle_costs_nothing_without_changes() {
+    let sim = Sim::new(SMALL);
+    let mut store = open(&sim).unwrap();
+    let requests = |sim: &Sim| sim.0.borrow().count;
+    let mut frames = 0;
+    for round in 0..40 {
+        let before = requests(&sim);
+        store.idle();
+        assert_eq!(requests(&sim), before, "round {round}");
+        ask(&mut store, contact(0, "000"));
+        let before = requests(&sim);
+        store.idle();
+        assert_eq!(requests(&sim), before + 2);
+        // The next change takes its place, also after a restart.
+        frames += 1;
+        assert_eq!(layout(&sim.image()).frames.len(), frames + 1);
+        if round % 4 == 0 {
+            store = open(&sim).unwrap();
+        }
+    }
+    // A sharing change has its copy already.
+    ask(&mut store, share(true, vec![1]));
+    let before = requests(&sim);
+    store.idle();
+    assert_eq!(requests(&sim), before);
+}
+
+/// Changes until the region is full: there is always room for the marker.
+#[test]
+fn the_end_of_a_region_is_marked_too() {
+    for length in [9, 600, 1200] {
+        let sim = Sim::new(SMALL);
+        let mut store = open(&sim).unwrap();
+        ask(&mut store, contact(0, "000"));
+        let mut headers = vec![];
+        while headers.len() < 4 {
+            let name = ["a", "b"][headers.len() % 2];
+            let text = name.repeat(length.min(600));
+            let message = Message {
+                id: 0,
+                number: "000".into(),
+                text,
+                time: 1,
+                state: MessageState::Sent,
+            };
+            ask(&mut store, DataRequest::SaveMessage { message });
+            let number = "000".into();
+            ask(&mut store, DataRequest::DeleteThread { number });
+            store.idle();
+            let layout = layout(&sim.image());
+            assert_eq!(layout.frames.last().unwrap().1, []);
+            headers.dedup();
+            if headers.last() != Some(&layout.header) {
+                headers.push(layout.header);
+            }
+        }
+    }
+}
+
+/// A marker that cannot be written is tried again, and never reported.
+#[test]
+fn a_failed_marker_harms_nothing() {
+    for (at, width, partial) in [(0, 1, false), (0, 1, true), (1, 1, false), (0, 9, true)] {
+        let sim = Sim::new(SMALL);
+        let mut store = open(&sim).unwrap();
+        ask(&mut store, contact(0, "000"));
+        {
+            let mut disk = sim.0.borrow_mut();
+            disk.fail = disk.count + at..disk.count + at + width;
+            disk.partial = partial;
+        }
+        store.idle();
+        let copy = Sim::from(sim.image());
+        assert_eq!(view(&mut open(&copy).unwrap()), {
+            sim.0.borrow_mut().fail = 0..0;
+            view(&mut store)
+        });
+        store.idle();
+        assert_eq!(layout(&sim.image()).frames.last().unwrap().1, []);
+        // A change that fails takes the marker with it, but not for long.
+        let count = sim.0.borrow().count;
+        sim.0.borrow_mut().fail = count + 1..count + 2;
+        let refused = DataReply::Fault(Fault::Storage);
+        assert_eq!(ask(&mut store, contact(0, "111")), refused);
+        store.idle();
+        assert_eq!(layout(&sim.image()).frames.last().unwrap().1, []);
+        ask(&mut store, contact(0, "111"));
+        assert_eq!(contacts(&mut open(&sim).unwrap()).len(), 2);
+    }
 }

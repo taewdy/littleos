@@ -54,6 +54,13 @@ fn every_acknowledged_change_survives_a_cut_at_every_write() {
                 .as_mut()
                 .unwrap()
                 .push(Event::Acked(n));
+            // Now and then nothing else is waiting, or the service restarts.
+            if rng.below(2) == 0 {
+                store.idle();
+            }
+            if rng.below(6) == 0 {
+                store = open(&sim).unwrap();
+            }
         }
         let events = sim.0.borrow_mut().events.take().unwrap();
         let views: Vec<View> = states.iter().map(Model::view).collect();
@@ -76,14 +83,19 @@ fn every_acknowledged_change_survives_a_cut_at_every_write() {
                     }
                 }
             }
-            for way in 0..4 {
+            // Every combination of lost, kept and torn, or a sample of them if there
+            // are many. Reordering is a later write kept and an earlier one lost.
+            let count = cut.0.borrow().pending.len() as u32;
+            for way in 0..3_usize.pow(count.min(3)) + 2 * (count > 3) as usize {
                 let mut image = cut.0.borrow().durable.clone();
-                for (sector, data) in &cut.0.borrow().pending {
-                    let keep = match way {
+                for (n, (sector, data)) in cut.0.borrow().pending.iter().enumerate() {
+                    let fate = match way {
                         0 => 0,
-                        1 => 512,
-                        _ => [0, 512, rng.below(513)][rng.below(3)],
+                        1 if count > 3 => 1,
+                        _ if n < 3 => way / 3_usize.pow(n as u32) % 3,
+                        _ => rng.below(3),
                     };
+                    let keep = [0, 512, rng.below(513)][fate];
                     image[sector * 512..][..keep].copy_from_slice(&data[..keep]);
                 }
                 let after = Sim::from(image);
@@ -150,6 +162,9 @@ fn repeated_crashes_and_errors() {
                 if rng.below(8) == 0 {
                     assert_eq!(view(&mut store), model.view());
                 }
+                if rng.below(3) == 0 {
+                    store.idle();
+                }
             }
             // Cut in the middle of one more change.
             let request = change(&mut rng, &model, 300);
@@ -163,7 +178,16 @@ fn repeated_crashes_and_errors() {
             } else if !full(&reply) {
                 model = next;
             }
-            sim.cut_power(&mut rng);
+            // Only the service stops, or the power goes as well. What a restarted
+            // service has read must not disappear with a later cut.
+            if rng.below(2) == 0 {
+                sim.0.borrow_mut().fail = 0..0;
+                let seen = view(&mut open(&sim).unwrap());
+                sim.cut_power(&mut rng);
+                assert_eq!(view(&mut open(&sim).unwrap()), seen);
+            } else {
+                sim.cut_power(&mut rng);
+            }
             let seen = view(&mut open(&sim).unwrap());
             if seen != model.view() {
                 let found = unknown.into_iter().find(|m| m.view() == seen);
