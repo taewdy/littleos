@@ -56,10 +56,9 @@ def scenario(phone, case: Sharing, references) -> None:
         phone.record.wait("sms_submitted", 15)
         phone.settled(still_for=6, ignore=[CLOCK], timeout=20)
         # Nothing was sent, so nothing may be said to have been.
-        # Whether it "didn't" or "may not have" gone through is up to the phone, as it
-        # cannot always know. That there was a problem has to be said.
+        # The network said no, so the phone knows and has to say so plainly.
         phone.look(references, "location-refused",
-                   ("Sharing is on", "Nothing sent yet", "through", "will try again"),
+                   ("Sharing is on", "Nothing sent yet", "didn't go through", "will try again"),
                    [CLOCK, (0, 300, 480, 120)], never=("Last sent",))  # fmt: skip
         phone.modem.on_send(report="delivered")
         mark = phone.record.mark()
