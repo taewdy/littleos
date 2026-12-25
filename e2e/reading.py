@@ -26,13 +26,11 @@ def lines_of_shapes(screen: Screen, window):
     """Text lines from top to bottom, each a list of (x, shape)."""
     part = screen.crop(window)
     grey = part.pixels[1::3]
-    rows, paper = [], -1
+    rows = []
     for y in range(part.height):
         row = grey[y * part.width : (y + 1) * part.width]
-        # The tops of digits like 7 can cover more of a row than the paper does.
-        common = max(set(row), key=row.count)
-        if paper < 0 or row.count(paper) * 2 < row.count(common):
-            paper = common
+        # The window starts inside the bubble but left of its text.
+        paper = row[0]
         # Ink is as far from the paper as black from white, or nearly.
         inks = [min(abs(v - paper) / 180, 1.0) for v in row]
         # A long even stretch is the page beside a bubble, not writing.
@@ -149,7 +147,7 @@ def read_conversation(phone, person, reader, limit=60) -> str:
     still = 0
     for _ in range(limit):
         if person.by_touch:
-            phone.drag((240, 160), (240, 290))
+            phone.drag((240, 180), (240, 270))
         else:
             person.press("up")
         after = phone.show("scrolled")

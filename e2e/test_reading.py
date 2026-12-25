@@ -15,13 +15,13 @@ PAPER, INK, PAGE = 231, 20, 244
 DOT, LINE = 3, 40
 
 
-def draw(lines, offset=0, dark=False, stray=None):
+def draw(lines, offset=0, dark=False, stray=None, bubble=368):
     """Text lines at the given scroll offset, as blocks of dots in a bubble."""
     pixels = bytearray([PAGE]) * (480 * 800)
     paper, ink = (INK, 250) if dark else (PAPER, INK)
     x0, y0, width, height = WINDOWS[KEYPAD]
     for y in range(max(y0, y0 + 4 - offset), min(y0 + height, y0 + 4 - offset + LINE * len(lines))):
-        pixels[y * 480 + 12 : y * 480 + 380] = bytes([paper]) * 368
+        pixels[y * 480 + 12 : y * 480 + 12 + bubble] = bytes([paper]) * bubble
     for row, line in enumerate(lines):
         for column, digit in enumerate(line):
             for dy, bits in enumerate(SHAPES[digit]):
@@ -73,7 +73,10 @@ class Reading(unittest.TestCase):
     def test_one_screen(self):
         lines = ["001002003", "004005"]
         for dark in (False, True):
-            self.assertEqual(self.reader.lines(draw(lines, dark=dark)), lines)
+            # The page beside a narrow bubble must not pass for its paper.
+            for bubble in (170, 250, 368):
+                screen = draw(lines, dark=dark, bubble=bubble)
+                self.assertEqual(self.reader.lines(screen), lines)
         self.assertEqual(self.reader.lines(draw([])), [])
 
     def test_a_mark_that_is_no_digit_is_left_out(self):
