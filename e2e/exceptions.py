@@ -7,6 +7,8 @@ Anything not listed here is a failure, including lines QEMU may add later.
 """
 
 import re
+import time
+from collections import deque
 from pathlib import Path
 
 HEX = "0x[0-9a-f]+"
@@ -37,6 +39,9 @@ SERVICE_FAULTS = [
     _entry(r"Taking exception 4 \[Data Abort\] on CPU 0", "0", f"0x24/{HEX}", True),
 ]  # fmt: skip
 MAX_LINE = 4096
+# Where a program was when an interrupt stopped it. "ELR" in the log.
+PLACE = re.compile(rb"\.\.\.with ELR (0x[0-9a-f]+)")
+FROM_EL0 = b"...from EL0 to EL1"
 
 
 def _whole(entry):
@@ -59,6 +64,9 @@ class ExceptionLog:
         self._offset = 0
         self._partial = b""
         self._expected = []
+        # (time, address) of the latest programs that an interrupt stopped.
+        self.interrupted = deque(maxlen=5000)
+        self._irq = self._in_program = False
 
     def check(self):
         with self.path.open("rb") as stream:
@@ -71,7 +79,10 @@ class ExceptionLog:
         data, at = self._partial + data, 0
         while True:
             if not self._expected and (entry := ORDINARY.match(data, at)):
-                self.interrupts += entry["irq"] is not None
+                if entry["irq"] is not None:
+                    self.interrupts += 1
+                    if FROM_EL0 in entry["irq"]:
+                        self._stopped_at(PLACE.search(entry["irq"]))
                 self.system_calls += entry["svc"] is not None
                 at = entry.end()
                 continue
@@ -89,7 +100,14 @@ class ExceptionLog:
             if not self._expected[0].fullmatch(line):
                 self._fail(line)
             self._expected = self._expected[1:]
+            # An entry that came in two pieces.
+            if line == FROM_EL0:
+                self._in_program = self._irq
+            elif self._in_program and (place := PLACE.fullmatch(line)):
+                self._stopped_at(place)
+                self._in_program = False
             return
+        self._irq = bool(IRQ[0].fullmatch(line))
         if RETURN[0].fullmatch(line):
             return
         if IRQ[0].fullmatch(line):
@@ -109,6 +127,9 @@ class ExceptionLog:
                 self._expected = fault[1:]
                 return
         self._fail(line)
+
+    def _stopped_at(self, place):
+        self.interrupted.append((time.time(), int(place[1], 16)))
 
     def _fail(self, line):
         text = line[:200].decode(errors="replace")

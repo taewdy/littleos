@@ -57,6 +57,15 @@ class Lines(unittest.TestCase):
         log = self.check(*(text[i : i + 7] for i in range(0, len(text), 7)))
         self.assertEqual((log.system_calls, log.interrupts), (1, 2))
 
+    def test_where_programs_were_interrupted_in_any_pieces(self):
+        """Only interrupts of a program count, not its system calls or the kernel."""
+        text = SVC + RETURN + IRQ + RETURN + IRQ.replace("from EL0", "from EL1") + SVC + IRQ
+        for size in (1, 7, 90, len(text)):
+            with self.subTest(size=size):
+                self.path.write_bytes(b"")
+                log = self.check(*(text[i : i + size] for i in range(0, len(text), size)))
+                self.assertEqual([at for _, at in log.interrupted], [0x40201058] * 2)
+
     def test_every_single_line_change_fails(self):
         """Dropping, repeating or altering any line must not slip through."""
         lines = (SVC + RETURN + IRQ + RETURN).splitlines(keepends=True)

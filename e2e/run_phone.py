@@ -14,6 +14,7 @@ from scenarios import (
     crash,
     damage,
     dialling,
+    hang,
     home_settings,
     incoming_sms,
     location,
@@ -41,6 +42,7 @@ SCENARIOS = {
     "threads": threads,
     "themes": themes,
     "crash": crash,
+    "hang": hang,
 }
 
 
@@ -59,7 +61,7 @@ def main() -> int:
     parser.add_argument(
         "--crash-image",
         type=Path,
-        help="the separate crash-test image. Without it the crash scenarios do not run",
+        help="the separate crash-test image. Without it crash and hang do not run",
     )
     args = parser.parse_args()
     # Leave through the context managers, or QEMU would go on without us.
@@ -72,10 +74,10 @@ def main() -> int:
     failed = total = 0
     for group in args.only or SCENARIOS:
         module, image = SCENARIOS[group], args.image
-        if module is crash:
+        if module in (crash, hang):
             image = args.crash_image
             if image is None:
-                print("NOT RUN crash: needs --crash-image", flush=True)
+                print(f"NOT RUN {group}: needs --crash-image", flush=True)
                 continue
         for case in module.cases(HERE / f"datasets/{group}.json"):
             if args.match not in case.name:

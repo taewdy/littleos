@@ -220,6 +220,10 @@ class Handset:
     def service_faults(self) -> int:
         return self._exceptions.service_faults
 
+    def interrupted(self, since: float) -> list[tuple[float, int]]:
+        """When programs were stopped by an interrupt since then, and at which address."""
+        return [stop for stop in self._exceptions.interrupted.copy() if stop[0] >= since]
+
     # Hands
 
     def qmp(self, command, **arguments):
@@ -411,6 +415,11 @@ class Handset:
             raise
         self._save(name, screen)
         return screen
+
+    def keep(self, step: str, screen: Screen):
+        """Save a screen that was seen earlier."""
+        self.steps += 1
+        self._save(slug(step), screen)
 
     def _save(self, name, screen):
         self._seen = screen
