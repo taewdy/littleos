@@ -120,7 +120,16 @@ On QEMU with the simulated modem busy with an SMS for 20 s (`e2e/scenarios/busy_
 | takes commands meanwhile | 1.0 s | 1.0 s |
 | ignores everything until the SMS is finished | 18.6 to 19.7 s | 19.1 to 20.3 s |
 
-In the second case the phone cannot do better on one channel. **Real hardware needs a second AT channel for calls** (for example by TS 27.010 multiplexing, which has not been studied), so that an emergency call never queues behind an SMS.
+Hanging up was measured the same way with a text that was sent before the call and had no result until about 40 s after the key press. No text starts during a call, so this is the only way the two can meet.
+
+| Modem | End an active call | Reject a ringing call |
+| --- | --- | --- |
+| takes commands meanwhile | under 0.01 s (3 runs) | 1.0 s (1 run) |
+| ignores everything until the SMS is finished | 38.7 to 38.8 s (3 runs) | 42.7 s (1 run) |
+
+The first 1 s wait covers the whole call: once a call command has gone ahead of the text, later ones do not wait. In the second row the phone wrote `AT+CHUP` just as soon, after under 0.01 s and 1.0 s, but the modem acted on it only when the text was finished. **Until then the line stays open**, and the screen says that the call is ending, not that it has ended. For an active call the modem fell silent after it had been answered, because a silent one could not have taken `ATA`. This was a one-off measurement with the services from b286733. The script is not in the repository.
+
+On one channel the phone cannot do better than the second rows, and a real modem may take minutes over an SMS. So this is a **requirement for real hardware: calls need an AT channel of their own**, on which `ATD`, `ATA`, `AT+CHUP` and `AT+CLCC` are answered while an SMS is in progress on another. Without it, 000 could be dialled, and a call ended, only after the SMS. Multiplexing by TS 27.010 or a second port of the modem might provide it. Neither has been studied, and it must be measured on the chosen modem.
 
 ## SMS
 
