@@ -2346,7 +2346,6 @@ impl<'a> Ui<'a> {
                 self.y += self.para(area, Align::Left, small, self.t.soft, &last) + 4;
                 if app.sharing_fault.is_some() {
                     let text = match (s.last_tried, s.last_sent) {
-                        // The interval counts from the last try.
                         (Some(tried), sent) if sent.is_none_or(|sent| tried > sent) => {
                             strings::last_try_failed(&brief(tried), lang)
                         }

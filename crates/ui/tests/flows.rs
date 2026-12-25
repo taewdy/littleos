@@ -1660,8 +1660,7 @@ fn unknown_settings_are_never_overwritten() {
 fn sharing_says_what_was_sent_and_what_was_not() {
     let (early, late) = (NOW - 7200, NOW - 1500);
     let failed = Some(Fault::Unavailable);
-    let didnt =
-        "Last try: 09:16. It didn't go through. The phone will try again at the next interval.";
+    let didnt = "Last try: 09:16. It didn't go through. The phone will try again.";
     let partly = "The latest one didn't go to everyone.";
     let never = "Nothing sent yet.";
     for (tried, sent, fault, says, problem) in [
@@ -1691,7 +1690,7 @@ fn sharing_says_what_was_sent_and_what_was_not() {
             None,
             failed,
             never,
-            Some("The last one couldn't be sent."),
+            Some("The last try didn't go through. The phone will try again."),
         ),
         (
             Some(early),
@@ -1711,7 +1710,11 @@ fn sharing_says_what_was_sent_and_what_was_not() {
         p.keys(&[DOWN, DOWN, DOWN, SELECT]);
         p.pick("Location sharing");
         p.sees(says);
-        for text in [didnt, partly, "The last one couldn't be sent."] {
+        for text in [
+            didnt,
+            partly,
+            "The last try didn't go through. The phone will try again.",
+        ] {
             assert_eq!(
                 p.shows(text),
                 problem == Some(text),

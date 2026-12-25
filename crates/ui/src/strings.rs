@@ -176,7 +176,7 @@ strings! {
     StopFailed: "Couldn't stop. Sharing may still be on. Try again.", "중지하지 못했습니다. 아직 공유 중일 수 있습니다. 다시 시도하세요.";
     SharedNow: "Your location is being sent.", "위치를 보내고 있습니다.";
     ShareNowFailed: "Couldn't send your location.", "위치를 보내지 못했습니다.";
-    LastProblem: "The last one couldn't be sent.", "마지막 위치를 보내지 못했습니다.";
+    LastProblem: "The last try didn't go through. The phone will try again.", "마지막 위치를 보내지 못했습니다. 다시 시도합니다.";
     NotToAll: "The latest one didn't go to everyone.", "최근 위치가 모두에게 전송되지는 않았습니다.";
     NoFix: "The phone doesn't know where it is yet.", "아직 현재 위치를 알 수 없습니다.";
     Stopping: "Stopping…", "중지하는 중…";
@@ -387,11 +387,11 @@ pub fn last_sent(when: &str, language: Language) -> String {
 
 pub fn last_try_failed(when: &str, language: Language) -> String {
     match language {
-        Language::English => format!(
-            "Last try: {when}. It didn't go through. The phone will try again at the next interval."
-        ),
+        Language::English => {
+            format!("Last try: {when}. It didn't go through. The phone will try again.")
+        }
         Language::Korean => {
-            format!("마지막 시도: {when}. 보내지 못했습니다. 다음 간격에 다시 시도합니다.")
+            format!("마지막 시도: {when}. 보내지 못했습니다. 다시 시도합니다.")
         }
     }
 }
