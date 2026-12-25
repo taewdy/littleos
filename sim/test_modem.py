@@ -624,5 +624,93 @@ class Record(unittest.TestCase):
         modem.record.never("dialed", 0, since=mark)
 
 
+class SlowAndStubborn(Bench):
+    """Things real modems do that a prompt and polite one never shows."""
+
+    def setUp(self):
+        super().setUp()
+        self.ready("ATE0")
+        self.modem.on_send(report=None)
+        self.pdu = b"00" + (
+            bytes([1, 3]) + gsm.address(NUMBER) + bytes([0, 0, 2])
+            + gsm.pack(gsm.to_septets("hi"))
+        ).hex().encode()  # fmt: skip
+        self.length = len(self.pdu) // 2 - 1
+
+    def test_late_prompt_and_late_result(self):
+        self.modem.prompt_delay, self.modem.result_delay = 3, 70
+        self.assertEqual(self.at(f"AT+CMGS={self.length}"), "")
+        self.assertEqual(self.wait(2.9), "")
+        self.assertEqual(self.wait(0.2), "\r\n> ")
+        self.modem.feed(self.pdu + b"\x1a")
+        self.assertEqual(self.read(), "")
+        self.assertEqual(self.last("sms_submitted").text, "hi")
+        self.assertFalse("sms_sent" in self.kinds())
+        self.assertEqual(self.wait(69), "")
+        self.assertEqual(self.wait(2), "\r\n+CMGS: 200\r\n\r\nOK\r\n")
+        self.assertIn("sms_sent", self.kinds())
+
+    def test_other_commands_are_answered_meanwhile_unless_silent(self):
+        self.modem.result_delay = 10
+        self.at(f"AT+CMGS={self.length}")
+        self.modem.feed(self.pdu + b"\x1a")
+        self.assertIn("OK", self.at("AT+CSQ"))
+
+    def test_silent_until_the_result(self):
+        self.modem.result_delay, self.modem.silent_while_sending = 10, True
+        self.at(f"AT+CMGS={self.length}")
+        self.modem.feed(self.pdu + b"\x1a")
+        self.read()
+        self.assertEqual(self.at("ATD000;"), "")
+        self.assertEqual(self.last("held_input").text, "ATD000;\r")
+        self.assertNotIn("dial_attempt", self.kinds())
+        # Calls still come in: only answers to commands wait.
+        self.modem.ring(NUMBER)
+        self.assertIn("RING", self.read())
+        self.modem.hang_up()
+        self.read()
+        self.assertRegex(self.wait(10), r"(?s)CMGS: 200.*OK.*OK")
+        self.assertEqual(self.last("dial_attempt").number, "000")
+
+    def test_silent_before_the_prompt_takes_early_bytes_as_the_message(self):
+        """A serial line has no notion of what the bytes were meant for."""
+        self.modem.prompt_delay, self.modem.silent_while_sending = 5, True
+        self.at(f"AT+CMGS={self.length}")
+        self.assertEqual(self.at("ATD000;"), "")
+        self.assertEqual(self.wait(5), "\r\n> ")
+        self.assertNotIn("dial_attempt", self.kinds())
+        self.modem.feed(b"\x1bATD000;\r")
+        self.assertEqual(self.last("dial_attempt").number, "000")
+        self.assertNotIn("sms_submitted", self.kinds())
+
+    def test_silence_ends_with_the_link(self):
+        self.modem.result_delay, self.modem.silent_while_sending = 10, True
+        self.at(f"AT+CMGS={self.length}")
+        self.modem.feed(self.pdu + b"\x1a")
+        self.modem.disconnected()
+        self.modem.connected()
+        self.at("ATE0")
+        self.assertIn("OK", self.at("AT"))
+        self.assertNotIn("CMGS: ", self.wait(20))
+
+    def test_hanging_up_can_fail_with_the_call_still_up(self):
+        self.modem.ring(NUMBER)
+        self.at("ATA")
+        self.modem.refuse_hang_up = 2
+        for command in ("AT+CHUP", "ATH"):
+            self.assertRegex(self.at(command), "ERROR")
+            self.assertEqual(self.modem.call.state, "active")
+        self.assertNotIn("ended_by_phone", self.kinds())
+        self.assertIn("OK", self.at("AT+CHUP"))
+        self.assertIsNone(self.modem.call)
+        self.assertEqual(self.kinds().count("hang_up_refused"), 2)
+
+    def test_identity_of_the_sim(self):
+        """27.007 5.6: digits without a prefix. The number is from a test network."""
+        self.assertEqual(self.at("AT+CIMI"), "\r\n001010000000001\r\n\r\nOK\r\n")
+        self.modem.sim_ready = False
+        self.assertIn("+CME ERROR: 10", self.at("AT+CIMI"))
+
+
 if __name__ == "__main__":
     unittest.main()

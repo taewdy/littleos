@@ -29,6 +29,14 @@ On a Mac keyboard the F keys may need Fn.
 - [record.py](record.py): everything the phone did, for tests to assert on
 - [console.py](console.py) and [phone.py](phone.py): the prompt and the launcher
 
+## Slow and stubborn modems
+
+A test can delay the SMS prompt and result (`prompt_delay`, `result_delay`), make the modem answer nothing else until an SMS is finished (`silent_while_sending`), and refuse to hang up while the call stays up (`refuse_hang_up`). Commands that a silent modem has not read yet are recorded as `held_input` and taken in order afterwards. If a `> ` prompt opens first, they become part of the message, as on a real serial line.
+
+## A QEMU bug this works around
+
+In QEMU 11.1.4, if the simulator closes its socket while the phone has output waiting, nothing the phone writes arrives on the next connection. The one after works. The simulator therefore reads everything before closing, and closes a connection once if it follows such a close and stays silent for 8 seconds. This is recorded as `line_reset` and counted in `resets`. If the phone is silent again it records `phone_silent`, which fails every phone scenario, so the workaround cannot hide a phone that stopped talking.
+
 The specifications were read as ETSI publications of the same 3GPP versions. No code is shared with the guest.
 
 Run the simulator's own checks from this directory with `python3 -m unittest`.

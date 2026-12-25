@@ -39,10 +39,19 @@ class Prompt(unittest.TestCase):
         self.console.run("sms-parts 2,1,1 +15550100 " + "가" * 100)
         self.assertEqual(len(self.modem.queue), 4)
 
+    def test_a_slow_modem(self):
+        self.console.run("slow 2 70 silent")
+        modem = self.modem
+        self.assertEqual((modem.prompt_delay, modem.result_delay), (2, 70))
+        self.assertTrue(modem.silent_while_sending)
+        self.console.run("slow 0 0")
+        self.assertFalse(modem.silent_while_sending)
+
     def test_mistakes_are_explained_and_do_not_raise(self):
         for line in ["nope", "ring abc", "sms", "hangup", "signal loud", "signal 40",
                      "network maybe", "fix 1", "fix 91 0", "dial-plan x", "sms 12",
-                     "sms-parts 9 123 hi", "sms-parts x 123 hi", "send-plan x"]:  # fmt: skip
+                     "sms-parts 9 123 hi", "sms-parts x 123 hi", "send-plan x",
+                     "slow 1", "slow 1 2 loud"]:  # fmt: skip
             with self.subTest(line=line):
                 before = len(self.lines)
                 self.assertTrue(self.console.run(line))

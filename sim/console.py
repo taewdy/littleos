@@ -16,6 +16,7 @@ Messages
   sms-parts 2,1 NUMBER TEXT   choose which parts arrive, in what order
   send-plan PLAN           delivered, failed, withheld, hold, reject or ignore
   release                  send the held delivery reports
+  slow PROMPT RESULT [silent]   seconds an SMS takes, deaf to all else if silent
 Network and position
   signal 0-31              99 for unknown
   network STATE            home, roaming, sms_only, searching or denied
@@ -40,6 +41,7 @@ class Console:
             "sms-parts": self._parts,
             "send-plan": self._send_plan,
             "release": lambda a: modem.release_reports(),
+            "slow": self._slow,
             "signal": lambda a: modem.set_signal(int(a)),
             "network": self._network,
             "fix": self._fix,
@@ -75,6 +77,13 @@ class Console:
     def _dial_plan(self, rest):
         plan, *after = rest.split()
         self.modem.on_dial(plan, *(float(value) for value in after))
+
+    def _slow(self, rest):
+        prompt, result, *silent = rest.split()
+        if silent not in ([], ["silent"]):
+            raise ValueError("Say silent or nothing")
+        self.modem.prompt_delay, self.modem.result_delay = float(prompt), float(result)
+        self.modem.silent_while_sending = bool(silent)
 
     def _parts(self, rest):
         order, number, text = split(rest, 3)

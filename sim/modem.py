@@ -69,6 +69,14 @@ class Modem:
     no_answer_after = 60.0
     acknowledge_within = 15.0
     retry_after = 10.0
+    # A slow modem: seconds before the "> " prompt, and before the result of an SMS.
+    prompt_delay = result_delay = 0.0
+    # Some modems answer nothing else until an SMS they are sending is finished.
+    silent_while_sending = False
+    # How many times hanging up fails and leaves the call up.
+    refuse_hang_up = 0
+    # From the test network 001-01, which belongs to nobody.
+    imsi = "001010000000001"
 
     def __init__(self, clock=time.monotonic):
         self.clock = clock
@@ -107,6 +115,10 @@ class Modem:
         self._prompt = None
         self._unsolicited = []
         self._awaiting = None
+        # Set while an SMS command has no result. Compared by identity, so that a
+        # timer from before a reset does nothing.
+        self._sending = None
+        self._held_input = bytearray()
 
     # Link and time
 
@@ -448,8 +460,25 @@ class Modem:
 
     def feed(self, data: bytes):
         with self.lock:
-            for octet in data:
+            for at, octet in enumerate(data):
+                if self._deaf():
+                    self._held_input += data[at:]
+                    text = data[at:].decode("latin-1")
+                    self.record.add("held_input", text=text)
+                    break
                 self._octet(octet)
+
+    def _deaf(self):
+        return self.silent_while_sending and self._sending and self._prompt is None
+
+    def _listen_again(self):
+        """Take what arrived meanwhile, as a serial buffer would hand it over."""
+        held, self._held_input = bytes(self._held_input), bytearray()
+        for at, octet in enumerate(held):
+            if self._deaf():
+                self._held_input += held[at:]
+                break
+            self._octet(octet)
 
     def _octet(self, octet):
         if self.echo and self.link_up:
@@ -476,6 +505,7 @@ class Modem:
         if submit:
             self._submit(length, text)
         else:
+            self._sending = None
             self._send("OK")
         waiting, self._unsolicited = self._unsolicited, []
         self._send(*waiting)
@@ -511,7 +541,7 @@ class Modem:
         if name == "D":
             return self._dial(mark + value)
         handler = {
-            "+CPIN": self._cpin, "+CREG": self._creg, "+CSQ": self._csq,
+            "+CPIN": self._cpin, "+CIMI": self._cimi, "+CREG": self._creg, "+CSQ": self._csq,
             "+CLIP": self._clip, "+CMEE": self._cmee, "+CMGF": self._cmgf,
             "+CSMS": self._csms, "+CNMI": self._cnmi, "+CNMA": self._cnma,
             "+CMGS": self._cmgs, "+CLCC": self._clcc, "+CHUP": self._hang,
@@ -568,6 +598,14 @@ class Modem:
         if not self.sim_ready:
             raise self._cme(10)
         self._send("+CPIN: READY")
+        return "OK"
+
+    def _cimi(self, mark, value):
+        if mark:
+            return "OK" if mark == "=?" else "ERROR"
+        if not self.sim_ready:
+            raise self._cme(10)
+        self._send(self.imsi)
         return "OK"
 
     def _creg(self, mark, value):
@@ -675,6 +713,10 @@ class Modem:
         return "OK"
 
     def _hang(self, mark, value):
+        if self.call and self.refuse_hang_up > 0:
+            self.refuse_hang_up -= 1
+            self.record.add("hang_up_refused", number=self.call.number)
+            raise CommandError("ERROR")
         call, self.call = self.call, None
         if call:
             rejected = call.state == "incoming"
@@ -729,10 +771,21 @@ class Modem:
     def _cmgs(self, mark, value):
         if mark != "=" or not value.isdecimal() or not 1 <= int(value) <= 164:
             raise CommandError("+CMS ERROR: 304")
-        self._prompt = int(value)
-        self._output += b"\r\n> "
-        self.wake()
+        self._sending = token = object()
+
+        def prompt():
+            if self._sending is token:
+                self._prompt = int(value)
+                self._line.clear()
+                self._output += b"\r\n> "
+                self.wake()
+                self._listen_again()
+
+        self._later(self.prompt_delay, prompt)
         return None
+
+    def _later(self, seconds, action):
+        self._after(seconds, action) if seconds else action()
 
     def _submit(self, length, text):
         try:
@@ -743,6 +796,7 @@ class Modem:
             message = gsm.parse_submit(tpdu)
         except ValueError as error:
             self.record.add("bad_pdu", reason=str(error), text=text)
+            self._sending = None
             self._send("+CMS ERROR: 304")
             return
         plan = self.send_plan
@@ -754,12 +808,22 @@ class Modem:
             parts=message.parts,
             outcome=plan.action,
         )
-        if not self._registered():
-            self._send("+CMS ERROR: 331")
-        elif plan.action == "reject":
-            self._send(f"+CMS ERROR: {plan.code}")
-        elif plan.action == "accept":
-            self._accept(message, plan)
+        token = self._sending
+
+        def finish():
+            if self._sending is not token:
+                return
+            if not self._registered():
+                self._send("+CMS ERROR: 331")
+            elif plan.action == "reject":
+                self._send(f"+CMS ERROR: {plan.code}")
+            elif plan.action == "accept":
+                self._accept(message, plan)
+            if plan.action != "ignore":
+                self._sending = None
+                self._listen_again()
+
+        self._later(self.result_delay, finish)
 
     def _accept(self, message, plan):
         reference = next(self._references) % 256

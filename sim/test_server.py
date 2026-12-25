@@ -126,5 +126,73 @@ class Faults(unittest.TestCase):
         self.assertEqual(LineFaults().apply(data), data)
 
 
+class QemuReconnect(unittest.TestCase):
+    """QEMU 11.1.4 can hold back guest output on the connection after we close one."""
+
+    def setUp(self):
+        self.sim = Simulator()
+        self.sim.quiet_limit = 0.3
+        self.addCleanup(self.sim.close)
+        self.record = self.sim.modem.record
+
+    def connect(self, mark):
+        phone = Phone(self.sim.path)
+        self.addCleanup(phone.socket.close)
+        self.record.wait("connected", 5, since=mark)
+        return phone
+
+    def replug(self):
+        self.connect(0)
+        self.sim.unplug()
+        self.sim.plug_in()
+        return self.connect(self.record.mark())
+
+    def test_one_silent_connection_is_closed_once_and_reported(self):
+        self.replug()
+        self.record.wait("line_reset", 3)
+        phone = self.connect(self.record.mark())
+        phone.send("AT")
+        phone.until(b"OK")
+        time.sleep(0.6)
+        self.assertEqual(self.sim.resets, 1)
+        self.assertEqual(len(self.record.find("line_reset")), 1)
+        self.assertEqual(self.record.find("phone_silent"), [])
+
+    def test_a_second_silent_connection_is_the_phones_fault(self):
+        self.replug()
+        self.record.wait("line_reset", 3)
+        self.connect(self.record.mark())
+        self.record.wait("phone_silent", 3)
+        self.record.never("line_reset", 0.6, since=self.record.mark())
+        self.assertEqual(self.sim.resets, 1)
+
+    def test_a_phone_that_speaks_is_left_alone(self):
+        phone = self.replug()
+        phone.send("AT")
+        phone.until(b"OK")
+        self.record.never("line_reset", 0.6)
+
+    def test_a_first_connection_is_never_reset(self):
+        """QEMU has nothing held back then, so silence can only be the phone's."""
+        self.connect(0)
+        self.record.never("line_reset", 0.6)
+        self.assertEqual(self.sim.resets, 0)
+
+    def test_a_new_machine_starts_afresh(self):
+        self.connect(0)
+        self.sim.unplug()
+        self.sim.plug_in()
+        self.sim.new_machine()
+        self.connect(self.record.mark())
+        self.record.never("line_reset", 0.6)
+
+    def test_everything_sent_before_closing_is_read(self):
+        phone = self.connect(0)
+        for count in range(1, 30):
+            phone.send(f"AT+X{count}")
+        self.sim.unplug()
+        self.assertEqual(len(self.record.find("command")), 29)
+
+
 if __name__ == "__main__":
     unittest.main()
