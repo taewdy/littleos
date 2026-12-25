@@ -2,9 +2,11 @@
 //! contacts they choose. Drive it like [`crate::phone::Phone`], with one
 //! addition: look for a waiting request between any two actions, so that a
 //! `Revoke` stops messages that have not been handed to the phone service yet.
+//! Those that wait there are cancelled before a `Revoke` is confirmed. Only what
+//! the modem is already sending can still arrive.
 use crate::at::SECOND;
 use crate::{Now, date};
-use alloc::collections::VecDeque;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -18,7 +20,7 @@ use littleos_proto::{
 
 /// Fits the phone service's outbox with room for the person's own messages.
 pub const MAX_RECIPIENTS: usize = 10;
-const DATA_RETRY: u64 = 5 * SECOND;
+const RETRY: u64 = 5 * SECOND;
 /// After a failed share, unless the interval is due later anyway.
 const SHARE_RETRY: u64 = 5 * 60 * SECOND;
 const DEFAULT_INTERVAL: u16 = 60;
@@ -60,6 +62,12 @@ pub struct Sharer {
     load_at: Option<u64>,
     /// Sharing is off here, but the data service could not be told yet.
     unsaved_off: bool,
+    /// Messages that wait in the phone service must be cancelled, at this time.
+    /// Until that is done nothing new is shared.
+    cancel_at: Option<u64>,
+    /// The numbers of the recipients when the person agreed, or when this
+    /// service started. Another number may be another person.
+    numbers: BTreeMap<Id, String>,
     due_at: Option<u64>,
     /// The person asked for a share that has not started yet.
     share_now: bool,
@@ -80,18 +88,33 @@ enum Asked {
 }
 
 enum Job {
-    Load,
+    /// Cancels what waits in the phone service.
+    Cancel,
+    Load(Load),
     Configure {
         token: u64,
         wanted: Sharing,
-        /// How many recipients are known to exist.
-        checked: usize,
+        /// Those that exist, in the order of `wanted`.
+        numbers: Vec<String>,
     },
-    /// Stores that sharing is off.
+    /// Cancels what waits in the phone service and stores that sharing is off.
     Off {
         token: Option<u64>,
+        /// Why it could not be cancelled.
+        fault: Option<Fault>,
+        /// Whether that was tried.
+        tried: bool,
     },
     Share(Share),
+}
+
+#[derive(Default)]
+struct Load {
+    sharing: Option<Sharing>,
+    /// Recipients still to be compared with what was agreed.
+    unchecked: VecDeque<Id>,
+    /// A recipient is gone or has another number.
+    dropped: bool,
 }
 
 struct Share {
@@ -136,6 +159,9 @@ impl Sharer {
             last_fault: None,
             load_at: Some(now.monotonic),
             unsaved_off: false,
+            // A restart may have hidden a change of recipients.
+            cancel_at: Some(now.monotonic),
+            numbers: BTreeMap::new(),
             due_at: None,
             share_now: false,
             not_before: 0,
@@ -201,7 +227,11 @@ impl Sharer {
         if self.job.is_some() || self.asked != Asked::Nothing {
             return None;
         }
-        [self.load_at, self.due_at].into_iter().flatten().min()
+        let due_at = self.due_at.filter(|_| self.cancel_at.is_none());
+        [self.load_at, due_at, self.cancel_at]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     fn on_request(
@@ -259,10 +289,18 @@ impl Sharer {
                     return Err(Fault::Unavailable);
                 }
                 self.cancel_job();
+                let changed = |old: &Sharing| {
+                    old.recipients
+                        .iter()
+                        .any(|id| !wanted.recipients.contains(id))
+                };
+                if self.sharing.as_ref().is_some_and(changed) {
+                    self.cancel_at = Some(self.now.monotonic);
+                }
                 self.job = Some(Job::Configure {
                     token,
                     wanted,
-                    checked: 0,
+                    numbers: Vec::new(),
                 });
                 Ok(None)
             }
@@ -274,12 +312,18 @@ impl Sharer {
         self.cancel_job();
         self.sharing = Some(sharing);
         self.unsaved_off = true;
+        self.cancel_at = Some(self.now.monotonic);
+        self.numbers.clear();
         self.last_fault = None;
         self.due_at = None;
         self.share_now = false;
         self.not_before = 0;
         self.load_at = None;
-        self.job = Some(Job::Off { token });
+        self.job = Some(Job::Off {
+            token,
+            fault: None,
+            tried: false,
+        });
         self.notify();
     }
 
@@ -294,11 +338,15 @@ impl Sharer {
             self.asked = Asked::Stale;
         }
         match job {
-            Job::Configure { token, .. } | Job::Off { token: Some(token) } => {
+            Job::Configure { token, .. }
+            | Job::Off {
+                token: Some(token), ..
+            } => {
                 self.reply(token, LocationReply::Fault(Fault::WrongState));
             }
-            Job::Load => self.load_at = Some(self.now.monotonic),
-            Job::Off { token: None } | Job::Share(_) => {}
+            Job::Load(_) => self.load_at = Some(self.now.monotonic),
+            // The time is still set.
+            Job::Cancel | Job::Off { token: None, .. } | Job::Share(_) => {}
         }
     }
 
@@ -322,10 +370,18 @@ impl Sharer {
         if self.job.is_none() {
             if self.load_at.take_if(|at| time >= *at).is_some() {
                 self.job = Some(if self.unsaved_off {
-                    Job::Off { token: None }
+                    Job::Off {
+                        token: None,
+                        fault: None,
+                        tried: self.cancel_at.is_none(),
+                    }
                 } else {
-                    Job::Load
+                    Job::Load(Load::default())
                 });
+            } else if self.cancel_at.is_some() {
+                if self.cancel_at.is_some_and(|at| time >= at) {
+                    self.job = Some(Job::Cancel);
+                }
             } else if self.due_at.take_if(|at| time >= *at).is_some() {
                 self.share_now = false;
                 self.job = Some(Job::Share(Share {
@@ -358,12 +414,20 @@ impl Sharer {
             })
         };
         Some(match self.job.as_ref()? {
-            Job::Load => Action::Data(DataRequest::GetSharing),
+            Job::Cancel | Job::Off { tried: false, .. } => {
+                Action::Phone(PhoneRequest::CancelQueued)
+            }
+            Job::Load(load) => match (&load.sharing, load.unchecked.front()) {
+                (None, _) => Action::Data(DataRequest::GetSharing),
+                (_, Some(id)) => Action::Data(DataRequest::GetContact { id: *id }),
+                (Some(sharing), None) => set(sharing),
+            },
             Job::Off { .. } => set(self.sharing.as_ref()?),
             Job::Configure {
-                wanted, checked, ..
-            } => match wanted.recipients.get(*checked) {
+                wanted, numbers, ..
+            } => match wanted.recipients.get(numbers.len()) {
                 Some(id) => Action::Data(DataRequest::GetContact { id: *id }),
+                None if self.cancel_at.is_some() => Action::Phone(PhoneRequest::CancelQueued),
                 None => set(wanted),
             },
             Job::Share(share) => match share.step {
@@ -384,33 +448,43 @@ impl Sharer {
             _ => None,
         };
         match self.job.take() {
-            None => {}
-            Some(Job::Load) => match reply {
-                DataReply::Sharing(sharing) => self.apply(sharing),
-                _ => self.load_later(),
-            },
-            Some(Job::Off { token }) => {
+            None | Some(Job::Cancel) => {}
+            Some(Job::Load(load)) => self.loaded(load, reply),
+            Some(Job::Off {
+                token,
+                fault: not_cancelled,
+                ..
+            }) => {
                 match fault {
                     None => self.unsaved_off = false,
                     Some(_) => self.load_later(),
                 }
+                let fault = fault.or(not_cancelled);
+                self.last_fault = fault;
                 self.finish_request(token, fault);
+                self.notify();
             }
             Some(Job::Configure {
                 token,
                 wanted,
-                checked,
+                mut numbers,
             }) => match reply {
-                DataReply::Contact(_) if checked < wanted.recipients.len() => {
+                DataReply::Contact(contact) if numbers.len() < wanted.recipients.len() => {
+                    let agreed = self.numbers.get(&contact.id);
+                    if agreed.is_some_and(|n| *n != contact.number) {
+                        self.cancel_at = Some(self.now.monotonic);
+                    }
+                    numbers.push(contact.number);
                     self.job = Some(Job::Configure {
                         token,
                         wanted,
-                        checked: checked + 1,
+                        numbers,
                     });
                 }
-                DataReply::Done if checked == wanted.recipients.len() => {
+                DataReply::Done if numbers.len() == wanted.recipients.len() => {
                     self.last_fault = None;
                     self.not_before = 0;
+                    self.numbers = wanted.recipients.iter().copied().zip(numbers).collect();
                     self.apply(wanted);
                     self.finish_request(Some(token), None);
                 }
@@ -424,6 +498,59 @@ impl Sharer {
         }
     }
 
+    fn loaded(&mut self, mut load: Load, reply: DataReply) {
+        match (reply, &mut load.sharing) {
+            (DataReply::Sharing(sharing), None) => {
+                if sharing.enabled {
+                    load.unchecked = sharing.recipients.iter().copied().collect();
+                }
+                // Dropped by the data service.
+                let gone = |old: &Sharing| {
+                    let kept = |id: &Id| sharing.enabled && sharing.recipients.contains(id);
+                    old.enabled && !old.recipients.iter().all(kept)
+                };
+                if self.sharing.as_ref().is_some_and(gone) {
+                    self.cancel_at = Some(self.now.monotonic);
+                }
+                self.numbers.retain(|id, _| sharing.recipients.contains(id));
+                load.sharing = Some(sharing);
+            }
+            (DataReply::Contact(contact), Some(_)) => {
+                load.unchecked.pop_front();
+                let number = contact.number;
+                let agreed = self.numbers.entry(contact.id);
+                if *agreed.or_insert_with(|| number.clone()) != number {
+                    self.drop_recipient(&mut load, contact.id);
+                }
+            }
+            (DataReply::Fault(Fault::NotFound), Some(_)) if !load.unchecked.is_empty() => {
+                if let Some(id) = load.unchecked.pop_front() {
+                    self.drop_recipient(&mut load, id);
+                }
+            }
+            // What was dropped is stored.
+            (DataReply::Done, Some(_)) if load.unchecked.is_empty() => load.dropped = false,
+            _ => return self.load_later(),
+        }
+        match load.sharing.take() {
+            Some(sharing) if load.unchecked.is_empty() && !load.dropped => self.apply(sharing),
+            sharing => {
+                load.sharing = sharing;
+                self.job = Some(Job::Load(load));
+            }
+        }
+    }
+
+    /// The person agreed to share with somebody who is no longer there.
+    fn drop_recipient(&mut self, load: &mut Load, gone: Id) {
+        load.dropped = true;
+        self.cancel_at = Some(self.now.monotonic);
+        for sharing in load.sharing.iter_mut().chain(&mut self.sharing) {
+            sharing.recipients.retain(|id| *id != gone);
+            sharing.enabled &= !sharing.recipients.is_empty();
+        }
+    }
+
     fn finish_request(&mut self, token: Option<u64>, fault: Option<Fault>) {
         if let Some(token) = token {
             self.reply(
@@ -434,7 +561,7 @@ impl Sharer {
     }
 
     fn load_later(&mut self) {
-        self.load_at = Some(self.now.monotonic.saturating_add(DATA_RETRY));
+        self.load_at = Some(self.now.monotonic.saturating_add(RETRY));
     }
 
     fn apply(&mut self, sharing: Sharing) {
@@ -469,8 +596,10 @@ impl Sharer {
     }
 
     fn on_phone(&mut self, reply: PhoneReply) {
-        let Some(Job::Share(mut share)) = self.job.take() else {
-            return;
+        let mut share = match self.job.take() {
+            Some(Job::Share(share)) => share,
+            Some(job) => return self.cancelled(job, reply),
+            None => return,
         };
         match (share.step, reply) {
             (Step::Locate, PhoneReply::Position(fix)) => {
@@ -492,6 +621,38 @@ impl Sharer {
                     _ => self.share_finished(share),
                 }
             }
+        }
+    }
+
+    /// The phone service answered `CancelQueued`.
+    fn cancelled(&mut self, job: Job, reply: PhoneReply) {
+        let failure = match reply {
+            PhoneReply::Cancelled { .. } => None,
+            PhoneReply::Fault(fault) => Some(fault),
+            _ => Some(Fault::Unavailable),
+        };
+        let again = self.now.monotonic.saturating_add(RETRY);
+        self.cancel_at = failure.map(|_| again);
+        match (job, failure) {
+            (Job::Off { token, .. }, fault) => {
+                self.job = Some(Job::Off {
+                    token,
+                    fault,
+                    tried: true,
+                });
+            }
+            // Nothing is changed, so the person can try again.
+            (Job::Configure { token, .. }, Some(fault)) => {
+                self.finish_request(Some(token), Some(fault));
+            }
+            (job @ Job::Configure { .. }, None) => self.job = Some(job),
+            (_, None) if !self.unsaved_off && self.sharing.as_ref().is_some_and(|s| !s.enabled) => {
+                // A `Revoke` that could not be confirmed is complete now.
+                if self.last_fault.take().is_some() {
+                    self.notify();
+                }
+            }
+            _ => {}
         }
     }
 
@@ -517,6 +678,11 @@ impl Sharer {
             }
             (Step::Record, DataReply::Done) => share.step = Step::Contact,
             (Step::Contact, DataReply::Contact(contact)) => {
+                if self.numbers.get(&contact.id) != Some(&contact.number) {
+                    // Changed since. Find out what else did.
+                    self.load_at = Some(self.now.monotonic);
+                    return self.next_recipient(share);
+                }
                 let request = PhoneRequest::SendSms {
                     number: contact.number,
                     text: share.text.clone(),

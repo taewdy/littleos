@@ -23,6 +23,11 @@ struct Rig {
     position: PhoneReply,
     sms: PhoneReply,
     sent: Vec<(String, String)>,
+    /// Whom the messages are for that the phone service has not sent yet.
+    waiting: Vec<String>,
+    cancelled: usize,
+    /// Fails `CancelQueued`.
+    phone_fault: Option<Fault>,
     replies: Vec<(u64, LocationReply)>,
     /// Contacts whose number has been read.
     read: Vec<Id>,
@@ -78,6 +83,9 @@ impl Rig {
             position: PhoneReply::Position(FIX),
             sms: PhoneReply::Queued(1),
             sent: vec![],
+            waiting: vec![],
+            cancelled: 0,
+            phone_fault: None,
             replies: vec![],
             read: vec![],
             done: 0,
@@ -130,10 +138,19 @@ impl Rig {
                     PhoneRequest::Position => self.position.clone(),
                     PhoneRequest::SendSms { number, text } => {
                         if matches!(self.sms, PhoneReply::Queued(_)) {
-                            self.sent.push((number, text));
+                            self.sent.push((number.clone(), text));
+                            self.waiting.push(number);
                         }
                         self.sms.clone()
                     }
+                    PhoneRequest::CancelQueued => match self.phone_fault {
+                        Some(fault) => PhoneReply::Fault(fault),
+                        None => {
+                            self.waiting.clear();
+                            self.cancelled += 1;
+                            PhoneReply::Cancelled { in_flight: 0 }
+                        }
+                    },
                     _ => panic!(),
                 };
                 self.sharer.phone_reply(reply, self.now());
@@ -355,6 +372,7 @@ fn revoking_at_any_moment_stops_everything_not_handed_over() {
         total += handed_over;
         assert_eq!(rig.ask(LocationRequest::Revoke), LocationReply::Done);
         assert_eq!(rig.sent.len(), handed_over, "after {steps} steps");
+        assert!(rig.waiting.is_empty(), "after {steps} steps");
         assert!(!rig.stored.enabled && rig.stored.recipients.is_empty());
         rig.wait(3000 * MINUTE);
         assert_eq!(rig.sent.len(), handed_over);
@@ -450,6 +468,125 @@ fn a_deleted_contact_gets_nothing() {
     rig.run();
     rig.wait(600 * MINUTE);
     assert!(rig.sent.is_empty());
+}
+
+#[test]
+fn revoking_is_confirmed_only_when_nothing_waits_any_more() {
+    for storage in [None, Some(Fault::Storage)] {
+        let mut rig = Rig::new(on(Some(WALL)));
+        rig.ask(LocationRequest::ShareNow);
+        assert_eq!(rig.waiting.len(), 2);
+        rig.phone_fault = Some(Fault::Unavailable);
+        rig.data_fault = storage;
+        let refused = LocationReply::Fault(storage.unwrap_or(Fault::Unavailable));
+        assert_eq!(rig.ask(LocationRequest::Revoke), refused);
+        assert!(rig.fault().is_some());
+        assert_eq!(rig.stored.enabled, storage.is_some());
+        rig.wait(60 * MINUTE);
+        assert!(rig.fault().is_some());
+        assert_eq!(rig.sent.len(), 2, "off all the same");
+        // It is finished as soon as that is possible, without another request.
+        rig.phone_fault = None;
+        rig.data_fault = None;
+        rig.wait(6 * SECOND);
+        assert!(rig.waiting.is_empty() && !rig.stored.enabled);
+        assert_eq!(rig.fault(), None);
+    }
+}
+
+#[test]
+fn a_change_of_recipients_cancels_what_waits() {
+    let shared = || {
+        let mut rig = Rig::new(on(Some(WALL)));
+        rig.ask(LocationRequest::ShareNow);
+        assert_eq!(rig.waiting.len(), 2);
+        rig
+    };
+    // Removed by the person.
+    let mut rig = shared();
+    assert_eq!(rig.configure(true, vec![1], 30), LocationReply::Done);
+    assert!(rig.waiting.is_empty());
+    // Not confirmed while the phone service cannot be reached.
+    let mut rig = shared();
+    rig.phone_fault = Some(Fault::Unavailable);
+    assert_eq!(
+        rig.configure(true, vec![1], 30),
+        LocationReply::Fault(Fault::Unavailable)
+    );
+    assert_eq!(rig.stored.recipients, [1, 2]);
+    rig.phone_fault = None;
+    rig.wait(6 * SECOND);
+    assert!(rig.waiting.is_empty());
+    // Somebody added, or another interval, stops nothing.
+    let mut rig = shared();
+    assert_eq!(rig.configure(true, vec![1, 2, 3], 60), LocationReply::Done);
+    assert_eq!(rig.waiting.len(), 2);
+
+    // Deleted, or with another number, whether or not the data service has
+    // taken it off the list.
+    for dropped in [false, true] {
+        for deleted in [false, true] {
+            let mut rig = shared();
+            if deleted {
+                rig.contacts.retain(|c| c.id != 2);
+            } else {
+                rig.contacts[1].number = "+15550100".into();
+            }
+            if dropped {
+                rig.stored.recipients = vec![1];
+            }
+            rig.sharer.data_changed(rig.now());
+            rig.run();
+            assert!(rig.waiting.is_empty(), "{dropped} {deleted}");
+            assert_eq!(rig.stored.recipients, [1]);
+            rig.sent.clear();
+            rig.ask(LocationRequest::ShareNow);
+            assert_eq!(rig.sent.len(), 1);
+        }
+    }
+    // The last one gone turns it off.
+    let mut rig = shared();
+    rig.contacts.clear();
+    rig.sharer.data_changed(rig.now());
+    rig.run();
+    assert!(!rig.stored.enabled && rig.waiting.is_empty());
+    // An unrelated change stops nothing.
+    let mut rig = shared();
+    rig.contacts[7].number = "+15550100".into();
+    rig.contacts[0].name = "Renamed".into();
+    rig.sharer.data_changed(rig.now());
+    rig.run();
+    assert_eq!(rig.waiting.len(), 2);
+    // Agreeing to the new number is possible.
+    rig.contacts[0].number = "+15550101".into();
+    rig.configure(true, vec![1], 30);
+    rig.sent.clear();
+    rig.ask(LocationRequest::ShareNow);
+    assert_eq!(rig.sent[0].0, "+15550101");
+}
+
+#[test]
+fn a_number_that_changes_during_a_share_is_not_used() {
+    let mut rig = Rig::new(on(Some(WALL)));
+    rig.begin(LocationRequest::ShareNow);
+    rig.contacts[1].number = "+15550100".into();
+    rig.run();
+    assert_eq!(rig.sent.len(), 1);
+    assert_eq!(rig.stored.recipients, [1]);
+}
+
+#[test]
+fn a_restart_cancels_what_the_last_run_left() {
+    let mut rig = Rig::new(on(Some(WALL)));
+    assert_eq!(rig.cancelled, 1);
+    rig.phone_fault = Some(Fault::Unavailable);
+    rig.sharer = Sharer::new(rig.now());
+    rig.run();
+    rig.ask(LocationRequest::ShareNow);
+    assert!(rig.sent.is_empty(), "nothing new before that is done");
+    rig.phone_fault = None;
+    rig.wait(6 * SECOND);
+    assert_eq!((rig.cancelled, rig.sent.len()), (2, 2));
 }
 
 #[test]
