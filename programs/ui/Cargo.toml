@@ -13,3 +13,4 @@ bench = false
 
 [dependencies]
 rt = { path = "../rt" }
+littleos-ui = { path = "../../crates/ui" }

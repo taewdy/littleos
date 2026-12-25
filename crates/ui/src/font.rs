@@ -104,7 +104,13 @@ impl Face {
     }
 
     fn advance(self, glyph: Option<u16>) -> i32 {
-        glyph.map_or(EM * 5 / 8, |g| self.bits(g).take(11) as i32)
+        let Some(glyph) = glyph else {
+            return EM * 5 / 8;
+        };
+        // The first 11 bits, without the bit reader: layout asks very often.
+        let at = self.bits(glyph).at / 8;
+        let byte = |i| i32::from(self.data().get(i).copied().unwrap_or(0));
+        byte(at) << 3 | byte(at + 1) >> 5
     }
 
     fn outline(self, glyph: u16, size: i32, shift: i32) -> Path {

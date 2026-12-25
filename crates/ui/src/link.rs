@@ -202,15 +202,20 @@ impl Feed {
         self.wanted = self.stale;
     }
 
-    /// Tries again after 1, 2, 4, 8 and then every 15 seconds.
+    /// Failed for longer than a service takes to start.
+    pub fn is_down(&self) -> bool {
+        self.failures >= 3
+    }
+
+    /// Tries again after 1/4, 1/2, 1, 2, 4, 8 and then every 15 seconds.
     pub fn fail(&mut self, now: u64) {
         self.wanted = true;
         self.failed = true;
         self.stale = true;
         self.partial = false;
-        let wait = (1u64 << self.failures.min(4)).min(15);
+        let wait = ((SECOND / 4) << self.failures.min(6)).min(15 * SECOND);
         self.failures += 1;
-        self.retry_at = now.saturating_add(wait * SECOND);
+        self.retry_at = now.saturating_add(wait);
     }
 
     pub fn deadline(&self) -> Option<u64> {
@@ -246,6 +251,8 @@ impl<T> Default for Paged<T> {
 }
 
 pub const PAGE: usize = 16;
+/// Entries of a history kept in memory at once. Texts can be 600 characters.
+pub const HISTORY: usize = 300;
 
 impl<T: Entry + Clone> Paged<T> {
     /// Starts over, to end with at least `goal` entries if there are as many.
@@ -267,7 +274,12 @@ impl<T: Entry + Clone> Paged<T> {
     }
 
     pub fn has_more(&self) -> bool {
-        self.items.len() < self.total
+        self.items.len() < self.total && self.items.len() < HISTORY
+    }
+
+    /// Whether some entries exist but will not be fetched.
+    pub fn is_cut(&self) -> bool {
+        self.items.len() < self.total && self.items.len() >= HISTORY
     }
 
     /// Adds a page. True when the list is complete enough to show.

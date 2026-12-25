@@ -57,6 +57,8 @@ const RADIUS: i32 = 18;
 const INSET: i32 = 12;
 const HEADER: i32 = 80;
 const PAD_KEY: i32 = 66;
+/// Keeps the hint of an empty field clear of the caret.
+const CARET_GAP: i32 = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Style {
@@ -223,7 +225,8 @@ impl<'a> Ui<'a> {
         self.view.items.push(Item {
             act,
             rect,
-            label: label.into(),
+            // Enough to tell items apart; texts can be long.
+            label: label.chars().take(64).collect(),
             focusable,
             scrolls,
         });
@@ -561,7 +564,7 @@ impl<'a> Ui<'a> {
         let inset = (rect.h - shown * line) / 2;
         if editor.is_empty() {
             self.text(
-                (x, rect.y + inset, w),
+                (x + CARET_GAP, rect.y + inset, w - CARET_GAP),
                 Align::Left,
                 (face, size),
                 self.t.soft,
@@ -756,6 +759,9 @@ impl<'a> Ui<'a> {
                     for call in &app.calls.items {
                         self.call_row(call);
                     }
+                    if app.calls.is_cut() {
+                        self.say(false, self.t.soft, S::OlderCalls.get(self.lang));
+                    }
                 }
                 self.end();
             }
@@ -779,6 +785,9 @@ impl<'a> Ui<'a> {
                 if self.list_state(Topic::Threads, app.threads.items.len(), S::NoMessages) {
                     for thread in &app.threads.items {
                         self.thread_row(thread);
+                    }
+                    if app.threads.is_cut() {
+                        self.say(false, self.t.soft, S::OlderCalls.get(self.lang));
                     }
                 }
                 self.end();
@@ -1251,13 +1260,14 @@ impl<'a> Ui<'a> {
         let mut y = area.y + 16;
         if text.is_empty() {
             self.label(
-                (MARGIN, y + 10, inner),
+                (MARGIN + CARET_GAP, y + 10, inner - CARET_GAP),
                 Align::Left,
                 (Face::Regular, self.m.body),
                 t.soft,
                 hint,
             );
-            self.op(Rect::new(MARGIN, y + 54, 26, 3), t.ink, Shape::Fill);
+            let caret = Rect::new(MARGIN, y + 10, 3, Face::Regular.line_height(self.m.body));
+            self.op(caret, t.ink, Shape::Fill);
         } else {
             let size = [50, 42, 34, 28]
                 .into_iter()
@@ -1613,6 +1623,9 @@ impl<'a> Ui<'a> {
         let after = core::mem::replace(&mut self.view.items, items);
         self.begin(STATUS + HEADER, bottom);
         if self.list_state(Topic::Messages, app.messages.items.len(), S::NoTexts) {
+            if app.messages.is_cut() {
+                self.say(false, self.t.soft, S::OlderHidden.get(self.lang));
+            }
             let mut day = None;
             for message in app.messages.items.iter().rev() {
                 let offset = app.settings().utc_offset_minutes;
@@ -1668,11 +1681,6 @@ impl<'a> Ui<'a> {
             &message.text
         };
         let lines = wrap(Face::Regular, size, text, widest - 36);
-        let used = lines
-            .iter()
-            .map(|&(a, b)| width(Face::Regular, size, text[a..b].trim_end()))
-            .max()
-            .unwrap_or(0);
         let small = Face::Regular.line_height(self.m.small);
         let failed = message.state == MessageState::Failed;
         let note: Cow<str> = match message.state {
@@ -1709,6 +1717,11 @@ impl<'a> Ui<'a> {
         if !self.visible(whole) {
             return;
         }
+        let used = lines
+            .iter()
+            .map(|&(a, b)| width(Face::Regular, size, text[a..b].trim_end()))
+            .max()
+            .unwrap_or(0);
         let w = used + 36;
         let x = if mine { whole.right() - w } else { whole.x };
         let area = Rect::new(x, whole.y, w, h);

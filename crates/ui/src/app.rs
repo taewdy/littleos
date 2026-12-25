@@ -678,7 +678,7 @@ impl App {
     }
 
     pub(crate) fn sharing_unsure(&self) -> bool {
-        self.feed(Topic::Sharing).failed && self.sharing.is_none()
+        self.feed(Topic::Sharing).is_down() && self.sharing.is_none()
     }
 
     pub(crate) fn chosen_recipients(&self) -> &[Id] {

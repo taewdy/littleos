@@ -653,6 +653,43 @@ fn text_by_touch_in_korean() {
     );
 }
 
+/// The drawn key is smaller than the area that answers to it.
+#[test]
+fn every_typing_key_can_be_touched_over_at_least_64_pixels() {
+    let mut p = lived_in();
+    p.tap("Messages");
+    p.tap("Mina Park");
+    p.tap("Write a message");
+    let mut pads = 0;
+    for _ in 0..4 {
+        let d = p.see();
+        let keys: Vec<_> = d
+            .targets
+            .iter()
+            .filter(|t| t.2.y > 400 && t.2.w <= 160)
+            .collect();
+        assert!(keys.len() >= 16, "{d:#?}");
+        for (label, seen, whole) in keys {
+            assert!(whole.w >= 64 && whole.h >= 64, "{label} {whole:?}");
+            assert_eq!(seen, whole, "{label} is partly hidden");
+        }
+        pads += 1;
+        let mode = ["Abc", "abc", "ABC", "123", "가나다"]
+            .into_iter()
+            .find(|m| d.targets.iter().any(|t| t.0 == *m && t.2.y < 720));
+        p.tap(mode.unwrap_or_else(|| panic!("no mode key in {d:#?}")));
+    }
+    assert_eq!(pads, 4);
+    // The very corner of a key works, right beside its neighbours.
+    let mut p = lived_in();
+    p.tap("Phone");
+    p.tap("Dial a number");
+    let five = p.target("5");
+    p.tap_at(five.x + 1, five.y + 1);
+    p.tap_at(five.right() - 2, five.bottom() - 2);
+    p.sees("55");
+}
+
 #[test]
 fn a_failed_message_is_retried_both_ways() {
     for touch in [false, true] {
@@ -959,6 +996,28 @@ fn long_histories_load_as_they_are_read() {
     assert!(p.see().targets.iter().any(|t| t.0 == "Message 0"));
 }
 
+/// Memory is limited, so a very long history is cut and says so.
+#[test]
+fn a_huge_history_stays_bounded() {
+    let mut services = Services::empty();
+    for i in 0..1000u32 {
+        services.messages.push(Message {
+            id: i + 1,
+            number: MINA.into(),
+            text: format!("Message {i}"),
+            time: NOW - u64::from(1000 - i) * 60,
+            state: MessageState::ReceivedRead,
+        });
+    }
+    let mut p = Phone::new(services);
+    p.keys(&[DOWN, SELECT, DOWN, SELECT]);
+    for _ in 0..305 {
+        p.key(UP);
+    }
+    p.sees("Older messages are kept but not shown here.");
+    assert!(p.services.log.len() < 100);
+}
+
 // Settings
 
 #[test]
@@ -1077,6 +1136,45 @@ fn sharing_is_chosen_shown_everywhere_and_stopped() {
     p.sees("Sharing stopped.");
     assert!(!p.services.sharing.enabled && p.services.sharing.recipients.is_empty());
     assert!(!p.see().texts.iter().any(|t| t == "Sharing location"));
+}
+
+/// Read aloud, for every choice in both languages.
+#[test]
+fn sharing_question_reads_well_for_every_interval() {
+    let choices = [
+        ("every 15 min", "15분마다"),
+        ("every 30 min", "30분마다"),
+        ("every hour", "1시간마다"),
+        ("every 2 hours", "2시간마다"),
+        ("every 4 hours", "4시간마다"),
+        ("every 8 hours", "8시간마다"),
+        ("every 12 hours", "12시간마다"),
+        ("once a day", "하루에 한 번"),
+    ];
+    let minutes = [15, 30, 60, 120, 240, 480, 720, 1440];
+    for (minutes, (english, korean)) in minutes.into_iter().zip(choices) {
+        for language in [Language::English, Language::Korean] {
+            let mut services = lived_in().services;
+            services.settings.language = language;
+            services.sharing.recipients = vec![1];
+            services.sharing.interval_minutes = minutes;
+            let mut p = Phone::new(services);
+            p.keys(&[DOWN, DOWN, DOWN, SELECT]);
+            if language == Language::English {
+                p.pick("Location sharing");
+                p.pick("Start sharing");
+                p.sees(&format!(
+                    "Dad will get a text with your location now, then {english} until you stop."
+                ));
+            } else {
+                p.pick("위치 공유");
+                p.pick("공유 시작");
+                p.sees(&format!(
+                    "Dad에게 지금 내 위치를 문자로 보내고, 중지할 때까지 {korean} 보냅니다."
+                ));
+            }
+        }
+    }
 }
 
 #[test]

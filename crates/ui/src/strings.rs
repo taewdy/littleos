@@ -49,7 +49,7 @@ strings! {
     DialNumber: "Dial a number", "번호 누르기";
     Dial: "Dial", "번호 누르기";
     NoCalls: "No calls yet.", "통화 기록이 없습니다.";
-    EnterNumber: "Enter a number", "번호를 입력하세요";
+    EnterNumber: "Enter a number", "번호 입력";
     Call: "Call", "전화 걸기";
     NotDialable: "Enter a number to call.", "전화할 번호를 입력하세요.";
     NoService: "No service", "서비스 없음";
@@ -168,6 +168,8 @@ strings! {
     Stopping: "Stopping…", "중지하는 중…";
     TooManyPeople: "You can choose up to 10 people.", "최대 10명까지 선택할 수 있습니다.";
     NoCodes: "Codes with * or # don't work on this phone.", "이 전화에서는 *나 #이 들어간 코드를 쓸 수 없습니다.";
+    OlderHidden: "Older messages are kept but not shown here.", "이전 메시지는 보관되어 있지만 여기에 표시되지 않습니다.";
+    OlderCalls: "Older entries are not shown.", "이전 항목은 표시되지 않습니다.";
     Working: "One moment…", "잠시만요…";
 }
 
@@ -281,7 +283,7 @@ pub fn sharing_ask(names: &str, minutes: u16, language: Language) -> String {
     match language {
         Language::English => {
             format!(
-                "{names} will get a text with your location now, then: {}, until you stop it.",
+                "{names} will get a text with your location now, then {} until you stop.",
                 often.to_lowercase()
             )
         }

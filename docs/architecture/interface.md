@@ -16,12 +16,12 @@ A screen is a flat list of drawing steps. Comparing the new list with the last o
 
 ## Services that fail
 
-- State that is only read (settings, counts, status, lists) is asked for again after 1, 2, 4, 8 and then every 15 seconds. Old lists stay on the screen and say that they may be out of date.
+- State that is only read (settings, counts, status, lists) is asked for again after 1/4, 1/2, 1, 2, 4, 8 and then every 15 seconds. Old lists stay on the screen and say that they may be out of date.
 - Each request says how long to wait: 1.5 seconds for reads, 8 for actions and 12 for stopping location sharing. Actions (dial, send, save, delete, sharing) are never repeated by themselves. If the action may have happened, the message says to check first.
 - A text stays in its field until the phone service has accepted it. Drafts survive calls, locking and leaving the conversation, but not a restart of the interface.
 - Settings cannot be changed until they have been read, because one change saves all of them.
 - Sharing shows as on until the service confirms that it stopped.
-- If the location service is down, the data service is asked whether sharing is on. If neither answers, the status bar says "Sharing unknown".
+- If the location service is down, the data service is asked whether sharing is on. If neither answers three times in a row, the status bar says "Sharing unknown".
 
 **Dialling is never blocked by what the phone believes about its network, SIM or modem.** Any valid number is sent to the phone service, and the result is shown. This keeps emergency numbers reachable when that belief is wrong. Tests cover every `Registration` with every signal level.
 

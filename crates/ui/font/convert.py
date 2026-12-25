@@ -156,7 +156,9 @@ def convert(path, points):
 
 
 def main():
-    folder, check = pathlib.Path(sys.argv[1]), "--check" in sys.argv[2:]
+    if len(sys.argv) not in (2, 3) or sys.argv[1].startswith("-") or sys.argv[2:] not in ([], ["--check"]):
+        raise SystemExit(__doc__)
+    folder, check = pathlib.Path(sys.argv[1]), bool(sys.argv[2:])
     folder.mkdir(parents=True, exist_ok=True)
     for weight, expected in SOURCES.items():
         path = folder / f"Pretendard-{weight}.ttf"
