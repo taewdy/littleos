@@ -89,7 +89,7 @@ strings! {
     Sending: "Sending…", "보내는 중…";
     Sent: "Sent", "보냄";
     Delivered: "Delivered", "전달됨";
-    NotSent: "Not sent. Select to try again.", "전송 실패. 선택하면 다시 보냅니다.";
+    NotDelivered: "Not delivered. Select to try again.", "전달 안 됨. 선택하면 다시 보냅니다.";
     Retrying: "Trying again…", "다시 보내는 중…";
     SendFailed: "Not sent. Your text is still here.", "보내지 못했습니다. 쓴 내용은 그대로 있습니다.";
     SendUnsure: "No answer from the phone service. Check the conversation before sending again.", "전화 서비스가 응답하지 않습니다. 다시 보내기 전에 대화를 확인하세요.";

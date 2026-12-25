@@ -1742,7 +1742,7 @@ impl<'a> Ui<'a> {
         if thread.last.state == MessageState::Failed {
             under = format!(
                 "{}: {under}",
-                strings::pick(("Not sent", "전송 실패"), self.lang)
+                strings::pick(("Not delivered", "전달 안 됨"), self.lang)
             );
         }
         let when = if thread.unread > 0 {
@@ -2089,7 +2089,7 @@ impl<'a> Ui<'a> {
             MessageState::Failed if self.app.waiting(|p| *p == Purpose::Retry(message.id)) => {
                 self.s(S::Retrying).into()
             }
-            MessageState::Failed => self.s(S::NotSent).into(),
+            MessageState::Failed => self.s(S::NotDelivered).into(),
         };
         let at = time::clock_line(
             time::local(message.time, self.app.settings().utc_offset_minutes),

@@ -1134,6 +1134,43 @@ fn news_and_warnings_fit_in_every_look() {
     }
 }
 
+/// The service does not say whether the network refused a text or could not
+/// deliver it, so the words have to be true for both.
+#[test]
+fn a_failed_text_is_called_not_delivered_in_every_look() {
+    for theme in [Theme::Light, Theme::Dark, Theme::Terminal] {
+        for (language, line, prefix) in [
+            (
+                Language::English,
+                "Not delivered. Select to try again.",
+                "Not delivered: Can Jun",
+            ),
+            (
+                Language::Korean,
+                "전달 안 됨. 선택하면 다시 보냅니다.",
+                "전달 안 됨: Can Jun",
+            ),
+        ] {
+            for large_text in [true, false] {
+                let mut services = Services::lived_in();
+                services.settings.theme = theme;
+                services.settings.language = language;
+                services.settings.large_text = large_text;
+                let mut p = Phone::new(services);
+                p.keys(&[DOWN, SELECT]);
+                p.sees(prefix);
+                assert!(!p.shows("Not sent") && !p.shows("전송 실패"));
+                check(&mut p, "list with a failed text");
+                p.tap("Mina Park");
+                p.on("conversation");
+                p.sees(line);
+                assert!(!p.shows("Not sent") && !p.shows("전송 실패"));
+                check(&mut p, "failed text");
+            }
+        }
+    }
+}
+
 /// 0105550... and +82105550... are one line only for a Korean SIM.
 #[test]
 fn names_follow_the_country_of_the_sim() {
@@ -1482,7 +1519,7 @@ fn a_failed_message_is_retried_both_ways() {
         }
         let retry = Request::Phone(PhoneRequest::RetrySms { id: 5 });
         assert_eq!(p.services.asked(|r| *r == retry), 1);
-        assert!(!p.shows("Not sent."));
+        assert!(!p.shows("Not delivered."));
         assert!(texts(&p).is_empty(), "a retry is not a second message");
     }
 }
