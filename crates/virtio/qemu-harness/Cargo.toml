@@ -1,0 +1,21 @@
+[package]
+name = "virtio-qemu-harness"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+# Bare-metal test program, kept apart from the hosted workspace.
+[workspace]
+
+[dependencies]
+littleos-virtio = { path = ".." }
+
+[[bin]]
+name = "virtio-qemu-harness"
+path = "src/main.rs"
+test = false
+bench = false
+
+[profile.release]
+panic = "abort"

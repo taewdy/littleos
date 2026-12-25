@@ -276,7 +276,7 @@ fn old_tickets_go_stale_and_the_index_wraps() {
         }
     };
     let mut wait = Pump {
-        limit: u32::MAX,
+        limit: 1_000_000,
         step,
     };
     let old = driver.request_flush(FULL).unwrap();

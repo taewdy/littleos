@@ -175,6 +175,14 @@ fn overlong_config_is_clamped() {
 }
 
 #[test]
+fn a_terminator_is_not_part_of_the_name() {
+    for (raw, name) in [("Pad\0", "Pad"), ("\0", ""), ("", ""), ("Pad", "Pad")] {
+        let fake = device(&[((1, 0), raw.as_bytes().to_vec())]);
+        assert_eq!(open(&fake).name(), name.as_bytes());
+    }
+}
+
+#[test]
 fn unknown_or_malformed_events_are_dropped() {
     let fake = keyboard();
     let mut driver = open(&fake);

@@ -134,6 +134,10 @@ impl<M: Mmio, D: Dma, B: Barrier> Input<M, D, B> {
         for (index, byte) in self.name[..self.name_len].iter_mut().enumerate() {
             *byte = self.core.mmio.read8(CONFIG_DATA + index);
         }
+        // QEMU counts a terminating NUL.
+        if self.name().last() == Some(&0) {
+            self.name_len -= 1;
+        }
         self.identity = Identity::default();
         if self.select(SELECT_IDENTITY, 0) >= 8 {
             let field = |index: usize| self.core.mmio.read16(CONFIG_DATA + 2 * index);
