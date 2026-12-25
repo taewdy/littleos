@@ -91,7 +91,7 @@ python3 run_phone.py --image ELF --approve --references results/candidates
 python3 sheet.py results/candidates
 ```
 
-[sheet.py](sheet.py) joins them into numbered sheets with an index. Look at every one before copying it to `references/`. While collecting, a picture used twice must already match itself. The pictures in `references/` were reviewed by the coordinator on 26 December 2026. They came from builds of 4ae40ab and 0f7a89f.
+[sheet.py](sheet.py) joins them into numbered sheets with an index. Look at every one before copying it to `references/`. While collecting, a picture used twice must already match itself. The pictures in `references/` were reviewed by the coordinator on 26 December 2026. They came from builds of 4ae40ab and 0f7a89f, and those of `hang` from e64eb76 and earlier commits of the same branch.
 
 Every picture must also say what the scenario claims, such as "Call ended", and must not say what would be untrue. [words.py](words.py) reads the screen with the text recognition of macOS for that. It applies while collecting too, so a picture of the wrong screen is never saved as a candidate, and an approved wrong picture still fails. On other systems the runner prints `WORDS NOT CHECKED` and collecting is refused.
 
