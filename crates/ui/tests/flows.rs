@@ -861,6 +861,20 @@ fn one_press_ends_the_call_although_the_phone_service_dies() {
     }
 }
 
+/// A hung service keeps the request for seconds before the kernel ends it.
+#[test]
+fn a_press_shows_at_once_although_nobody_answers() {
+    for call in live_calls() {
+        for touch in [false, true] {
+            let mut p = in_a_call(&call);
+            p.hold_back = Some(|r| matches!(r, Request::Phone(_)));
+            assert!(!p.shows("Ending…"));
+            end_once(&mut p, touch);
+            assert!(p.shows("Ending…"), "{call:?}");
+        }
+    }
+}
+
 /// It accepted the wish and then died with it.
 #[test]
 fn a_hang_up_that_was_accepted_and_forgotten_is_repeated() {

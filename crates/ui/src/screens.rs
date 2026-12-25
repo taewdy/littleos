@@ -1429,7 +1429,8 @@ impl<'a> Ui<'a> {
                 (None, CallState::Incoming { number }) => {
                     let answering = app.waiting(|p| *p == Purpose::Answer);
                     let answer = if answering { S::Answering } else { S::Answer };
-                    pair.push((Act::HangUp, Some(Icon::EndCall), S::Decline, Style::Red));
+                    let decline = if ending { S::Ending } else { S::Decline };
+                    pair.push((Act::HangUp, Some(Icon::EndCall), decline, Style::Red));
                     pair.push((Act::Answer, Some(Icon::Phone), answer, Style::Green));
                     (number, S::IncomingCall.get(lang))
                 }
