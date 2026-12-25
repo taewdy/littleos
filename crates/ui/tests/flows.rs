@@ -410,6 +410,7 @@ fn journeys() -> Vec<Journey> {
         ("ending", |p| {
             p.type_keys("1");
             p.key(CALL);
+            p.wait(SECOND);
             p.services.slow_to_end = true;
             p.key(END);
             p.wait(9 * SECOND);
