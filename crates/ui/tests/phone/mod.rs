@@ -274,6 +274,16 @@ impl Services {
                     contact.id = self.new_id();
                 }
                 let id = contact.id;
+                // Consent was given for the old number.
+                if self
+                    .contacts
+                    .iter()
+                    .any(|c| c.id == id && c.number != contact.number)
+                {
+                    self.sharing.recipients.retain(|r| *r != id);
+                    self.sharing.enabled &= !self.sharing.recipients.is_empty();
+                    self.notes |= notify::SHARING_CHANGED;
+                }
                 self.contacts.retain(|c| c.id != id);
                 self.contacts.push(contact);
                 self.contacts.sort_by(|a, b| a.name.cmp(&b.name));

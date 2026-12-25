@@ -2137,6 +2137,17 @@ impl<'a> Ui<'a> {
         let app = self.app;
         let lang = self.lang;
         let (title, body, yes, no): (Cow<str>, Cow<str>, S, S) = match ask {
+            Ask::NewNumber(contact) => (
+                self.s(S::NewNumberAsk).into(),
+                strings::new_number(&contact.name, lang).into(),
+                S::Save,
+                S::KeepEditing,
+            ),
+            Ask::ShareAgain(id, _) => {
+                let name = app.contact(*id).map_or("", |c| &c.name);
+                let (title, body) = strings::share_again(name, lang);
+                (title.into(), body.into(), S::ChooseAgain, S::NotNow)
+            }
             Ask::Recovered => (
                 self.s(S::DamageTitle).into(),
                 self.s(S::DamageBody).into(),
@@ -2196,7 +2207,8 @@ impl<'a> Ui<'a> {
         self.say(false, self.t.ink, &body);
         self.y += 16;
         let news = matches!(ask, Ask::Recovered);
-        let style = if news || matches!(ask, Ask::Share(_)) {
+        let calm = matches!(ask, Ask::Share(_) | Ask::NewNumber(_) | Ask::ShareAgain(..));
+        let style = if news || calm {
             Style::Plain
         } else {
             Style::Red

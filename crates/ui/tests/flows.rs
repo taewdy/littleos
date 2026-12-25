@@ -567,6 +567,135 @@ fn dialling_goes_on_until_it_is_cancelled() {
     assert!(!p.shows("Still trying"));
 }
 
+// Sharing and changed numbers
+
+fn sharing_with(people: &[u32]) -> Phone {
+    let mut services = Services::lived_in();
+    services.sharing.enabled = true;
+    services.sharing.recipients = people.to_vec();
+    services.sharing.interval_minutes = 120;
+    Phone::new(services)
+}
+
+/// Changes the end of Dad's number, up to pressing Save.
+fn change_dads_number(p: &mut Phone) {
+    p.keys(&[DOWN, DOWN, SELECT]);
+    p.pick("Dad");
+    p.pick("Edit");
+    p.on("edit-contact");
+    p.keys(&[SELECT, DELETE, 2, SELECT, SELECT]);
+}
+
+/// Goes up from the harmless answer to the other one.
+fn agree(p: &mut Phone, label: &str) {
+    p.focus(label, UP);
+    p.key(SELECT);
+}
+
+const DAD_NOW: &str = "01055505671";
+
+#[test]
+fn a_new_number_ends_sharing_with_that_person_and_says_so_first() {
+    let number = |p: &Phone| {
+        let dad = p.services.contacts.iter().find(|c| c.id == 1);
+        dad.unwrap().number.clone()
+    };
+    for others in [&[1, 3][..], &[1]] {
+        let mut p = sharing_with(others);
+        change_dads_number(&mut p);
+        p.on("confirm");
+        p.sees("Dad gets your location");
+        assert_eq!(number(&p), DAD, "nothing is saved before the answer");
+        check(&mut p, "warning");
+        // The harmless answer has the focus and goes back to the form.
+        p.key(SELECT);
+        p.on("edit-contact");
+        assert_eq!(number(&p), DAD);
+        assert_eq!(p.services.sharing.recipients, others);
+        p.pick("Save");
+        p.on("confirm");
+        agree(&mut p, "Save");
+        assert_eq!(number(&p), DAD_NOW);
+        assert!(!p.services.sharing.recipients.contains(&1));
+        // Offered again, and only the usual question starts it.
+        p.on("confirm");
+        p.sees("Share with Dad again?");
+        check(&mut p, "offer");
+        agree(&mut p, "Choose again");
+        p.on("location");
+        p.sees("Dad");
+        assert!(!p.services.sharing.recipients.contains(&1));
+        p.pick(if others.len() > 1 {
+            "Save changes"
+        } else {
+            "Start sharing"
+        });
+        p.sees("will get a text with your location now");
+        p.sees("until you stop");
+        agree(&mut p, "Start sharing");
+        let mut now = p.services.sharing.recipients.clone();
+        now.sort();
+        assert_eq!(now, others);
+        assert_eq!(p.services.sharing.interval_minutes, 120);
+        p.key(BACK);
+        p.on("person");
+    }
+    // The offer can be refused.
+    let mut p = sharing_with(&[1, 3]);
+    change_dads_number(&mut p);
+    agree(&mut p, "Save");
+    p.sees("Share with Dad again?");
+    p.key(SELECT);
+    p.on("person");
+    assert_eq!(p.services.sharing.recipients, [3]);
+}
+
+#[test]
+fn nothing_is_asked_when_sharing_is_not_concerned() {
+    // Somebody else gets the location.
+    let mut p = sharing_with(&[3]);
+    change_dads_number(&mut p);
+    p.on("person");
+    p.sees("Saved.");
+    // Only the name changes.
+    let mut p = sharing_with(&[1]);
+    p.keys(&[DOWN, DOWN, SELECT]);
+    p.pick("Dad");
+    p.pick("Edit");
+    p.type_keys("2");
+    p.pick("Save");
+    p.on("person");
+    assert_eq!(p.services.sharing.recipients, [1]);
+    // Saving fails: nothing was taken away, so nothing is offered.
+    let mut p = sharing_with(&[1]);
+    change_dads_number(&mut p);
+    p.services.refuse = Some(Fault::Storage);
+    agree(&mut p, "Save");
+    p.on("edit-contact");
+    p.sees("Couldn't save.");
+    p.wait(20 * SECOND);
+    p.on("edit-contact");
+    assert_eq!(p.services.sharing.recipients, [1]);
+}
+
+/// A text that has left cannot be called back.
+#[test]
+fn stopping_promises_only_what_is_known() {
+    let mut p = sharing_with(&[1]);
+    p.keys(&[DOWN, DOWN, DOWN, SELECT]);
+    p.pick("Location sharing");
+    p.silent = true;
+    p.pick("Stop sharing");
+    p.sees("Stopping");
+    p.sees("Sharing location");
+    assert!(!p.shows("Sharing stopped") && !p.shows("Sharing is off"));
+    p.silent = false;
+    p.wait(SECOND);
+    p.sees("Sharing stopped.");
+    p.sees("A text already on its way may still arrive.");
+    assert!(!p.shows("Nobody will get"));
+}
+
 // Health of the stored data
 
 fn acknowledged(p: &Phone) -> usize {

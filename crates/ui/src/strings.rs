@@ -163,11 +163,14 @@ strings! {
     Done: "Done", "완료";
     PickSomeone: "Choose at least one person first.", "먼저 받는 사람을 선택하세요.";
     StartAsk: "Share your location?", "내 위치를 공유할까요?";
+    NewNumberAsk: "Save the new number?", "새 번호를 저장할까요?";
+    ChooseAgain: "Choose again", "다시 선택";
+    NotNow: "Not now", "나중에";
     NotYetSent: "Nothing sent yet.", "아직 보낸 적이 없습니다.";
     SharingOn: "Sharing is on.", "공유가 켜져 있습니다.";
     SharingOff: "Sharing is off.", "공유가 꺼져 있습니다.";
     SharingStarted: "Sharing is on. You can stop at any time.", "공유를 시작했습니다. 언제든 중지할 수 있습니다.";
-    SharingStopped: "Sharing stopped. Nobody will get your location.", "공유를 중지했습니다. 이제 위치를 보내지 않습니다.";
+    SharingStopped: "Sharing stopped. A text already on its way may still arrive.", "공유를 중지했습니다. 이미 보내는 중인 문자는 도착할 수 있습니다.";
     SharingFailed: "Couldn't change sharing. Nothing was turned on.", "바꾸지 못했습니다. 새로 켜진 것은 없습니다.";
     SharingUnclear: "No answer. Check whether sharing is on.", "응답이 없습니다. 공유가 켜졌는지 확인하세요.";
     StopFailed: "Couldn't stop. Sharing may still be on. Try again.", "중지하지 못했습니다. 아직 공유 중일 수 있습니다. 다시 시도하세요.";
@@ -203,6 +206,9 @@ pub fn ended(reason: EndReason) -> (S2, bool) {
 
 /// A pair for text that is looked up from another type.
 pub type S2 = (&'static str, &'static str);
+
+/// A title and the text below it.
+pub type S2String = (String, String);
 
 pub fn pick(pair: S2, language: Language) -> &'static str {
     match language {
@@ -313,6 +319,30 @@ pub fn sharing_ask(names: &str, minutes: u16, language: Language) -> String {
         Language::Korean => {
             format!("{names}에게 지금 내 위치를 문자로 보내고, 중지할 때까지 {often} 보냅니다.")
         }
+    }
+}
+
+pub fn new_number(name: &str, language: Language) -> String {
+    match language {
+        Language::English => format!(
+            "{name} gets your location. Sharing with {name} stops when the number changes. You can choose them again afterwards."
+        ),
+        Language::Korean => format!(
+            "{name}에게 내 위치를 보내고 있습니다. 번호를 바꾸면 이 사람과의 위치 공유가 중지됩니다. 저장한 뒤 다시 선택할 수 있습니다."
+        ),
+    }
+}
+
+pub fn share_again(name: &str, language: Language) -> S2String {
+    match language {
+        Language::English => (
+            format!("Share with {name} again?"),
+            format!("The new number is saved, and {name} no longer gets your location."),
+        ),
+        Language::Korean => (
+            format!("{name}에게 다시 공유할까요?"),
+            "새 번호를 저장했습니다. 이제 이 사람에게 위치를 보내지 않습니다.".into(),
+        ),
     }
 }
 

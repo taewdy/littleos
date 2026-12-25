@@ -161,6 +161,10 @@ pub enum Ask {
         home: bool,
     },
     Share(Choice),
+    /// Saving a new number for someone who receives the location.
+    NewNumber(Contact),
+    /// Afterwards: whom to share with again, and how it was before.
+    ShareAgain(Id, Sharing),
     /// Not a question: news that stored data was damaged.
     Recovered,
 }
@@ -308,6 +312,9 @@ pub struct App {
     recovery_shown: u64,
     pub(crate) sharing: Option<Sharing>,
     pub(crate) sharing_fault: Option<Fault>,
+    /// Someone whose new number is being saved, with sharing as it was. True
+    /// once it is saved.
+    renumbered: Option<(Id, Sharing, bool)>,
     pub(crate) contacts: Paged<Contact>,
     pub(crate) threads: Paged<Thread>,
     pub(crate) calls: Paged<CallRecord>,
@@ -383,6 +390,7 @@ impl App {
             recovery_shown: 0,
             sharing: None,
             sharing_fault: None,
+            renumbered: None,
             contacts: Paged::default(),
             threads: Paged::default(),
             calls: Paged::default(),
@@ -1053,21 +1061,14 @@ impl App {
                     self.calls.items.iter_mut().for_each(|c| c.unseen = false);
                 }
             }
-            Purpose::SaveContact => match outcome {
-                Ok(_) => {
-                    if matches!(self.top().screen, Screen::EditContact(_)) {
-                        self.pop();
-                    }
-                    self.refresh(Topic::Contacts);
-                    self.tell(S::Saved, false);
+            Purpose::SaveContact => {
+                self.refresh(Topic::Sharing);
+                match (&outcome, &mut self.renumbered) {
+                    (Ok(_), Some((.., saved))) => *saved = true,
+                    _ => self.renumbered = None,
                 }
-                Err(None) => {
-                    self.refresh(Topic::Contacts);
-                    self.tell(S::SaveUnsure, true);
-                }
-                Err(Some(Fault::Full)) => self.tell(S::ContactsFull, true),
-                Err(_) => self.tell(S::SaveFailed, true),
-            },
+                self.contact_saved(outcome);
+            }
             Purpose::DeleteContact => {
                 self.refresh(Topic::Contacts);
                 self.refresh(Topic::Sharing);
@@ -1155,6 +1156,24 @@ impl App {
                     Err(_) => self.tell(S::ShareNowFailed, true),
                 }
             }
+        }
+    }
+
+    fn contact_saved(&mut self, outcome: Outcome) {
+        match outcome {
+            Ok(_) => {
+                if matches!(self.top().screen, Screen::EditContact(_)) {
+                    self.pop();
+                }
+                self.refresh(Topic::Contacts);
+                self.tell(S::Saved, false);
+            }
+            Err(None) => {
+                self.refresh(Topic::Contacts);
+                self.tell(S::SaveUnsure, true);
+            }
+            Err(Some(Fault::Full)) => self.tell(S::ContactsFull, true),
+            Err(_) => self.tell(S::SaveFailed, true),
         }
     }
 
@@ -1321,8 +1340,29 @@ impl App {
             feed.fail(self.now);
         } else if done {
             feed.succeed();
+            if topic == Topic::Sharing {
+                self.offer_sharing_again();
+            }
         } else {
             feed.partial = true;
+        }
+    }
+
+    /// Once a new number is known to have ended sharing with someone.
+    fn offer_sharing_again(&mut self) {
+        // An answer from before the change proves nothing.
+        if self.feeds[Topic::Sharing as usize].wanted {
+            return;
+        }
+        if let Some((id, before, _)) = self.renumbered.take_if(|r| r.2)
+            && let Some(now) = &self.sharing
+            && !now.recipients.contains(&id)
+            && matches!(
+                self.top().screen,
+                Screen::Person(_) | Screen::Contacts { .. }
+            )
+        {
+            self.push(Screen::Confirm(Ask::ShareAgain(id, before)));
         }
     }
 
@@ -2187,6 +2227,14 @@ impl App {
         self.phone(PhoneRequest::SendSms { number, text }, purpose);
     }
 
+    /// The data service then takes them out of sharing, because consent was
+    /// given for the old number.
+    fn is_new_number_of_recipient(&self, new: &Contact) -> bool {
+        let sharing = self.sharing.as_ref().filter(|s| s.enabled);
+        sharing.is_some_and(|s| s.recipients.contains(&new.id))
+            && self.contact(new.id).is_some_and(|c| c.number != new.number)
+    }
+
     fn save_contact(&mut self) {
         if self.waiting(|p| *p == Purpose::SaveContact) {
             return;
@@ -2206,7 +2254,10 @@ impl App {
             page.focus = Some(Act::Field(0));
         } else if edit.bad_number {
             page.focus = Some(Act::Field(1));
+        } else if self.is_new_number_of_recipient(&contact) {
+            self.push(Screen::Confirm(Ask::NewNumber(contact)));
         } else {
+            self.renumbered = None;
             self.data(DataRequest::SaveContact { contact }, Purpose::SaveContact);
         }
     }
@@ -2217,6 +2268,21 @@ impl App {
         };
         match ask.clone() {
             Ask::Recovered => self.close_news(),
+            Ask::NewNumber(contact) => {
+                self.pop();
+                let sharing = self.sharing.clone();
+                self.renumbered = sharing.map(|s| (contact.id, s, false));
+                self.data(DataRequest::SaveContact { contact }, Purpose::SaveContact);
+            }
+            Ask::ShareAgain(_, before) => {
+                self.pop();
+                // Only chosen here. Starting still asks as usual.
+                self.push(Screen::Location(Choice {
+                    recipients: before.recipients,
+                    interval: before.interval_minutes,
+                    changed: true,
+                }));
+            }
             Ask::DeleteContact(id, _) => {
                 if !self.waiting(|p| *p == Purpose::DeleteContact) {
                     self.data(DataRequest::DeleteContact { id }, Purpose::DeleteContact);

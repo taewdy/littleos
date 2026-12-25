@@ -53,6 +53,13 @@ fn talk(to: &mut Phone, down: usize) {
     to.key(SELECT);
 }
 
+/// Changes the end of Dad's number, up to the question.
+fn renumber(p: &mut Phone) {
+    open(p, 2);
+    p.keys(&[DOWN, SELECT, DOWN, DOWN, SELECT]);
+    p.keys(&[SELECT, DELETE, 2, SELECT, SELECT]);
+}
+
 const SCENES: &[Scene] = &[
     ("home", |_| {}),
     ("home-sharing", share),
@@ -199,6 +206,23 @@ const SCENES: &[Scene] = &[
         p.keys(&[
             SELECT, SELECT, SELECT, DOWN, SELECT, RIGHT_SOFT, DOWN, DOWN, SELECT,
         ]);
+    }),
+    ("confirm-number", |p| {
+        share(p);
+        renumber(p);
+    }),
+    ("confirm-again", |p| {
+        share(p);
+        renumber(p);
+        p.keys(&[UP, SELECT]);
+    }),
+    ("location-stopped", |p| {
+        share(p);
+        open(p, 3);
+        down(p, 5);
+        p.key(SELECT);
+        down(p, 8);
+        p.key(SELECT);
     }),
     ("dialing", |p| {
         ring(
