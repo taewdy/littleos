@@ -71,7 +71,7 @@ After a timeout the phone restarts the sequence above, except when a call goes b
 
 If `ATD` or `ATA` has no answer, `AT+CLCC` comes first in the new session. The command is repeated only if the modem does not have the call.
 
- Five unanswered probes show as no modem. If the port disconnects, that shows at once.
+Five unanswered probes show as no modem. If the port disconnects, that shows at once.
 
 ## Network
 
@@ -113,7 +113,14 @@ An SMS can occupy the modem for a minute or more. So:
 - Dial, answer and hang up wait at most 1 s for an SMS that is with the modem. Then `ATD`, `ATA` or `AT+CHUP` is sent although `AT+CMGS` has no result. The modem may answer the two in either order: `+CMGS` and `+CMS ERROR` belong to the SMS.
 - A prompt that comes after that is refused with ESC. If the call command does not get an answer within 1 s it may have been swallowed by the prompt, and the phone starts a new session.
 
-The 1 s is measured in the logic with a simulated clock. It is the time until the phone sends the command. A modem that ignores everything until the SMS is finished acts on it only then, and the phone cannot change that. **Real hardware needs a second AT channel for calls** (for example by TS 27.010 multiplexing, which has not been studied), so that an emergency call never queues behind an SMS.
+On QEMU with the simulated modem busy with an SMS for 20 s (`e2e/scenarios/busy_modem.py`, 25 December 2026), one run of each case took this long from the key press until the modem acted:
+
+| Modem | Answer | Dial 000 |
+| --- | --- | --- |
+| takes commands meanwhile | 1.0 s | 1.0 s |
+| ignores everything until the SMS is finished | 18.6 to 19.7 s | 19.1 to 20.3 s |
+
+In the second case the phone cannot do better on one channel. **Real hardware needs a second AT channel for calls** (for example by TS 27.010 multiplexing, which has not been studied), so that an emergency call never queues behind an SMS.
 
 ## SMS
 
