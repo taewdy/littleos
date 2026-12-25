@@ -5,6 +5,7 @@ import re
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+import words
 from person import CLOCK, HOME_CLOCK, KEYPAD, TOUCH, Person, ready
 from reading import NO_REPLY, Reader, read_conversation
 
@@ -60,7 +61,8 @@ def scenario(phone, case: Incoming, references) -> None:
     When the network delivers the message, and power may be lost between parts
     Then every part is acknowledged exactly once
     And the message is listed under the named sender or number
-    And opening it and scrolling through shows every digit of the text, in order
+    And opening it and scrolling through shows every digit of the text, in order and once
+    But after a power cut one incomplete message, marked with …, may remain beside it
     And a named sender offers no reply.
     """
     ready(phone)
@@ -96,10 +98,16 @@ def scenario(phone, case: Incoming, references) -> None:
                    (case.sender, "you can't reply"), [CLOCK, TIMES])  # fmt: skip
     if case.named:
         reader.window = NO_REPLY
-    shown = read_conversation(phone, person, reader)
-    wanted = acceptable(case)
-    if shown not in wanted:
-        raise AssertionError(f"The conversation shows {shown!r}, expected {' or '.join(wanted)}")
+    pages = []
+    shown = read_conversation(phone, person, reader, pages=pages)
+    whole, *after_a_cut = acceptable(case)
+    if shown != whole:
+        if shown not in after_a_cut:
+            wanted = " or ".join([whole, *after_a_cut])
+            raise AssertionError(f"The conversation shows {shown!r}, expected {wanted}")
+        phone.measurements["text split or one part repeated by the cut"] = "yes"
+        if not marked_incomplete(phone, pages):
+            raise AssertionError("A message lacks parts, but no … says so")
     if case.named:
         mark = phone.record.mark()
         # Neither the green key nor where the send button would be does anything.
@@ -110,21 +118,38 @@ def scenario(phone, case: Incoming, references) -> None:
 
 
 def acceptable(case) -> list[str]:
-    """The digits of the whole text, in order.
+    """The digits a conversation may show. The whole text once, in order, comes first.
 
-    A power cut may split a text into the parts from before and from after it. Each of
-    the two has to be in order, and no part may be missing or doubled.
+    Only a power cut in the middle allows more (ruling in README.md, known limits). The
+    phone may then keep two messages, from before and from after the cut. Each is in
+    order, together they have every part, and the incomplete first one may share one
+    part with the second. So neither the whole text twice nor a part repeated within
+    one message is ever acceptable.
     """
     from gsm import segment
 
     pieces = segment(case.text)
-    orders = [range(1, len(pieces) + 1)]
-    if case.power_loss_after:
-        arrived = case.parts or orders[0]
-        before = sorted(set(arrived[: case.power_loss_after]))
-        orders.append([*before, *sorted(set(arrived) - set(before))])
+    every = set(range(1, len(pieces) + 1))
+    orders = [sorted(every)]
+    if cut := case.power_loss_after:
+        arrivals = list(case.parts or orders[0])
+        # The part after the last acknowledged one may have been stored as well.
+        for first in (set(arrivals[:cut]), set(arrivals[: cut + 1])):
+            for second in (set(arrivals[cut:]), every - first):
+                if first != every and first | second == every and len(first & second) <= 1:
+                    orders.append(sorted(first) + sorted(second))
     texts = ("".join(pieces[at - 1] for at in order) for order in orders)
     return list(dict.fromkeys("".join(re.findall("[0-9]", text)) for text in texts))
+
+
+def marked_incomplete(phone, pages) -> bool:
+    """Whether a … stands for missing parts anywhere in the conversation."""
+    if not words.available():
+        phone.words_unchecked += 1
+        return True
+    return any(
+        "…" in line.text or "..." in line.text for page in pages for line in words.read(page)
+    )
 
 
 def given_reader(phone, person, references):

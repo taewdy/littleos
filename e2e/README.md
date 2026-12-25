@@ -72,6 +72,10 @@ Calls to emergency numbers go only to the simulator and say nothing about real e
 
 **A crash scenario needs the separate crash-test image** (`tools/build.py --variant crash`), where a digit on the serial line crashes a service. It expects exactly one EL0 fault. Without `--crash-image` the runner prints `NOT RUN`. A service that panics on its own exits without a processor fault, so the exception log does not show it. Such a restart is noticed only through the screen or the modem.
 
+### Known limits
+
+- **A long text may be split, or show one part twice, if power is lost while it arrives.** Coordinator's ruling of 25 December 2026: no text is ever lost, and a duplicate is preferred to a loss, as `docs/architecture/modem.md` says. After an abrupt restart in the middle of a message, `incoming_sms` therefore accepts one leftover incomplete message, marked with "…", that may share one part with the message after it. Until then it accepted only the whole text once. The whole text twice, a part repeated within one message, a missing part, or any repetition without a power cut still fails. The runner notes each case where this happened.
+
 ### Reading the screen
 
 Pictures are compared with approved ones in `references/`, leaving out the time of day. A missing one fails. `--approve` saves the current pictures and always exits 1, because approving is not testing. To collect candidates for review:

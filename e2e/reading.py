@@ -132,8 +132,12 @@ def join_above(page: list[str], rest: list[str]) -> list[str]:
     return page + rest
 
 
-def read_conversation(phone, person, reader, limit=60) -> str:
-    """Scroll from the newest message to the oldest. Returns every digit, in order."""
+def read_conversation(phone, person, reader, limit=60, pages=None) -> str:
+    """Scroll from the newest message to the oldest. Returns every digit, in order.
+
+    Adds each screen to `pages`, for whoever wants to look for more than digits.
+    """
+    pages = [] if pages is None else pages
     before = phone.settled()
     if not person.by_touch and reader.window == NO_REPLY:
         # Without a field the name at the top has the focus, so go down first.
@@ -143,6 +147,7 @@ def read_conversation(phone, person, reader, limit=60) -> str:
             if below == before:
                 break
             before = below
+    pages.append(before)
     text = reader.lines(before)
     still = 0
     for _ in range(limit):
@@ -158,6 +163,7 @@ def read_conversation(phone, person, reader, limit=60) -> str:
                 return "".join(text)
             continue
         still = 0
+        pages.append(after)
         page = reader.lines(after)
         if page and not set_within(page, text):
             text = join_above(page, text)

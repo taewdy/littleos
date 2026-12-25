@@ -204,15 +204,30 @@ class Scenarios(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "still shows"):
             revoking.wait_until_not_shared(phone, 0.2)
 
-    def test_a_split_text_may_only_be_split_by_the_power_cut(self):
-        messages = incoming_sms.cases(HERE / "datasets/incoming_sms.json")
-        split = [c.name for c in messages if len(incoming_sms.acceptable(c)) > 1]
-        self.assertEqual(split, ["parts out of order, power lost after 1",
-                                 "parts out of order, power lost after 2"])  # fmt: skip
-        for case in messages:
-            for text in incoming_sms.acceptable(case):
-                # Every number once, so nothing is lost or doubled.
-                self.assertEqual(sorted(text), sorted("".join(re.findall("[0-9]", case.text))))
+    def test_only_a_power_cut_allows_a_split_or_one_repeated_part(self):
+        text = "".join(f"{n:03d}" + "가" * 64 for n in range(1, 4))
+        case = incoming_sms.Incoming("x", "+15550100", text)
+        for parts in (None, (3, 1, 2), (1, 1, 2, 2, 3)):
+            uncut = incoming_sms.replace(case, parts=parts)
+            self.assertEqual(incoming_sms.acceptable(uncut), ["001002003"])
+
+        def allowed(parts, cut):
+            return incoming_sms.acceptable(
+                incoming_sms.replace(case, parts=parts, power_loss_after=cut)
+            )
+
+        self.assertIn("003001002", allowed((3, 1, 2), 1))
+        self.assertIn("001001002003", allowed((1, 1, 2, 2, 3), 1))
+        self.assertIn("001002002003", allowed(None, 1))
+        for parts in (None, (3, 1, 2), (1, 1, 2, 2, 3)):
+            for cut in range(1, len(parts or "123")):
+                for shown in allowed(parts, cut):
+                    numbers = re.findall("[0-9]{3}", shown)
+                    self.assertEqual(set(numbers), {"001", "002", "003"})
+                    self.assertLessEqual(len(numbers), 4)
+                for wrong in ("001002003001002003", "001002", "001001001002003",
+                              "002001003", "001002001002003"):  # fmt: skip
+                    self.assertNotIn(wrong, allowed(parts, cut))
 
     def test_damage_needs_something_to_damage(self):
         disk = bytearray(8 * 512)
