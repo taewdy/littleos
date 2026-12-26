@@ -22,8 +22,9 @@ const RETRY_AFTER: u64 = 5 * SECOND;
 const REDELIVERED_WITHIN: u64 = 60 * SECOND;
 /// Two rounds of location messages.
 const MAX_OUTCOMES: usize = 2 * crate::sharing::MAX_RECIPIENTS;
-/// Gives the modem time to notice that it was not acknowledged.
-const REDELIVER_AFTER: u64 = 10 * SECOND;
+/// Between a refusal of the data service and trying again because it says that
+/// something changed. That could be a consequence of the refusal.
+const LEAST_PAUSE: u64 = SECOND / 4;
 /// All of them fit the first page of `ListSending`.
 const MAX_OUTBOX: usize = MAX_PAGE;
 const MAX_TRACKED: usize = 64;
@@ -42,6 +43,13 @@ pub(super) struct Messages {
     later: Vec<Task>,
     later_at: Option<u64>,
     recover_at: Option<u64>,
+    /// Delivery reports that could not be stored. Together with a failed
+    /// `storing` they are tried again at `again_at`.
+    unstored_reports: Vec<Task>,
+    again_at: Option<u64>,
+    refused_at: u64,
+    /// Refusals in a row.
+    refusals: u32,
 
     outbox: VecDeque<Outgoing>,
     /// Since when nothing can be sent.
@@ -157,6 +165,13 @@ struct Storing {
     index: usize,
     pdu: String,
     delivery: u32,
+    /// The data service refused. Nothing is given up: it is tried again.
+    failed: bool,
+}
+
+/// Trying again later may help.
+fn is_transient(fault: Fault) -> bool {
+    matches!(fault, Fault::Storage | Fault::Unavailable | Fault::Full)
 }
 
 impl Phone {
@@ -289,9 +304,8 @@ impl Phone {
 
     /// The message is being sent, or a change to its state is still to be stored.
     fn is_handling(&self, id: Id) -> bool {
-        let m = &self.messages;
-        m.outbox.iter().any(|o| o.id == id)
-            || m.tasks.iter().chain(&m.asked).chain(&m.later).any(|t| {
+        self.messages.outbox.iter().any(|o| o.id == id)
+            || self.state_changes().any(|t| {
                 matches!(t, Task::SetState(i, ..) | Task::MarkRetried { id: i, .. }
                     | Task::FindRetried { id: i, .. } if *i == id)
             })
@@ -344,6 +358,8 @@ impl Phone {
         self.set_outcome(id, Some(state));
         let superseded = |t: &Task| matches!(t, Task::SetState(i, _, None) if *i == id);
         self.messages.later.retain(|t| !superseded(t));
+        let same = |t: &Task| matches!(t, Task::SetState(i, ..) if *i == id);
+        self.messages.unstored_reports.retain(|t| !same(t));
         let task = Task::SetState(id, state, report);
         self.messages.tasks.push_back(task);
     }
@@ -531,6 +547,15 @@ impl Phone {
         self.acknowledgements_lost();
         let m = &mut self.messages;
         m.latest = pdu.into();
+        // Not stored yet, so the modem gave up and delivers it again.
+        if let Some(storing) = m.storing.as_mut().filter(|s| s.pdu == pdu) {
+            storing.delivery = m.delivery;
+            return;
+        }
+        if let Some(waiting) = m.waiting.iter_mut().find(|a| a.pdu == pdu) {
+            waiting.delivery = m.delivery;
+            return;
+        }
         // The modem sends one at a time. Any excess is not acknowledged and
         // so comes again.
         if m.waiting.len() < MAX_WAITING {
@@ -551,6 +576,26 @@ impl Phone {
                 is_final,
             });
         }
+    }
+
+    /// The modem waits for an answer to the latest delivery, and will get one.
+    pub(super) fn owes_acknowledgement(&self) -> bool {
+        let m = &self.messages;
+        let latest = |delivery: u32| delivery == m.delivery;
+        m.owed.is_some()
+            || m.acknowledging.is_some()
+            || m.storing.as_ref().is_some_and(|s| latest(s.delivery))
+            || m.waiting.iter().any(|a| latest(a.delivery))
+            || self
+                .state_changes()
+                .any(|t| matches!(t, Task::SetState(_, _, Some(d)) if latest(*d)))
+    }
+
+    /// Everything still to be written, whether or not it failed before.
+    fn state_changes(&self) -> impl Iterator<Item = &Task> {
+        let m = &self.messages;
+        let waiting = m.later.iter().chain(&m.unstored_reports);
+        m.tasks.iter().chain(&m.asked).chain(waiting)
     }
 
     pub(super) fn acknowledgements_lost(&mut self) {
@@ -588,6 +633,7 @@ impl Phone {
                                 index,
                                 pdu,
                                 delivery,
+                                failed: false,
                             });
                             self.store_next();
                         }
@@ -657,6 +703,7 @@ impl Phone {
                 until: None,
             });
             m.inbox.stored(done.entry);
+            m.refusals = 0;
             self.acknowledge(true, done.delivery, !done.is_part);
             self.messages_changed();
         }
@@ -687,17 +734,48 @@ impl Phone {
                 *record = Record::default();
                 self.store_next();
             }
-            _ => {
-                if let Some(failed) = self.messages.storing.take() {
-                    self.messages.inbox.not_stored(failed.entry, failed.index);
-                    self.expect_redelivery();
+            DataReply::Fault(fault) if !is_transient(fault) => {
+                // It is not acknowledged, so the modem keeps it.
+                if let Some(refused) = self.messages.storing.take() {
+                    self.messages.inbox.not_stored(refused.entry, refused.index);
                 }
+            }
+            _ => {
+                storing.failed = true;
+                self.save_again_later();
             }
         }
     }
 
-    fn expect_redelivery(&mut self) {
-        self.routing_at = Some(self.now.monotonic.saturating_add(REDELIVER_AFTER));
+    /// The modem may still wait for an acknowledgement, so this begins soon.
+    fn save_again_later(&mut self) {
+        let m = &mut self.messages;
+        let after = (SECOND << m.refusals.min(8)).min(RETRY_AFTER);
+        m.refusals = m.refusals.saturating_add(1);
+        m.refused_at = self.now.monotonic;
+        m.again_at = Some(self.now.monotonic.saturating_add(after));
+    }
+
+    /// The data service has something to tell. It may be ready now.
+    pub(super) fn save_again_soon(&mut self) {
+        let m = &mut self.messages;
+        if let Some(at) = &mut m.again_at {
+            *at = m.refused_at.saturating_add(LEAST_PAUSE);
+        }
+        self.save_again();
+    }
+
+    fn save_again(&mut self) {
+        let m = &mut self.messages;
+        let time = self.now.monotonic;
+        if m.again_at.take_if(|at| time >= *at).is_none() {
+            return;
+        }
+        m.tasks.extend(m.unstored_reports.drain(..));
+        if let Some(storing) = m.storing.as_mut().filter(|s| s.failed) {
+            storing.failed = false;
+            self.store_next();
+        }
     }
 
     fn report(&mut self, report: pdu::Report, delivery: u32) {
@@ -778,10 +856,7 @@ impl Phone {
             DataReply::Fault(fault) => Some(fault),
             _ => None,
         };
-        let transient = matches!(
-            fault,
-            Some(Fault::Storage | Fault::Unavailable | Fault::Full)
-        );
+        let transient = fault.is_some_and(is_transient);
         match task {
             Task::ListInterrupted => self.interrupted(reply),
             Task::MarkInterrupted(_) => match fault {
@@ -859,12 +934,17 @@ impl Phone {
             Task::SetState(_, _, report) => {
                 if !transient {
                     if let Some(delivery) = report {
+                        self.messages.refusals = 0;
                         self.acknowledge(true, delivery, false);
                     }
                     self.messages_changed();
                 } else if report.is_some() {
-                    // The report comes again and repeats this.
-                    self.expect_redelivery();
+                    let m = &mut self.messages;
+                    if m.unstored_reports.len() == MAX_LATER {
+                        m.unstored_reports.remove(0);
+                    }
+                    m.unstored_reports.push(task);
+                    self.save_again_later();
                 } else {
                     self.do_later(task);
                 }
@@ -956,6 +1036,7 @@ impl Phone {
         if m.recover_at.is_some_and(|at| time >= at) {
             self.recover_messages();
         }
+        self.save_again();
     }
 
     pub(super) fn update_blocked(&mut self) {
@@ -977,6 +1058,7 @@ impl Phone {
         [
             m.later_at,
             m.recover_at,
+            m.again_at,
             m.inbox.deadline(),
             self.outbox_limit(),
         ]
