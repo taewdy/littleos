@@ -1,8 +1,10 @@
-# First hardware platform (proposed)
+# First hardware platform
 
-Research snapshot from 26 December 2026 for roadmap step 5. Nothing has been bought or tested. Emulator and document evidence only. The choice needs maintainer approval.
+Research snapshot from 26 December 2026 for roadmap step 5. Nothing has been bought or tested. Emulator and document evidence only.
 
-## Recommendation
+**Decision:** the project owner approved the Raspberry Pi 4B with a SIM7600G-H board as the first hardware on 26 December 2026. Nothing is to be bought until steps 1 and 2 of the plan pass.
+
+## Choice
 
 Build the first real LittleOS phone on a desk, from a **Raspberry Pi 4B** and a **SIM7600G-H 4G modem board**, before choosing a handset. Do not buy a Pixel 3 or PinePhone to test calls.
 
