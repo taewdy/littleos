@@ -319,6 +319,9 @@ def check_devices(image):
             print("PASS port: 3 x 300 kB echoed, across restarts of its owner")
 
             used = 3
+            # init waits longer after every crash. A hang-up before the fourth
+            # phone runs would find nobody sending.
+            seen(4, b"user start: program=2")
             for count in range(1, 13):
                 hang_up_mid_transfer(scratch / "modem")
                 seen(2 * count - 1, b"port ended")
