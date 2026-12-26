@@ -6,6 +6,7 @@ order. Replaying only what was flushed shows a missing flush.
 Format: block/blklogwrites.c at QEMU v11.1.4.
 """
 
+import json
 import random
 import struct
 from dataclasses import dataclass
@@ -86,14 +87,27 @@ def _apply(disk: bytearray, entry: Entry):
         disk[start : start + len(entry.data)] = entry.data
 
 
-def logged_disk(disk: Path, log: Path) -> list[str]:
-    """QEMU options for a disk node named `disk` that records to a fresh log."""
+def logged_disk(disk: Path, log: Path, read_speed: int | None = None) -> list[str]:
+    """QEMU options for a disk node named `disk` that records to a fresh log.
+
+    `read_speed` in bytes a second makes it as slow as a poor flash chip, so that a
+    test does not depend on how busy this machine is.
+    """
     log.write_bytes(b"")
     names = [str(path.resolve()).replace(",", ",,") for path in (disk, log)]
+    source, slow = "image", []
+    if read_speed:
+        group = {"qom-type": "throttle-group", "id": "speed", "limits": {"bps-read": read_speed}}
+        source = "slowed"
+        slow = [
+            "-object", json.dumps(group),
+            "-blockdev", "driver=throttle,throttle-group=speed,file=image,node-name=slowed",
+        ]  # fmt: skip
     return [
         "-blockdev", f"driver=file,filename={names[0]},node-name=image",
+        *slow,
         "-blockdev", f"driver=file,filename={names[1]},node-name=writes",
-        "-blockdev", "driver=blklogwrites,file=image,log=writes,node-name=disk",
+        "-blockdev", f"driver=blklogwrites,file={source},log=writes,node-name=disk",
     ]  # fmt: skip
 
 

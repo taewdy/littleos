@@ -3,6 +3,7 @@
 import json
 import re
 import socket
+import struct
 import tempfile
 import threading
 import time
@@ -11,10 +12,11 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import qemu  # noqa: F401  Adds the simulator to the import path.
+from disk import FLUSH
 from person import WAYS
 from record import Record
 from run_phone import SCENARIOS
-from scenarios import busy_modem, damage, dialling, hang, incoming_sms, revoking
+from scenarios import busy_modem, damage, dialling, early_sms, hang, incoming_sms, revoking
 from screen import References, Screen
 from server import Simulator
 
@@ -173,6 +175,7 @@ class Scenarios(unittest.TestCase):
             ("hang", {"ending": {"calls": ["active"], "press": ["never"]}, "others_in_call": [],
                       "another_caller": [], "never_answers": [],
                       "idle": {"services": [], "sharing": []}}),
+            ("early_sms", {"disks": ["lost"], "read_speeds": [None], "sent": []}),
             ("busy_modem", {"silent_modem": [True], "actions": ["wait"]}),
             ("damage", [{"spot": "everything", "bit": 0}]),
         ):
@@ -316,6 +319,32 @@ class Scenarios(unittest.TestCase):
             self.assertEqual(others, {"data", "location", "ui"})
         idle = {(c.service, c.sharing) for c in cases if c.kind == "idle"}
         self.assertEqual(len(idle), 8)
+
+    def test_a_late_early_text_fails(self):
+        phone = SimpleNamespace(measurements={})
+        limit = early_sms.ACKNOWLEDGED_WITHIN
+        # Pushed, disk open, acknowledged. Counted from the later of the first two.
+        for times in ((0, None, limit), (0, 50, 50 + limit), (60, 50, 60 + limit)):
+            early_sms.judge(phone, *times)
+        for times in ((0, None, limit + 1), (0, 50, 51 + limit), (60, 50, 61 + limit)):
+            with self.subTest(times=times), self.assertRaisesRegex(AssertionError, "promised"):
+                early_sms.judge(phone, *times)
+        with self.assertRaisesRegex(AssertionError, "before the disk was open"):
+            early_sms.judge(phone, 0, 50, 49)
+        early_sms.judge(phone, 0, 50, 50 + early_sms.AFTER_GIVING_UP, True)
+        with self.assertRaisesRegex(AssertionError, "promised"):
+            early_sms.judge(phone, 0, 50, 51 + early_sms.AFTER_GIVING_UP, True)
+
+    def test_an_open_disk_is_noticed_even_right_before_the_text_is_taken(self):
+        log = self.root / "log"
+        log.write_bytes(b"")
+        phone = SimpleNamespace(disk_log=log, switch_on=lambda: None)
+        flushed = bytes(512) + struct.pack("<QQQQ", 0, 0, FLUSH, 0).ljust(512, b"\0")
+        with early_sms.DiskOpened(phone) as disk:
+            time.sleep(0.2)
+            self.assertIsNone(disk.at)
+            log.write_bytes(flushed)
+        self.assertLess(time.time() - disk.at, 0.2)
 
     def test_damage_needs_something_to_damage(self):
         disk = bytearray(8 * 512)

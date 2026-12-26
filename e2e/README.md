@@ -60,6 +60,7 @@ A scenario holds the phone as a person would. [handset.py](handset.py) presses k
 | [busy_modem](scenarios/busy_modem.py) | TEL-001, MSG-001 | Calls while a text is in flight, hanging up that fails, results that come late |
 | [outgoing_sms](scenarios/outgoing_sms.py) | MSG-001 | Sent, delivered, failed and retried, in English and Korean, also long |
 | [incoming_sms](scenarios/incoming_sms.py) | MSG-001, REL-001 | Every digit of long texts is read from the screen, also with power lost between parts |
+| [early_sms](scenarios/early_sms.py) | MSG-001, REL-001 | A text that comes while the phone still opens a new or damaged disk, also a slow one, is shown soon and once |
 | [threads](scenarios/threads.py) | MSG-001 | Numbers that only look alike stay apart |
 | [contacts](scenarios/contacts.py) | CON-001 | Create, edit, call and delete, with a power cut after each |
 | [home_settings](scenarios/home_settings.py), [themes](scenarios/themes.py) | UI-001 | Clock, signal and counts; every setting and appearance lasts |
