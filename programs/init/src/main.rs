@@ -15,7 +15,7 @@ fn main() -> i64 {
         Program::Location,
         Program::Ui,
     ];
-    let mut states = [Service::new(); SERVICES.len()];
+    let mut states = SERVICES.map(Service::new);
     loop {
         while let Ok(Some(info)) = rt::reap_child() {
             rt::log!("init: {info:?}");
