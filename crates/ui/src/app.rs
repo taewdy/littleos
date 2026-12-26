@@ -413,6 +413,18 @@ fn is_live(call: &CallState) -> bool {
     !matches!(call, CallState::Idle | CallState::Ended { .. })
 }
 
+/// The number of a live call, empty if it is withheld.
+fn party(call: &CallState) -> Option<&str> {
+    match call {
+        CallState::Idle | CallState::Ended { .. } => None,
+        CallState::Dialing { number }
+        | CallState::Ringing { number }
+        | CallState::Incoming { number }
+        | CallState::Active { number, .. }
+        | CallState::Ending { number } => Some(number),
+    }
+}
+
 fn new_editor(kind: Kind, text: &str, language: Language) -> Editor {
     let max = match kind {
         Kind::Number => MAX_NUMBER_CHARS,
@@ -1536,18 +1548,18 @@ impl App {
             return;
         }
         self.gone = None;
+        let shown = self.in_call_screen();
         let wished = self.wish_shown().is_some();
         self.compare_wish(&call);
-        if self.closed.as_ref().is_some_and(|c| *c != call) {
+        // A live call is only closed for want of an answer, and here is one.
+        if is_live(&call) || self.closed.as_ref().is_some_and(|c| *c != call) {
             self.closed = None;
         }
         let kind = core::mem::discriminant::<CallState>;
-        let shown = self.in_call_screen();
-        // After a restart one caller can follow another directly.
-        let other = match (&self.call, &call) {
-            (CallState::Incoming { number: a }, CallState::Incoming { number: b }) => {
-                !a.is_empty() && !self.is_same_party(a, b)
-            }
+        // After a restart one call can follow another directly.
+        let other = match (party(&self.call), party(&call)) {
+            // The network may send the number a moment after the first ring.
+            (Some(a), Some(b)) => !a.is_empty() && !self.is_same_party(a, b),
             _ => false,
         };
         let new = kind(&call) != kind(&self.call) || other || wished != self.wish_shown().is_some();
@@ -1563,10 +1575,11 @@ impl App {
         };
         self.call = call;
         let live = self.call != CallState::Idle && self.closed.is_none();
+        let mut replaced = false;
         if live || self.attempt.as_ref().is_some_and(|a| a.accepted) {
-            self.attempt = None;
+            replaced = self.attempt.take().is_some();
         }
-        if new || shown != self.in_call_screen() {
+        if new || replaced || shown != self.in_call_screen() {
             self.new_call_phase();
         }
     }

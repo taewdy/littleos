@@ -1295,6 +1295,171 @@ fn a_lost_call_without_a_modem_is_not_shown_for_ever() {
     }
 }
 
+// A live call that comes back into view (TEL-001, UI-001)
+
+/// It has just appeared. The display is lit, goes dark at the usual time and
+/// is not lit again by later reports. One press then still ends the call.
+fn lights_once(p: &mut Phone, what: &str) {
+    let screen = p.screen();
+    let names = ["dialing", "ringing", "active", "incoming"];
+    assert!(names.contains(&screen), "{what}: {screen}");
+    assert!(p.app.is_screen_on(), "{what}");
+    p.wait(25 * SECOND);
+    p.on(screen);
+    p.wait(6 * SECOND);
+    // Only a call that has been answered goes dark.
+    let later = if screen == "active" { "off" } else { screen };
+    for _ in 0..40 {
+        p.on(later);
+        p.wait(3 * SECOND);
+        p.services.notes |= notify::CALLS_CHANGED;
+    }
+    let before = hang_ups(p);
+    p.key(END);
+    assert_eq!(hang_ups(p), before + 1, "{what}");
+    assert!(matches!(p.services.call, CallState::Ended { .. }), "{what}");
+}
+
+/// The same call as a restarted service reports it.
+fn found_again(call: &CallState, now: u64) -> CallState {
+    match call {
+        CallState::Active { number, .. } => active(number, now),
+        call => call.clone(),
+    }
+}
+
+#[test]
+fn a_closed_call_that_is_still_on_comes_back_and_lights_the_display() {
+    for call in live_calls() {
+        // Closed after ending failed, or without a press on End.
+        for gave_up in [false, true] {
+            // Still lit, or dark and locked by then.
+            for dark in [false, true] {
+                for restarted in [false, true] {
+                    let what = format!("{call:?} {gave_up} {dark} {restarted}");
+                    let mut p = in_a_call(&call);
+                    p.services.down.phone = true;
+                    if gave_up {
+                        p.key(END);
+                        p.wait(62 * SECOND);
+                        p.on("not-ended");
+                    } else {
+                        p.wait(8 * SECOND);
+                    }
+                    p.tap("Close");
+                    p.on("home");
+                    p.wait(if dark { 90 } else { 5 } * SECOND);
+                    p.on(if dark { "off" } else { "home" });
+                    if restarted {
+                        let back = found_again(&call, p.now);
+                        phone_returns(&mut p, back);
+                    } else {
+                        // It only hung, and has nothing new to tell.
+                        p.services.down.phone = false;
+                        let hidden = |p: &Phone| ["home", "off"].contains(&p.screen());
+                        for _ in 0..16 {
+                            if hidden(&p) {
+                                p.wait(SECOND);
+                            }
+                        }
+                    }
+                    p.wait(SECOND);
+                    lights_once(&mut p, &what);
+                }
+            }
+        }
+    }
+}
+
+/// By touch, the same press as on any call.
+#[test]
+fn a_call_that_came_back_ends_with_one_touch() {
+    let mut p = in_a_call(&active(MINA, 0));
+    p.services.down.phone = true;
+    p.key(END);
+    p.wait(62 * SECOND);
+    p.tap("Close");
+    p.wait(90 * SECOND);
+    p.on("off");
+    let since = p.now;
+    phone_returns(&mut p, active(MINA, since));
+    p.wait(SECOND);
+    p.on("active");
+    p.tap_at(END_AT.0, END_AT.1);
+    p.on("ended");
+}
+
+#[test]
+fn a_restarted_interface_shows_and_lights_a_live_call() {
+    for call in live_calls() {
+        for service_late in [false, true] {
+            let mut services = Services::lived_in();
+            services.call = call.clone();
+            services.down.phone = service_late;
+            let mut p = Phone::new(services);
+            p.wait(SECOND);
+            if service_late {
+                p.wait(90 * SECOND);
+                p.on("off");
+                let back = found_again(&call, p.now);
+                phone_returns(&mut p, back);
+                p.wait(SECOND);
+            }
+            lights_once(&mut p, &format!("{call:?} {service_late}"));
+        }
+    }
+}
+
+#[test]
+fn another_call_in_place_of_the_dark_one_lights_the_display() {
+    let mut p = in_a_call(&active(MINA, 0));
+    p.wait(40 * SECOND);
+    p.on("off");
+    p.services.down.phone = true;
+    p.wait(3 * SECOND);
+    let since = p.now;
+    phone_returns(&mut p, active(DAD, since));
+    p.wait(SECOND);
+    p.sees("Dad");
+    lights_once(&mut p, "another call");
+}
+
+/// The person closed a live call and could not dial either. Then it is found.
+#[test]
+fn a_live_call_in_place_of_a_failed_one_does_not_go_dark_at_once() {
+    let mut p = in_a_call(&active(MINA, 0));
+    p.services.down.phone = true;
+    p.wait(8 * SECOND);
+    p.tap("Close");
+    p.type_keys("112");
+    p.key(CALL);
+    p.on("call-failed");
+    p.wait(45 * SECOND);
+    p.on("call-failed");
+    let since = p.now;
+    phone_returns(&mut p, active(MINA, since));
+    p.wait(SECOND);
+    lights_once(&mut p, "after a failed call");
+}
+
+/// It was on the screen all along, so its time-out stays as it was.
+#[test]
+fn a_dark_call_stays_dark_when_the_phone_service_restarts() {
+    let mut p = in_a_call(&active(MINA, 0));
+    p.wait(40 * SECOND);
+    p.on("off");
+    p.services.down.phone = true;
+    p.wait(3 * SECOND);
+    let since = p.now;
+    phone_returns(&mut p, active(MINA, since));
+    for _ in 0..20 {
+        p.wait(3 * SECOND);
+        p.on("off");
+    }
+    p.key(END);
+    p.on("ended");
+}
+
 #[test]
 fn nobody_is_trapped_while_the_phone_service_is_gone() {
     for touch in [false, true] {
