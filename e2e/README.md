@@ -60,7 +60,7 @@ A scenario holds the phone as a person would. [handset.py](handset.py) presses k
 | [busy_modem](scenarios/busy_modem.py) | TEL-001, MSG-001 | Calls while a text is in flight, hanging up that fails, results that come late |
 | [outgoing_sms](scenarios/outgoing_sms.py) | MSG-001 | Sent, delivered, failed and retried, in English and Korean, also long |
 | [incoming_sms](scenarios/incoming_sms.py) | MSG-001, REL-001 | Every digit of long texts is read from the screen, also with power lost between parts |
-| [early_sms](scenarios/early_sms.py) | MSG-001, REL-001 | A text that comes while the phone still opens a new or damaged disk, also a slow one, is shown soon and once |
+| [early_sms](scenarios/early_sms.py) | MSG-001, REL-001 | A text that comes while the phone still opens a new or damaged disk, also a slow one, is shown soon and once. A text sent too early is refused and kept |
 | [threads](scenarios/threads.py) | MSG-001 | Numbers that only look alike stay apart |
 | [contacts](scenarios/contacts.py) | CON-001 | Create, edit, call and delete, with a power cut after each |
 | [home_settings](scenarios/home_settings.py), [themes](scenarios/themes.py) | UI-001 | Clock, signal and counts; every setting and appearance lasts |
@@ -81,6 +81,8 @@ Calls to emergency numbers go only to the simulator and say nothing about real e
 - **A long text may be split, or show one part twice, if power is lost while it arrives.** Coordinator's ruling of 25 December 2026: no text is ever lost, and a duplicate is preferred to a loss, as `docs/architecture/modem.md` says. After an abrupt restart in the middle of a message, `incoming_sms` therefore accepts one leftover incomplete message, marked with "…", that may share one part with the message after it. Until then it accepted only the whole text once. The whole text twice, a part repeated within one message, a missing part, or any repetition without a power cut still fails. The runner notes each case where this happened.
 
 - **A press while the interface itself hangs may be lost**, as [interface.md](../docs/architecture/interface.md) says. `hang` then expects the call to come back to the screen and a second press to end it. The restarted interface reads a lost red key as "lock", so the phone is locked after the call.
+- **A text that the person sends while the phone still opens its disk is refused.** Coordinator's ruling of 26 December 2026: that is acceptable, because the phone says so truthfully and keeps the text in its field. `early_sms` tests the words, the kept text and that one more Send works. `busy_modem` therefore waits until the disk is open before it starts. Until then it did not, and could fail on a busy computer. While a very slow disk opens, the interface can also miss the pause between two letters on one key.
+- **A call dialled while the phone service is down has to wait**, also one to 000, and so does ending one. Each time the service fails, init waits longer before it starts it again, up to 2 seconds ([service-lifecycle.md](../docs/architecture/service-lifecycle.md)). A service that hangs must also be noticed first, which takes 2 more. `hang` accepts the pause for ending a call. Dialling during it is not tested.
 - **Only endless loops of the CPU are caused.** A service that keeps running but never answers a call is covered by the kernel's own tests, not here.
 
 ### Reading the screen

@@ -37,8 +37,12 @@ HANG_UP_WITHIN = {
     # Counted from the first press after the interface is back.
     "ui": 2.5,
 }
-# Longest pause before init starts a service that keeps failing (programs/init).
-LONGEST_PAUSE = 30.0
+# Longest pause before init starts a phone service that keeps failing
+# (docs/architecture/service-lifecycle.md).
+LONGEST_PAUSE = 2.0
+# From the end of the last hang: that pause, up to 2 s until the interface asks again,
+# and 1 s for the modem dialogue and a busy machine.
+AFTER_THE_LAST_HANG = LONGEST_PAUSE + 3.0
 # "Couldn't end the call" comes after 60 s without a sign of ending.
 GIVES_UP = (59.0, 65.0)
 
@@ -253,6 +257,14 @@ def in_time(took, limit):
         raise AssertionError(f"The hang-up took {took:.1f} s, at most {limit} s is expected")
 
 
+def unlock(phone, person):
+    """The lock screen comes when the call has left the screen, and shows for 10 s."""
+    phone.says("locked", "Hold to unlock", never=IN_CALL, timeout=20)
+    if not person.by_touch:
+        return person.press("select", hold=0.8)
+    person.tap(240, 630, hold=0.8)
+
+
 def then_free_again(phone, person, over):
     """The call leaves the screen by itself and the phone works.
 
@@ -342,8 +354,7 @@ def other_service(phone, person, case, references):
     if case.service == "ui" and not early and person.way == KEYPAD:
         # The restarted interface got the lost press before it knew of the call. On the
         # home screen the red key locks the phone, so that is where it is afterwards.
-        phone.says("locked by the lost press", "Hold to unlock", never=IN_CALL, timeout=20)
-        person.press("select", hold=0.8)
+        unlock(phone, person)
     then_free_again(phone, person, over)
     in_time(took, limit)
 
@@ -409,6 +420,7 @@ def never_answers(phone, person, case, references):
     Then the screen says "Ending", and after 60 seconds that the call may still be on,
       with End call and Close
     And once the service works, End call or the call's own screen still ends the call
+    And if the person closed the screen and the display went dark, it lights again
     And a person who closed the screen while it was ending need not press again.
     """
     ready(phone)
@@ -435,6 +447,7 @@ def never_answers(phone, person, case, references):
         if case.ending == "close at the end":
             close(phone, person)
             phone.says("closed", "Contacts", "Settings", never=IN_CALL)
+            wait_until_dark(phone)
     if case.ending == "end again":
         pressed = time.time()
         person.end_call()
@@ -446,27 +459,39 @@ def never_answers(phone, person, case, references):
     took, _ = hung_up(phone, kind, number, pressed, LONGEST_PAUSE + 10, mark)
     over = time.time()
     if case.ending == "close at the end":
-        # The service works again by then, so only the press counts.
+        # The service works again by then, so only the press counts. A phone that went
+        # dark is locked, also after the call.
+        unlock(phone, person)
         then_free_again(phone, person, over)
         return in_time(took, HANG_UP_WITHIN["ui"])
     # The last digit typed makes the service hang once more. Only then may it work.
     waited = pressed + took - stuck.last()
     phone.measurements["end of the last hang to hang-up"] = waited
     then_free_again(phone, person, over)
-    in_time(waited, LONGEST_PAUSE + HANG_UP_WITHIN["phone"])
+    in_time(waited, AFTER_THE_LAST_HANG)
+
+
+def wait_until_dark(phone):
+    """The display sleeps after a minute without a key (interface.md)."""
+    deadline = time.monotonic() + 75
+    while not phone.glance().blank():
+        phone.check()
+        if time.monotonic() > deadline:
+            raise AssertionError("The display never went dark, so nothing was tested")
+        time.sleep(0.2)
 
 
 def wait_for_call_screen(phone, person, mark, number):
-    """The service finds the call when it starts again, and the interface shows it."""
-    phone.record.wait("command", LONGEST_PAUSE + 10, since=mark, text="AT+CLCC")
-    time.sleep(3)
-    dark = phone.glance().blank()
-    phone.measurements["display when the call comes back"] = "dark" if dark else "lit"
-    phone.show("the call comes back")
-    if dark:
-        # Any key or touch lights it and does nothing else.
-        person.press("left") if person.way == KEYPAD else person.tap(240, 300)
-    phone.says("the call is back", "In call", "End call", number)
+    """The service finds the call when it starts again, and the interface shows it.
+
+    It asks at least every 15 s, and lights the display if that is dark (interface.md).
+    Nobody touches the phone meanwhile.
+    """
+    # One pause may follow the last hang, and one may come before it.
+    phone.record.wait("command", 2 * LONGEST_PAUSE + 10, since=mark, text="AT+CLCC")
+    back = time.time()
+    phone.says("the call is back, on a lit display", "In call", "End call", number, timeout=17)
+    phone.measurements["service back, to the call on the screen"] = time.time() - back
 
 
 def close(phone, person):

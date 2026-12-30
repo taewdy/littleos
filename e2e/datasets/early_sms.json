@@ -1,4 +1,5 @@
 {
+  "refused": ["keypad", "touch"],
   "disks": ["fresh", "damaged"],
   "read_speeds": [null, 8000000, 3000000],
   "sent": ["before switching on", "as the modem is ready", "a second later"]

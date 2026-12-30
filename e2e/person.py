@@ -6,6 +6,8 @@ and from looking at the screens. Nothing here knows whether an action worked.
 
 import time
 
+from disk import FLUSH, read_log
+
 # Parts of the screen that show the time of day or a running count.
 CLOCK = (386, 0, 94, 44)
 HOME_CLOCK = (0, 88, 480, 130)
@@ -198,6 +200,26 @@ def ready(phone):
     # The last command of the start sequence in docs/architecture/modem.md.
     phone.record.wait("command", 40, since=mark, text="AT+CLCC")
     phone.first_picture()
+
+
+def disk_is_open(phone) -> bool:
+    """Whether a new or damaged disk is ready. Opening ends with writing to it and making
+    that durable, and writes nothing before (storage-format.md)."""
+    return any(entry.flags & FLUSH for entry in read_log(phone.disk_log.read_bytes()))
+
+
+def ready_to_send(phone):
+    """As `ready`, for a new phone, and wait until it can store things.
+
+    Until then it refuses to send (modem.md), which `early_sms` tests by itself.
+    """
+    ready(phone)
+    deadline = time.monotonic() + 60
+    while not disk_is_open(phone):
+        phone.check()
+        if time.monotonic() > deadline:
+            raise AssertionError("The disk was not open within a minute")
+        time.sleep(0.05)
 
 
 def by_both(cases):

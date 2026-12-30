@@ -175,7 +175,7 @@ class Scenarios(unittest.TestCase):
             ("hang", {"ending": {"calls": ["active"], "press": ["never"]}, "others_in_call": [],
                       "another_caller": [], "never_answers": [],
                       "idle": {"services": [], "sharing": []}}),
-            ("early_sms", {"disks": ["lost"], "read_speeds": [None], "sent": []}),
+            ("early_sms", {"refused": [], "disks": ["lost"], "read_speeds": [None], "sent": []}),
             ("busy_modem", {"silent_modem": [True], "actions": ["wait"]}),
             ("damage", [{"spot": "everything", "bit": 0}]),
         ):
