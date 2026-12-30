@@ -3,6 +3,7 @@
 import json
 import re
 import socket
+import struct
 import tempfile
 import threading
 import time
@@ -11,10 +12,11 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import qemu  # noqa: F401  Adds the simulator to the import path.
+from disk import FLUSH
 from person import WAYS
 from record import Record
 from run_phone import SCENARIOS
-from scenarios import busy_modem, damage, dialling, incoming_sms, revoking
+from scenarios import busy_modem, damage, dialling, early_sms, hang, incoming_sms, revoking
 from screen import References, Screen
 from server import Simulator
 
@@ -170,6 +172,10 @@ class Scenarios(unittest.TestCase):
             ("calls", {"number": "1", "outgoing": ["explode"], "incoming": []}),
             ("crash", {"services": ["init"], "moments": ["idle"]}),
             ("revoking", {"actions": ["stop sharing"], "contacts": [["A", "1"]]}),
+            ("hang", {"ending": {"calls": ["active"], "press": ["never"]}, "others_in_call": [],
+                      "another_caller": [], "never_answers": [],
+                      "idle": {"services": [], "sharing": []}}),
+            ("early_sms", {"refused": [], "disks": ["lost"], "read_speeds": [None], "sent": []}),
             ("busy_modem", {"silent_modem": [True], "actions": ["wait"]}),
             ("damage", [{"spot": "everything", "bit": 0}]),
         ):
@@ -228,6 +234,117 @@ class Scenarios(unittest.TestCase):
                 for wrong in ("001002003001002003", "001002", "001001001002003",
                               "002001003", "001002001002003"):  # fmt: skip
                     self.assertNotIn(wrong, allowed(parts, cut))
+
+    def test_a_hang_needs_proof(self):
+        """Many interrupts at one address, not just time that passed."""
+        loop = [(at / 10, 0x5000) for at in range(20)]
+        busy = [(at / 10, 0x1000 + at) for at in range(20)]
+        self.assertEqual(hang.stuck_at(loop), (0x5000, 0.0, 1.9))
+        self.assertEqual(hang.stuck_at(loop + busy[:10])[0], 0x5000)
+        for healthy in ([], busy, loop[:4], loop[:8] + busy):
+            self.assertIsNone(hang.stuck_at(healthy))
+
+    def hung(self, stops, record=None):
+        """A phone whose log shows these seconds and addresses from now on."""
+        start = time.time()
+        return SimpleNamespace(
+            record=record or Record(), measurements={}, check=lambda: None,
+            type_on_serial=lambda data: None,
+            interrupted=lambda since: [
+                (start + at, place) for at, place in stops
+                if since <= start + at <= time.time()
+            ],
+        )  # fmt: skip
+
+    def test_a_hang_that_never_was_or_lasts_wrongly_fails(self):
+        def loop(seconds):
+            return [(0.01 + at / 10, 0x5000) for at in range(int(seconds * 10))]
+
+        good = hang.Stuck(self.hung(loop(2.1)), "location")
+        good.wait_until_stuck()
+        good.wait_until_ended()
+        for stops, message in (([], "did not hang"), (loop(1.0), "its limit is"),
+                               (loop(4.5), "its limit is"), (loop(60), "nothing ended it")):  # fmt: skip
+            with self.subTest(message=message), self.assertRaisesRegex(AssertionError, message):
+                stuck = hang.Stuck(self.hung(stops), "location")
+                stuck.wait_until_stuck()
+                stuck.wait_until_ended()
+
+    def test_a_hang_of_the_wrong_service_fails(self):
+        loop = [(0.01 + at / 10, 0x5000) for at in range(21)]
+        for service, restarted in (("ui", True), ("phone", False)):
+            phone = self.hung(loop)
+            phone.record.wait = lambda *a, **k: Record.wait(phone.record, "command", 0.2, **k)
+            stuck = hang.Stuck(phone, service)
+            if restarted:
+                phone.record.add("command", text="ATE0")
+            stuck.place = 0x5000
+            with self.subTest(service=service), self.assertRaises(AssertionError):
+                stuck.check_who()
+
+    def test_a_late_or_missing_hang_up_fails(self):
+        phone = SimpleNamespace(record=Record(), measurements={}, check=lambda: None)
+        phone.glance = lambda: Screen(480, 800, bytes(480 * 800 * 3))
+        phone.show = phone.keep = lambda *_: None
+        phone.complaint = lambda screen, says=(), never=(): ""
+        phone.record.add("ended_by_phone", number="1")
+        took, _ = hang.hung_up(phone, "ended_by_phone", "1", time.time() - 4, 3, 0)
+        with self.assertRaisesRegex(AssertionError, "at most 3"):
+            hang.in_time(took + 8, 3)
+        with self.assertRaisesRegex(AssertionError, "One press did not end"):
+            hang.hung_up(phone, "ended_by_phone", "2", time.time() - 30, 3, 0)
+
+        def ends_later(number):
+            hung = lambda: phone.record.add("ended_by_phone", number=number)  # noqa: E731
+            threading.Timer(0.8, hung).start()
+            return hang.hung_up(phone, "ended_by_phone", number, time.time(), 3, 0)
+
+        self.assertEqual(len(ends_later("3")[1]), 1)
+        phone.complaint = lambda screen, says=(), never=(): never and "says 'Call ended'"
+        with self.assertRaisesRegex(AssertionError, "the line is open"):
+            ends_later("4")
+        phone.complaint = lambda screen, says=(), never=(): "does not say 'Ending'"
+        for screens in ([], [phone.glance()]):
+            with self.assertRaises(AssertionError):
+                hang.says_ending(phone, self.approving, "x", screens, "1")
+
+    def test_hangs_cover_what_was_agreed(self):
+        cases = hang.cases(HERE / "datasets/hang.json")
+        for way in WAYS:
+            for call in hang.CALLS:
+                for press in hang.PRESSES:
+                    self.assertTrue(any((c.kind, c.way, c.call, c.press) ==
+                                        ("ending", way, call, press) for c in cases))  # fmt: skip
+            others = {c.service for c in cases if (c.kind, c.way) == ("other service", way)}
+            self.assertEqual(others, {"data", "location", "ui"})
+        idle = {(c.service, c.sharing) for c in cases if c.kind == "idle"}
+        self.assertEqual(len(idle), 8)
+
+    def test_a_late_early_text_fails(self):
+        phone = SimpleNamespace(measurements={})
+        limit = early_sms.ACKNOWLEDGED_WITHIN
+        # Pushed, disk open, acknowledged. Counted from the later of the first two.
+        for times in ((0, None, limit), (0, 50, 50 + limit), (60, 50, 60 + limit)):
+            early_sms.judge(phone, *times)
+        for times in ((0, None, limit + 1), (0, 50, 51 + limit), (60, 50, 61 + limit)):
+            with self.subTest(times=times), self.assertRaisesRegex(AssertionError, "promised"):
+                early_sms.judge(phone, *times)
+        with self.assertRaisesRegex(AssertionError, "before the disk was open"):
+            early_sms.judge(phone, 0, 50, 49)
+        early_sms.judge(phone, 0, 50, 50 + early_sms.AFTER_GIVING_UP, True)
+        with self.assertRaisesRegex(AssertionError, "promised"):
+            early_sms.judge(phone, 0, 50, 51 + early_sms.AFTER_GIVING_UP, True)
+
+    def test_an_open_disk_is_noticed_even_right_before_the_text_is_taken(self):
+        log = self.root / "log"
+        log.write_bytes(b"")
+        phone = SimpleNamespace(disk_log=log, switch_on=lambda: None)
+        flushed = bytes(512) + struct.pack("<QQQQ", 0, 0, FLUSH, 0).ljust(512, b"\0")
+        with early_sms.DiskOpened(phone) as disk:
+            time.sleep(0.2)
+            self.assertIsNone(disk.at)
+            log.write_bytes(flushed)
+        self.assertLess(time.time() - disk.at, 0.2)
 
     def test_damage_needs_something_to_damage(self):
         disk = bytearray(8 * 512)

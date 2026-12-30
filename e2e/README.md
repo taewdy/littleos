@@ -39,7 +39,7 @@ Until the kernel had interrupts and services, any line in QEMU's exception log f
 - `svc #0` from EL0 to EL1, the only system call instruction in the kernel ABI
 - a return from EL1 to EL0 or EL1
 
-Everything else still fails: aborts and undefined instructions at any level, FIQ, breakpoints, hypervisor calls, a system call made by the kernel itself, device errors and any line not recognised. A service crashing therefore fails the shipped image too, even if the phone recovers. A future crash scenario must state how many EL0 faults it expects, and EL1 faults can never be allowed.
+Everything else still fails: aborts and undefined instructions at any level, FIQ, breakpoints, hypervisor calls, a system call made by the kernel itself, device errors and any line not recognised. A service crashing therefore fails the shipped image too, even if the phone recovers. A crash scenario must state how many EL0 faults it expects, and EL1 faults can never be allowed.
 
 QEMU prints an ESR value for interrupts, but it is left over from an earlier exception. The tester ignores it.
 
@@ -60,6 +60,7 @@ A scenario holds the phone as a person would. [handset.py](handset.py) presses k
 | [busy_modem](scenarios/busy_modem.py) | TEL-001, MSG-001 | Calls while a text is in flight, hanging up that fails, results that come late |
 | [outgoing_sms](scenarios/outgoing_sms.py) | MSG-001 | Sent, delivered, failed and retried, in English and Korean, also long |
 | [incoming_sms](scenarios/incoming_sms.py) | MSG-001, REL-001 | Every digit of long texts is read from the screen, also with power lost between parts |
+| [early_sms](scenarios/early_sms.py) | MSG-001, REL-001 | A text that comes while the phone still opens a new or damaged disk, also a slow one, is shown soon and once. A text sent too early is refused and kept |
 | [threads](scenarios/threads.py) | MSG-001 | Numbers that only look alike stay apart |
 | [contacts](scenarios/contacts.py) | CON-001 | Create, edit, call and delete, with a power cut after each |
 | [home_settings](scenarios/home_settings.py), [themes](scenarios/themes.py) | UI-001 | Clock, signal and counts; every setting and appearance lasts |
@@ -67,16 +68,22 @@ A scenario holds the phone as a person would. [handset.py](handset.py) presses k
 | [damage](scenarios/damage.py) | REL-001 | One flipped bit on the disk loses at most the record it hit |
 | [power_cuts](scenarios/power_cuts.py) | REL-001 | Losing power around a save never looks like damage |
 | [crash](scenarios/crash.py) | REL-001 | Each service crashes when idle, in a call, sending and sharing |
+| [hang](scenarios/hang.py) | REL-001, TEL-001 | Each service stops answering, idle and in a call. One press still ends the call, and only that one |
 
 Calls to emergency numbers go only to the simulator and say nothing about real emergency calling. Nothing here is evidence about hardware.
 
 **A crash scenario needs the separate crash-test image** (`tools/build.py --variant crash`), where a digit on the serial line crashes a service. It expects exactly one EL0 fault. Without `--crash-image` the runner prints `NOT RUN`. A service that panics on its own exits without a processor fault, so the exception log does not show it. Such a restart is noticed only through the screen or the modem.
 
+**A hang scenario needs the crash-test image too.** Digits `5` to `8` make a service loop for ever, which causes no processor fault, so none is allowed. That it really hung is shown by QEMU's log: interrupts find a program at one single address ten times a second, for as long as the limit of that service, and then no more. The modem shows whether it was the phone service, because only that starts its dialogue anew. A case where the press and the hang did not meet fails, because it tested nothing. The runner prints the time from the press to the hang-up at the modem. Its limits are sums of documented times, given in the scenario, and not taken from measurements.
+
 ### Known limits
 
 - **A long text may be split, or show one part twice, if power is lost while it arrives.** Coordinator's ruling of 25 December 2026: no text is ever lost, and a duplicate is preferred to a loss, as `docs/architecture/modem.md` says. After an abrupt restart in the middle of a message, `incoming_sms` therefore accepts one leftover incomplete message, marked with "…", that may share one part with the message after it. Until then it accepted only the whole text once. The whole text twice, a part repeated within one message, a missing part, or any repetition without a power cut still fails. The runner notes each case where this happened.
 
-- **No scenario covers a service that hangs during a call.** The interface carries one request at a time, so hanging up may then wait for the one in progress, by its own account up to 12 seconds. Testing it needs a way to stall a service in the crash-test image, which does not exist.
+- **A press while the interface itself hangs may be lost**, as [interface.md](../docs/architecture/interface.md) says. `hang` then expects the call to come back to the screen and a second press to end it. The restarted interface reads a lost red key as "lock", so the phone is locked after the call.
+- **A text that the person sends while the phone still opens its disk is refused.** Coordinator's ruling of 26 December 2026: that is acceptable, because the phone says so truthfully and keeps the text in its field. `early_sms` tests the words, the kept text and that one more Send works. `busy_modem` therefore waits until the disk is open before it starts. Until then it did not, and could fail on a busy computer. While a very slow disk opens, the interface can also miss the pause between two letters on one key.
+- **A call dialled while the phone service is down has to wait**, also one to 000, and so does ending one. Each time the service fails, init waits longer before it starts it again, up to 2 seconds ([service-lifecycle.md](../docs/architecture/service-lifecycle.md)). A service that hangs must also be noticed first, which takes 2 more. `hang` accepts the pause for ending a call. Dialling during it is not tested.
+- **Only endless loops of the CPU are caused.** A service that keeps running but never answers a call is covered by the kernel's own tests, not here.
 
 ### Reading the screen
 
@@ -87,7 +94,7 @@ python3 run_phone.py --image ELF --approve --references results/candidates
 python3 sheet.py results/candidates
 ```
 
-[sheet.py](sheet.py) joins them into numbered sheets with an index. Look at every one before copying it to `references/`. While collecting, a picture used twice must already match itself. The pictures in `references/` were reviewed by the coordinator on 26 December 2026. They came from builds of 4ae40ab and 0f7a89f.
+[sheet.py](sheet.py) joins them into numbered sheets with an index. Look at every one before copying it to `references/`. While collecting, a picture used twice must already match itself. The pictures in `references/` were reviewed by the coordinator on 26 December 2026. They came from builds of 4ae40ab and 0f7a89f, and those of `hang` from e64eb76 and earlier commits of the same branch.
 
 Every picture must also say what the scenario claims, such as "Call ended", and must not say what would be untrue. [words.py](words.py) reads the screen with the text recognition of macOS for that. It applies while collecting too, so a picture of the wrong screen is never saved as a candidate, and an approved wrong picture still fails. On other systems the runner prints `WORDS NOT CHECKED` and collecting is refused.
 

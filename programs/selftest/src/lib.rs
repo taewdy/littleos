@@ -50,6 +50,8 @@ pub const UI_CASES: &[(&str, Ending)] = &[
     ("receiver-death", Exit(0)),
     ("token-of-dead-instance", Exit(0)),
     ("notify-coalesced", Exit(0)),
+    ("never-answered", Exit(0)),
+    ("slow-but-healthy", Exit(0)),
 ];
 
 /// After the table Ui crashes this often, each time holding 4 MiB. A leak of
@@ -57,6 +59,8 @@ pub const UI_CASES: &[(&str, Ending)] = &[
 pub const CHURN: usize = 100;
 /// Then Location loops forever and Ui must still get this many turns.
 pub const DURING_RUNAWAY: usize = 5;
+/// How often Ui has ended when Location, started again, is told to loop again.
+pub const SECOND_RUNAWAY: usize = UI_CASES.len() + CHURN + DURING_RUNAWAY;
 
 pub const UI_HEAP: usize = 4 << 20;
 
@@ -71,12 +75,20 @@ pub const STORE: u8 = 3;
 pub const LOAD: u8 = 4;
 /// Send Location these bits.
 pub const POKE: u8 = 5;
+/// Answer after `SLOW_ANSWER`, coming back to Receive meanwhile.
+pub const SLOW: u8 = 6;
+pub const SLOW_ANSWER: u64 = rt::millis(3000);
 
 // First byte of a call to Phone.
 /// Crash before replying, after giving the reply token to Data.
 pub const DIE: u8 = 1;
 /// How did using the old token go? The reply is an i64.
 pub const VERDICT: u8 = 2;
+/// Go on receiving, but never answer anything again.
+pub const DEAF: u8 = 3;
+/// Make this many slow calls to Data before answering.
+pub const CHAIN: u8 = 4;
+pub const SLOW_CALLS: u64 = 3;
 
 /// Tells Location to loop forever.
 pub const SPIN: u64 = 1 << 30;

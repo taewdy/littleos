@@ -19,6 +19,8 @@ pub struct Store {
     pub country: Option<u16>,
     /// Answers every request with this.
     pub fault: Option<Fault>,
+    /// How often it did.
+    pub refused: u32,
     /// Does the work but loses the answer.
     pub lose_answers: bool,
 }
@@ -31,6 +33,7 @@ impl Store {
             return DataReply::Fault(Fault::Invalid);
         }
         if let Some(fault) = self.fault {
+            self.refused += 1;
             return DataReply::Fault(fault);
         }
         let reply = self.work(request);

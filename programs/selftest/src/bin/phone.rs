@@ -26,6 +26,15 @@ fn main() -> i64 {
                 };
                 let _ = rt::reply(token, &verdict.to_le_bytes());
             }
+            Some(&DEAF) => loop {
+                let _ = rt::receive(&mut [], FOREVER);
+            },
+            Some(&CHAIN) => {
+                for _ in 0..SLOW_CALLS {
+                    expect!(rt::call(Program::Data, &[SLOW], &mut [], FOREVER), Ok(0));
+                }
+                let _ = rt::reply(token, &[]);
+            }
             _ => {
                 let mut note = [STORE; 9];
                 note[1..].copy_from_slice(&token.number().to_le_bytes());

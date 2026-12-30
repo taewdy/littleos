@@ -6,8 +6,8 @@ use littleos_abi::{InputEvent, notify};
 use littleos_proto::{
     CallRecord, CallState, Contact, DataReply, DataRequest, Fault, Id, Language, LocationReply,
     LocationRequest, MAX_CONTACTS, MAX_NAME_CHARS, MAX_NUMBER_CHARS, MAX_TEXT_CHARS, Message,
-    MessageState, Network, PhoneReply, PhoneRequest, Settings, Sharing, Theme, Thread, check,
-    number::same as same_line,
+    MessageState, Network, PhoneReply, PhoneRequest, Registration, Settings, Sharing, Theme,
+    Thread, check, number::same as same_line,
 };
 
 use crate::canvas::Canvas;
@@ -28,6 +28,12 @@ use crate::time::{self, Moment};
 const MS: u64 = 1_000_000;
 /// How long a button on the lock screen has to be held.
 const HOLD: u64 = 600 * MS;
+/// A wish to end a call holds this long without a sign of success. That covers
+/// six hangs of the phone service in a row, with init's growing pauses.
+const WISH: u64 = 60 * SECOND;
+/// "No call" for this long, with a modem, is no longer a service that has just
+/// been started.
+const SURE: u64 = 5 * SECOND;
 /// Input ignored after a call takes or leaves the screen, so that a press
 /// meant for what was there before does nothing.
 const GUARD: u64 = 400 * MS;
@@ -290,6 +296,39 @@ pub struct Description {
     pub cut: Vec<String>,
 }
 
+/// How a call that shall end began, or that it was answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Began {
+    Dialled,
+    Incoming,
+    Answered,
+}
+
+/// The user pressed End or Decline, and the call is not known to be over.
+#[derive(Clone, Debug)]
+pub(crate) struct Wish {
+    pub(crate) number: String,
+    began: Began,
+    /// Length of the call at the press.
+    pub(crate) talked: Option<u64>,
+    until: u64,
+    /// The phone service did not take the press.
+    pub(crate) held_up: bool,
+    pub(crate) given_up: bool,
+    /// Not asked again before this.
+    again: u64,
+    /// Look at the call again once `again` has come.
+    look: bool,
+}
+
+/// The phone service reports no call, but not how the last one ended.
+#[derive(Clone, Copy, Debug)]
+struct Gone {
+    since: u64,
+    /// Without interruption, and with a modem to ask.
+    sure_since: Option<u64>,
+}
+
 pub struct App {
     pub(crate) width: i32,
     pub(crate) height: i32,
@@ -334,6 +373,8 @@ pub struct App {
     pub(crate) tones: String,
     pub(crate) tone_pad: bool,
     call_since: u64,
+    wish: Option<Wish>,
+    gone: Option<Gone>,
     /// Seconds talked, while an ending call is not yet over.
     pub(crate) talked: Option<u64>,
     call_page: Page,
@@ -366,6 +407,22 @@ pub struct App {
     view: View,
     drawn: Option<Vec<Op>>,
     cache: Cache,
+}
+
+fn is_live(call: &CallState) -> bool {
+    !matches!(call, CallState::Idle | CallState::Ended { .. })
+}
+
+/// The number of a live call, empty if it is withheld.
+fn party(call: &CallState) -> Option<&str> {
+    match call {
+        CallState::Idle | CallState::Ended { .. } => None,
+        CallState::Dialing { number }
+        | CallState::Ringing { number }
+        | CallState::Incoming { number }
+        | CallState::Active { number, .. }
+        | CallState::Ending { number } => Some(number),
+    }
 }
 
 fn new_editor(kind: Kind, text: &str, language: Language) -> Editor {
@@ -413,6 +470,8 @@ impl App {
             tones: String::new(),
             tone_pad: false,
             call_since: 0,
+            wish: None,
+            gone: None,
             talked: None,
             call_page: Page::new(Screen::Home),
             phone_checked: 0,
@@ -477,6 +536,11 @@ impl App {
         next.extend(self.notice.as_ref().map(|n| n.until));
         next.extend(self.repeat.map(|r| r.1));
         next.extend(self.zero);
+        if let Some(wish) = self.wish.as_ref().filter(|w| !w.given_up) {
+            next.push(wish.until);
+            next.extend(wish.look.then_some(wish.again));
+        }
+        next.extend(self.gone_check());
         // The hold shows its progress in tenths.
         next.extend(self.hold.as_ref().map(|_| self.now + HOLD / 10));
         next.extend([self.phone_checked + self.poll_interval()]);
@@ -490,7 +554,9 @@ impl App {
             if self.takes_time() && !self.is_slow() {
                 next.push(self.call_since + PATIENCE);
             }
-            if let (true, CallState::Active { since, .. }) = (self.in_call_screen(), &self.call) {
+            if let (true, CallState::Active { since, .. }) = (self.in_call_screen(), &self.call)
+                && self.wish_shown().is_none()
+            {
                 next.push(self.now + SECOND - self.now.saturating_sub(*since) % SECOND);
             }
         }
@@ -556,6 +622,12 @@ impl App {
 
     /// Takes the next request to carry to a service. Take them all.
     pub fn next_request(&mut self) -> Option<Outgoing> {
+        // The call may have changed while this waited, so look first.
+        if self.link.drop_stale(self.now) {
+            self.hold_up_wish();
+            self.refresh(Topic::Phone);
+            self.settle();
+        }
         self.link.take(self.now)
     }
 
@@ -607,6 +679,8 @@ impl App {
             "off"
         } else if self.in_call_screen() {
             match (&self.attempt, &self.call) {
+                _ if self.wish_failed() => "not-ended",
+                _ if self.wish_shown().is_some() => "ending",
                 (Some(a), _) if a.failed.is_some() => "call-failed",
                 (Some(_), _) | (_, CallState::Dialing { .. }) => "dialing",
                 (_, CallState::Ringing { .. }) => "ringing",
@@ -767,12 +841,30 @@ impl App {
 
     pub(crate) fn in_call_screen(&self) -> bool {
         self.attempt.is_some()
+            || self.wish_failed()
             || (self.call != CallState::Idle && self.closed.as_ref() != Some(&self.call))
     }
 
     /// On a locked phone, call buttons have to be held.
     pub(crate) fn call_guarded(&self) -> bool {
-        self.locked && matches!(self.call, CallState::Incoming { .. }) && self.attempt.is_none()
+        self.locked
+            && matches!(self.call, CallState::Incoming { .. })
+            && self.attempt.is_none()
+            && self.wish_shown().is_none()
+    }
+
+    /// A wish that the call screen shows instead of the last known call.
+    pub(crate) fn wish_shown(&self) -> Option<&Wish> {
+        self.wish.as_ref().filter(|w| w.held_up)
+    }
+
+    pub(crate) fn wish_failed(&self) -> bool {
+        self.wish.as_ref().is_some_and(|w| w.given_up)
+    }
+
+    /// The call screen can be left without knowing that the call is over.
+    pub(crate) fn can_leave_call(&self) -> bool {
+        self.call_unsure() || self.wish_failed()
     }
 
     pub(crate) fn call_unsure(&self) -> bool {
@@ -781,6 +873,7 @@ impl App {
 
     pub(crate) fn call_focus(&self) -> Option<Act> {
         Some(match (&self.attempt, &self.call) {
+            _ if self.wish_shown().is_some() => Act::HangUp,
             (Some(a), _) if a.failed.is_some() => Act::CloseCall,
             (None, CallState::Incoming { .. }) => Act::Answer,
             (None, CallState::Ended { .. }) => Act::CloseCall,
@@ -795,6 +888,8 @@ impl App {
             return Some(if self.locked { SLEEP_LOCKED } else { SLEEP });
         }
         match (&self.attempt, &self.call) {
+            _ if self.wish_failed() => Some(SLEEP),
+            _ if self.wish_shown().is_some() => None,
             (None, CallState::Active { .. }) => Some(SLEEP_IN_CALL),
             (None, CallState::Ended { .. }) => Some(SLEEP),
             (Some(a), _) if a.failed.is_some() => Some(SLEEP),
@@ -814,6 +909,8 @@ impl App {
     /// Waiting for the network to start or end a call.
     fn takes_time(&self) -> bool {
         match (&self.attempt, &self.call) {
+            _ if self.wish_failed() => false,
+            _ if self.wish_shown().is_some() => true,
             (Some(a), _) => a.failed.is_none(),
             (None, call) => matches!(call, CallState::Dialing { .. } | CallState::Ending { .. }),
         }
@@ -845,6 +942,7 @@ impl App {
             self.phone_checked = now;
             self.refresh(Topic::Phone);
         }
+        self.run_wish();
         if self.screen_on && self.closes_itself() && self.call_since + ENDED <= now {
             self.close_call();
         }
@@ -888,7 +986,9 @@ impl App {
         self.screen_on = false;
         self.dark_since = self.now;
         if self.in_call_screen() {
-            if matches!(self.call, CallState::Active { .. }) && self.attempt.is_none() {
+            let active = matches!(self.call, CallState::Active { .. }) && self.attempt.is_none();
+            // A call that may still be on must not be forgotten either.
+            if active || self.wish_failed() {
                 return;
             }
             self.close_call();
@@ -1065,6 +1165,22 @@ impl App {
         let Some(purpose) = self.link.settle(ticket) else {
             return;
         };
+        let to_phone = matches!(
+            purpose,
+            Purpose::Load(Topic::Phone)
+                | Purpose::Dial
+                | Purpose::Answer
+                | Purpose::HangUp
+                | Purpose::Tone
+                | Purpose::Dismiss
+        );
+        // It may have been restarted, and then "no call" means nothing yet.
+        if to_phone
+            && outcome == Err(None)
+            && let Some(gone) = &mut self.gone
+        {
+            gone.sure_since = None;
+        }
         match purpose {
             Purpose::Load(topic) => self.loaded(topic, ticket, outcome),
             Purpose::SetSettings => self.settings_answered(outcome),
@@ -1123,9 +1239,26 @@ impl App {
                             self.new_call_phase();
                         }
                     }
+                } else if matches!(outcome, Err(Some(_))) {
+                    // Cancelled meanwhile, and there never was a call.
+                    self.drop_wish();
                 }
             }
-            Purpose::Answer | Purpose::HangUp | Purpose::Tone => {
+            Purpose::HangUp => {
+                self.refresh(Topic::Phone);
+                match outcome {
+                    Ok(_) => {}
+                    // It went away, or is new and does not know the call yet.
+                    Err(None | Some(Fault::WrongState)) => self.hold_up_wish(),
+                    Err(Some(_)) => {
+                        self.drop_wish();
+                        if self.in_call_screen() {
+                            self.tell(S::CallAction, true);
+                        }
+                    }
+                }
+            }
+            Purpose::Answer | Purpose::Tone => {
                 self.refresh(Topic::Phone);
                 // Too late is no failure: the call has already moved on.
                 if !matches!(outcome, Ok(_) | Err(Some(Fault::WrongState))) && self.in_call_screen()
@@ -1411,13 +1544,29 @@ impl App {
     // Calls
 
     fn call_is(&mut self, call: CallState) {
-        if self.closed.as_ref().is_some_and(|c| *c != call) {
+        if call == CallState::Idle && !self.surely_over() {
+            return;
+        }
+        self.gone = None;
+        let shown = self.in_call_screen();
+        let wished = self.wish_shown().is_some();
+        self.compare_wish(&call);
+        // A live call is only closed for want of an answer, and here is one.
+        if is_live(&call) || self.closed.as_ref().is_some_and(|c| *c != call) {
             self.closed = None;
         }
         let kind = core::mem::discriminant::<CallState>;
-        let shown = self.in_call_screen();
-        let new = kind(&call) != kind(&self.call);
+        // After a restart one call can follow another directly.
+        let other = match (party(&self.call), party(&call)) {
+            // The network may send the number a moment after the first ring.
+            (Some(a), Some(b)) => !a.is_empty() && !self.is_same_party(a, b),
+            _ => false,
+        };
+        let new = kind(&call) != kind(&self.call) || other || wished != self.wish_shown().is_some();
         self.talked = match (&self.call, &call) {
+            (_, CallState::Ending { .. }) if self.wish.is_some() => {
+                self.wish.as_ref().and_then(|w| w.talked)
+            }
             (CallState::Active { since, .. }, CallState::Ending { .. }) => {
                 Some(self.now.saturating_sub(*since) / SECOND)
             }
@@ -1426,11 +1575,128 @@ impl App {
         };
         self.call = call;
         let live = self.call != CallState::Idle && self.closed.is_none();
+        let mut replaced = false;
         if live || self.attempt.as_ref().is_some_and(|a| a.accepted) {
-            self.attempt = None;
+            replaced = self.attempt.take().is_some();
         }
-        if new || shown != self.in_call_screen() {
+        if new || replaced || shown != self.in_call_screen() {
             self.new_call_phase();
+        }
+    }
+
+    /// Whether "no call" can be believed. The service says how a call ended
+    /// before it says that there is none, except after it was restarted: then
+    /// it first has to ask the modem.
+    fn surely_over(&mut self) -> bool {
+        if !is_live(&self.call) && self.wish.is_none() {
+            return true;
+        }
+        let now = self.now;
+        let modem = |n: &Network| n.registration != Registration::NoModem;
+        let gone = self.gone.get_or_insert(Gone {
+            since: now,
+            sure_since: None,
+        });
+        if self.network.as_ref().is_some_and(modem) {
+            let since = *gone.sure_since.get_or_insert(now);
+            since + SURE <= now
+        } else {
+            gone.sure_since = None;
+            self.wish.is_none() && gone.since + WISH <= now
+        }
+    }
+
+    /// When to ask whether there is still no call.
+    fn gone_check(&self) -> Option<u64> {
+        let feed = self.feed(Topic::Phone);
+        if feed.wanted || feed.ticket.is_some() {
+            return None;
+        }
+        Some(self.gone?.sure_since? + SURE)
+    }
+
+    fn is_same_party(&self, a: &str, b: &str) -> bool {
+        a == b || (!a.is_empty() && !b.is_empty() && same_line(a, b, self.health.home_country))
+    }
+
+    /// Keeps, repeats or drops the wish to end a call, now that the service
+    /// reports `call`. It may only ever end the call it was made for.
+    fn compare_wish(&mut self, call: &CallState) {
+        let Some(mut wish) = self.wish.take() else {
+            return;
+        };
+        // This is still the news from before the call was asked for.
+        if self.waiting(|p| *p == Purpose::Dial) && !matches!(call, CallState::Incoming { .. }) {
+            self.wish = Some(wish);
+            return;
+        }
+        let (number, fits) = match call {
+            CallState::Idle | CallState::Ended { .. } => (None, false),
+            CallState::Dialing { number } | CallState::Ringing { number } => {
+                (Some(number), wish.began == Began::Dialled)
+            }
+            CallState::Incoming { number } => {
+                // The network sends it a moment after the first ring.
+                if wish.number.is_empty() && !wish.held_up {
+                    wish.number.clone_from(number);
+                }
+                (Some(number), wish.began == Began::Incoming)
+            }
+            CallState::Active { number, .. } | CallState::Ending { number } => (Some(number), true),
+        };
+        if !fits || !number.is_some_and(|n| self.is_same_party(n, &wish.number)) {
+            self.drop_wish();
+            return;
+        }
+        // Once given up, it takes another press.
+        if wish.given_up {
+            return;
+        }
+        if matches!(call, CallState::Active { .. }) {
+            wish.began = Began::Answered;
+        }
+        if matches!(call, CallState::Ending { .. }) {
+            wish.until = self.now + WISH;
+            wish.held_up = false;
+        } else if !self.waiting(|p| *p == Purpose::HangUp) {
+            if self.now < wish.again {
+                wish.look = true;
+            } else {
+                wish.again = self.now + SECOND;
+                self.phone(PhoneRequest::HangUp, Purpose::HangUp);
+            }
+        }
+        self.wish = Some(wish);
+    }
+
+    fn drop_wish(&mut self) {
+        self.wish = None;
+        self.link.withdraw(&Purpose::HangUp);
+    }
+
+    fn hold_up_wish(&mut self) {
+        if let Some(wish) = self.wish.as_mut().filter(|w| !w.held_up) {
+            wish.held_up = true;
+            if self.in_call_screen() {
+                self.new_call_phase();
+            }
+        }
+    }
+
+    fn run_wish(&mut self) {
+        if self.gone_check().is_some_and(|at| at <= self.now) {
+            self.refresh(Topic::Phone);
+        }
+        let Some(wish) = self.wish.as_mut().filter(|w| !w.given_up) else {
+            return;
+        };
+        if wish.until <= self.now {
+            (wish.given_up, wish.held_up) = (true, true);
+            self.link.withdraw(&Purpose::HangUp);
+            self.new_call_phase();
+        } else if wish.look && wish.again <= self.now {
+            wish.look = false;
+            self.refresh(Topic::Phone);
         }
     }
 
@@ -1485,6 +1751,7 @@ impl App {
             self.closed = Some(self.call.clone());
         }
         self.notice = None;
+        self.wish = None;
         self.attempt = Some(Attempt {
             number: number.clone(),
             failed: None,
@@ -1495,16 +1762,76 @@ impl App {
     }
 
     fn hang_up(&mut self) {
-        if self.attempt.take().is_some() {
+        let unsure = self.call_unsure();
+        let cancelled = self.attempt.take().map(|a| a.number);
+        let dialled = cancelled.is_some();
+        self.wish_to_end(cancelled);
+        if dialled {
             self.new_call_phase();
-        } else if self.call_unsure() {
-            // Nobody to ask, so do not trap the user here either.
-            self.closed = Some(self.call.clone());
-            self.new_call_phase();
+        } else if unsure {
+            // Ask what there is before ending it.
+            self.hold_up_wish();
+            self.refresh(Topic::Phone);
+            return;
         } else if self.waiting(|p| *p == Purpose::HangUp) {
             return;
         }
         self.phone(PhoneRequest::HangUp, Purpose::HangUp);
+    }
+
+    /// Remembers which call shall end: the one just dialled, or the one that
+    /// the screen shows.
+    fn wish_to_end(&mut self, dialled: Option<String>) {
+        let mut talked = None;
+        let (number, began) = match (dialled, self.wish.take(), &self.call) {
+            (Some(number), ..) => (number, Began::Dialled),
+            (None, Some(wish), _) => {
+                talked = wish.talked;
+                (wish.number, wish.began)
+            }
+            (None, None, CallState::Active { number, since }) => {
+                talked = Some(self.now.saturating_sub(*since) / SECOND);
+                (number.clone(), Began::Answered)
+            }
+            (None, None, CallState::Incoming { number }) => (number.clone(), Began::Incoming),
+            (None, None, CallState::Ending { number }) => {
+                talked = self.talked;
+                let began = talked.map_or(Began::Dialled, |_| Began::Answered);
+                (number.clone(), began)
+            }
+            (None, None, CallState::Dialing { number } | CallState::Ringing { number }) => {
+                (number.clone(), Began::Dialled)
+            }
+            (None, None, CallState::Idle | CallState::Ended { .. }) => return,
+        };
+        self.wish = Some(Wish {
+            number,
+            began,
+            talked,
+            until: self.now + WISH,
+            held_up: false,
+            given_up: false,
+            again: self.now + SECOND,
+            look: false,
+        });
+    }
+
+    /// The user closed the call screen.
+    fn leave_call(&mut self) {
+        // The modem may have dialled although nobody said so.
+        let unknown = self.attempt.take_if(|a| a.failed == Some(None));
+        if let Some(attempt) = unknown {
+            self.wish_to_end(Some(attempt.number));
+            self.hold_up_wish();
+            self.refresh(Topic::Phone);
+            self.notice = None;
+            self.new_call_phase();
+            return;
+        }
+        if self.wish_failed() {
+            self.wish = None;
+        }
+        self.close_call();
     }
 
     fn close_call(&mut self) {
@@ -1849,16 +2176,15 @@ impl App {
 
     fn press_in_call(&mut self, code: u16) {
         let over = matches!(self.call_focus(), Some(Act::CloseCall));
-        let active = self.attempt.is_none() && matches!(self.call, CallState::Active { .. });
+        let active = self.attempt.is_none()
+            && self.wish_shown().is_none()
+            && matches!(self.call, CallState::Active { .. });
         let toned = keys::digit(code).is_some() || matches!(code, keys::STAR | keys::HASH);
         match code {
             keys::CALL if matches!(self.call, CallState::Incoming { .. }) => self.act(Act::Answer),
             keys::END | keys::BACK if over => self.act(Act::CloseCall),
             keys::END => self.act(Act::HangUp),
-            keys::BACK | keys::RIGHT_SOFT if self.call_unsure() => {
-                self.closed = Some(self.call.clone());
-                self.new_call_phase();
-            }
+            keys::BACK | keys::RIGHT_SOFT if self.can_leave_call() => self.act(Act::CloseCall),
             _ if active && toned => self.act(Act::Tone(screens::tone(code))),
             _ => self.press_common(code),
         }
@@ -2171,12 +2497,17 @@ impl App {
                 self.edit_contact(0, "", &number);
             }
             Act::Answer => {
+                let ending = self.wish_shown().is_some();
+                self.drop_wish();
+                if ending {
+                    self.new_call_phase();
+                }
                 if !self.waiting(|p| *p == Purpose::Answer) {
                     self.phone(PhoneRequest::Answer, Purpose::Answer);
                 }
             }
             Act::HangUp => self.hang_up(),
-            Act::CloseCall => self.close_call(),
+            Act::CloseCall => self.leave_call(),
             Act::TonePad => self.tone_pad = !self.tone_pad,
             Act::Tone(digit) => {
                 self.tones.push(char::from(digit));

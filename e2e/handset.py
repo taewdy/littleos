@@ -49,6 +49,8 @@ class Handset:
     def __init__(self, image: Path, results: Path, clock="2026-03-04T05:06:07"):
         self.image, self.results, self.clock = image, results, clock
         self.allowed_service_faults = 0
+        # Bytes read a second, or None for as fast as the host.
+        self.disk_speed = None
         # What a scenario found worth telling people, by name.
         self.measurements = {}
         self.words_unchecked = 0
@@ -108,7 +110,7 @@ class Handset:
         self._reader.start()
         control = self._sockets / f"qmp-{self.boots}"
         command = machine(self.image) + devices(
-            None, self.simulator.path, logged_disk(self.disk, self.disk_log)
+            None, self.simulator.path, logged_disk(self.disk, self.disk_log, self.disk_speed)
         )
         command += [
             "-display", "none", "-monitor", "none",
@@ -219,6 +221,10 @@ class Handset:
     @property
     def service_faults(self) -> int:
         return self._exceptions.service_faults
+
+    def interrupted(self, since: float) -> list[tuple[float, int]]:
+        """When programs were stopped by an interrupt since then, and at which address."""
+        return [stop for stop in self._exceptions.interrupted.copy() if stop[0] >= since]
 
     # Hands
 
@@ -411,6 +417,11 @@ class Handset:
             raise
         self._save(name, screen)
         return screen
+
+    def keep(self, step: str, screen: Screen):
+        """Save a screen that was seen earlier."""
+        self.steps += 1
+        self._save(slug(step), screen)
 
     def _save(self, name, screen):
         self._seen = screen

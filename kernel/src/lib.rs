@@ -14,6 +14,7 @@ pub mod input;
 pub mod kernel;
 pub mod paging;
 pub mod uart;
+pub mod watch;
 
 #[cfg(test)]
 mod fake;

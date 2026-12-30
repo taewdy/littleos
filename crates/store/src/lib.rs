@@ -20,13 +20,14 @@
 extern crate alloc;
 
 mod journal;
+mod pace;
 mod record;
 mod service;
 mod state;
 mod threads;
 
 pub use journal::{Disk, DiskError, MIN_SECTORS, OpenError};
-pub use service::Service;
+pub use service::{Answers, Service};
 pub use state::{MAX_CALLS, MAX_MESSAGES};
 
 use alloc::vec;
@@ -42,6 +43,7 @@ use littleos_proto::{
     CallRecord, Contact, DataReply, DataRequest, Fault, Id, MAX_CONTACTS, Message, MessageState,
     Settings, Sharing, Thread, Writer, check, number, page,
 };
+use pace::Sliced;
 use record::{Record, Recovery};
 use state::State;
 
@@ -71,10 +73,26 @@ type Outcome = Result<(DataReply, u64), Fault>;
 impl<D: Disk> Store<D> {
     /// Formats a blank disk and repairs a damaged one of ours. Never writes to any
     /// other disk.
+    /// Takes as long as the disk is large: a service uses `opening`.
     pub fn open(disk: D) -> Result<Self, OpenError> {
-        let mut state = State::default();
-        let journal = Journal::open(disk, &mut state)?;
-        Ok(Self { journal, state })
+        let mut opening = Self::opening(disk);
+        loop {
+            if let Some(result) = opening.step() {
+                return result;
+            }
+        }
+    }
+
+    /// The same in slices of bounded work. Dropping it part way does no harm.
+    fn opening<'a>(disk: D) -> Sliced<'a, Result<Self, OpenError>>
+    where
+        D: 'a,
+    {
+        Sliced::new(async {
+            let mut state = State::default();
+            let journal = Journal::open(disk, &mut state).await?;
+            Ok(Self { journal, state })
+        })
     }
 
     /// A change is durable before this returns. `Storage` means it was not made.
@@ -429,6 +447,11 @@ fn is_received(state: MessageState) -> bool {
 
 fn is_unread(message: &Message) -> bool {
     message.state == MessageState::ReceivedUnread
+}
+
+/// For clients that could not read anything until now.
+fn all_notices() -> Vec<Notice> {
+    notices(u64::MAX)
 }
 
 fn notices(changed: u64) -> Vec<Notice> {

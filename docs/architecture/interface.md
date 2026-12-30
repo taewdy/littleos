@@ -17,7 +17,7 @@ A screen is a flat list of drawing steps. Comparing the new list with the last o
 ## Services that fail
 
 - State that is only read (settings, counts, status, lists) is asked for again after 1/4, 1/2, 1, 2, 4, 8 and then every 15 seconds. Old lists stay on the screen and say that they may be out of date.
-- Each request says how long to wait: 1.5 seconds for reads, 8 for actions and 12 for stopping location sharing. Actions (dial, send, save, delete, sharing) are never repeated by themselves. If the action may have happened, the message says to check first.
+- Each request says how long to wait: 1.5 seconds for reads, 8 for actions and 12 for stopping location sharing. Actions (dial, send, save, delete, sharing) are never repeated by themselves. The one exception is ending a call, see "Locking and calls". If the action may have happened, the message says to check first.
 - A failed text says "Not delivered. Select to try again.", because `Failed` covers both a refusal by the network and a text that it accepted but could not deliver. "Not sent. Your text is still here." is only for a text that the phone service itself did not take.
 - A text stays in its field until the phone service has accepted it. Drafts survive calls, locking and leaving the conversation, but not a restart of the interface.
 - Settings cannot be changed until they have been read, because one change saves all of them.
@@ -65,12 +65,29 @@ F3 goes round `가나다`, `Abc`, `ABC` and `123` while a text field has the foc
 
 The phone sleeps after 60 seconds, or 10 on the lock screen. Any key or touch lights it and does nothing else. "Hold to unlock" and "Hold to dial" each need 600 ms, by touch or Enter. Holding the green key also opens the dialler.
 
-An incoming call takes over any screen and lights the display. Only then is all input ignored, for the first 400 ms, so that a press meant for the previous screen cannot answer or decline. On a locked phone the on-screen buttons and Enter have to be held, while the green and red keys act at once. 
+An incoming call takes over any screen and lights the display. Only then is all input ignored, for the first 400 ms, so that a press meant for the previous screen cannot answer or decline. On a locked phone the on-screen buttons and Enter have to be held, while the green and red keys act at once.
+
 **Ending a call is never held back.** From the moment a call is dialled or answered, the red key and End call act at once, also while the call is changing state. A finger that went down on End call before a change and comes up after it counts. If the call is already over, the same press only closes the screen.
 
 - Double presses are told apart by key and place instead. For 400 ms after a call is dialled, answered or closed, the same key again does nothing, except the red key during a call. For 400 ms after any change, neither does a touch where another button was just before, except on End call and Close. End call is in the same place in every state, and the dialler's Call button is clear of it.
+- **A live call that comes back into view lights the display once**, as an incoming call does (TEL-001, UI-001): after Close, after a restart of the interface, or when it takes the place of another call or of a call that failed. Close only hides a live call until the phone service next reports it, also if nothing about it has changed. A service that was restarted tells the interface at once; one that only hung is asked again at least every 15 seconds. This holds on a locked phone too, and one press on End call or the red key ends the call. After that the usual time-out applies: later reports of the same call do not light the display again. A call that was on the screen all along, dark or not, is no new appearance when the phone service restarts.
 - During a call the screen goes dark after 30 seconds. The red key still ends the call. A touch only lights the screen, unless it comes within a second of going dark: then it was probably meant for what was there.
 - Requests are carried one at a time. Dialling, answering and ending go before all others that wait, and ending is never given up while waiting. It can still be delayed by the one request being carried: up to 1.5 seconds for reads, 8 for actions and 12 for stopping location sharing, if that service does not answer.
+
+**One press on End call or Decline is enough** (TEL-001, REL-001), even if the phone service crashes, hangs or is restarted meanwhile. The interface remembers the wish to end that call and shows "Ending…" until the call is known to be over. The button says so from the press on, even while a service that hangs has not been ended yet.
+
+- The wish is repeated each time the phone service again reports the same call and is not ending it yet. A service that dies after accepting the wish is asked again too. Dialling, answering and sending are never repeated.
+- The contract has no call identity that survives a restart of the phone service. "The same call" means the same number, a direction that fits and a state that can follow: a call being dialled may be dialling, ringing or active, a declined one incoming or active, an active one only active. Two withheld numbers count as the same. A number that is reported for a call whose number was withheld, or the reverse, does not, unless the number only arrives after the first ring from a service that has kept running.
+- Anything else drops the wish at once: another call, an end by either side, dialling or answering. A hang-up that had to wait more than a second behind another request is not sent before the call has been checked again.
+- A call that ends is reported as ended first. Going straight from a call to no call means that the service has restarted, and at first it does not know the modem's calls. So the call counts as over only after 5 seconds of "no call" with the modem answering. A failed request to the service starts those 5 seconds again. Without a wish, the screen also goes after 60 seconds if the restarted service finds no modem. Until then the screen stays, and End call works.
+- The wish lasts for 60 seconds without a sign that the service is ending the call. That covers six hangs or eight quick crashes in a row with init's growing pauses. Then the screen says "Couldn't end the call" and that it may still be on, with End call to try again.
+- While the phone service does not answer, Close leaves the call screen. The wish goes on, and the screen returns if it fails. Closing a call that got no answer to dialling also counts as such a wish, because the modem may have dialled it.
+
+Limits:
+
+- If a declined caller hangs up and calls again within the restart and those 5 seconds, the new call cannot be told from the old one and is declined as well. The caller can call once more. An active or dialled call has no such case, because only the person can make another.
+- Between the check and the hang-up the call can still change, as between looking at the screen and pressing. Only a hang-up that names its call could close that gap.
+- A restart of the interface forgets the wish. A press that it had already read is lost with it and is not kept on purpose: the new interface could not know which call it was meant for. A press that the old interface had not read yet does reach the new one, but before that knows of any call, so it does not end one either. The restarted interface shows the call, and End call works again.
 
 Hanging up shows "Ending…" with the timer standing still until the phone service reports the end; the red key asks again. If dialling or ending takes longer than 5 seconds the screen says that the phone is still trying. Dialling goes on until the person cancels.
 
@@ -91,7 +108,7 @@ Names as returned by `App::describe`, which tests can use together with the word
 | `confirm` | Question with the harmless answer in focus |
 | `settings`, `appearance`, `time-zone` | Language, text size, Light, Dark or Terminal, 24-hour clock, UTC offset, sharing |
 | `location`, `recipients` | Explanation, people, interval, start, send now, stop |
-| `dialing`, `ringing`, `incoming`, `active`, `ending`, `ended`, `call-failed` | Call screens |
+| `dialing`, `ringing`, `incoming`, `active`, `ending`, `not-ended`, `ended`, `call-failed` | Call screens |
 | `lock`, `off` | Clock, counts and the two hold buttons; black |
 
 Contacts are matched to numbers by `littleos_proto::number::same`. Until the SIM's country is known, a national and an international number are not taken to be the same person.

@@ -1,8 +1,9 @@
 //! Simulated disk, naive model and operation generator. All numbers are fictional:
 //! ACMA and NANP ranges reserved for that purpose.
 #![allow(dead_code)]
+use littleos_abi::manifest::Program;
 use littleos_proto::*;
-use littleos_store::{Disk, DiskError, MAX_CALLS, OpenError, Store};
+use littleos_store::{Disk, DiskError, MAX_CALLS, Notice, OpenError, Service, Store};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -152,6 +153,21 @@ pub struct View {
     pub sharing: Sharing,
     pub recovered: bool,
     pub home: Option<u16>,
+}
+
+/// One request on its own. A disk that has to be opened first takes no time.
+pub fn answer<D: Disk + 'static, F: FnMut() -> Option<D>>(
+    service: &mut Service<D, F, ()>,
+    sender: Program,
+    body: &[u8],
+) -> (DataReply, Vec<Notice>) {
+    let mut answers = service.request(0, sender, (), body);
+    while service.is_opening() {
+        assert!(answers.replies.is_empty());
+        answers = service.step(0);
+    }
+    let [((), reply)] = <[_; 1]>::try_from(answers.replies).unwrap();
+    (reply, answers.notices)
 }
 
 pub fn ask<D: Disk>(store: &mut Store<D>, request: DataRequest) -> DataReply {

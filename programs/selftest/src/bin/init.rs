@@ -2,9 +2,9 @@
 #![no_std]
 #![no_main]
 
-use rt::abi::Syscall;
+use rt::abi::{Syscall, ended};
 use rt::{Error, FOREVER, Program, notify};
-use selftest::{CHURN, DURING_RUNAWAY, Ending, UI_CASES, expect, failure, refused};
+use selftest::{CHURN, Ending, SECOND_RUNAWAY, UI_CASES, expect, failure, refused};
 
 rt::program!(main, heap = 4096);
 
@@ -24,7 +24,8 @@ fn main() -> i64 {
     rt::log!("test init-limits ok");
 
     let mut ends = 0;
-    let mut phone_restarts = 0;
+    let mut phone_ends = 0;
+    let mut runaways = 0;
     expect!(rt::spawn(Program::Ui), Ok(()));
     loop {
         expect!(
@@ -35,16 +36,33 @@ fn main() -> i64 {
             if info.program == Program::Ui as u32 {
                 judge(ends, info);
                 ends += 1;
-                if ends == UI_CASES.len() + CHURN + DURING_RUNAWAY {
-                    expect!(phone_restarts, 2);
+                if ends < SECOND_RUNAWAY {
+                    expect!(rt::spawn(Program::Ui), Ok(()));
+                } else if ends == SECOND_RUNAWAY {
+                    // All this happened while Location was looping.
+                    expect!(runaways, 0);
                     rt::log!("test runaway-preempted ok");
+                }
+            } else if info.program == Program::Phone as u32 {
+                // Twice in `DIE`, and once because it stopped answering.
+                phone_ends += 1;
+                let stuck = (info.reason, info.code) == (ended::STUCK, ended::HOLD);
+                expect!(stuck, phone_ends == 3);
+                expect!(phone_ends <= 3, true);
+                expect!(rt::spawn(Program::Phone), Ok(()));
+            } else if (info.program, info.reason, info.code)
+                == (Program::Location as u32, ended::STUCK, ended::TURN)
+            {
+                runaways += 1;
+                rt::log!("test runaway-{runaways}-ended ok");
+                expect!(phone_ends, 3);
+                expect!(rt::spawn(Program::Location), Ok(()));
+                if runaways == 2 {
                     // Now crash init itself. The kernel must bring it back.
                     panic!("deliberate");
                 }
+                // Data makes it loop again when Ui next asks.
                 expect!(rt::spawn(Program::Ui), Ok(()));
-            } else if info.program == Program::Phone as u32 {
-                phone_restarts += 1;
-                expect!(rt::spawn(Program::Phone), Ok(()));
             } else {
                 rt::log!("test unexpected-end FAILED {info:?}");
             }

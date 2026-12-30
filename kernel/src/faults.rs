@@ -32,16 +32,11 @@ pub(super) fn enable() {
     virt::enable_input();
 }
 
-pub(super) fn interrupt(number: u32) {
-    if number != virt::UART_INTERRUPT {
-        return;
-    }
-    while let Some(byte) = virt::read_byte() {
-        if byte == b'r' {
-            ORDERS.iter().for_each(|order| order.store(0, Relaxed));
-        } else if let Some(order) = ORDERS.get(usize::from(byte)) {
-            order.store(1, Relaxed);
-        }
+pub(super) fn byte(byte: u8) {
+    if byte == b'r' {
+        ORDERS.iter().for_each(|order| order.store(0, Relaxed));
+    } else if let Some(order) = ORDERS.get(usize::from(byte)) {
+        order.store(1, Relaxed);
     }
 }
 

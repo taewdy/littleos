@@ -11,8 +11,8 @@ publish = false
 [features]
 # Debug text from the Log system call and user fault reports on serial.
 trace = []
-# Serial input 1 to 4 crashes data, phone, location or ui. For black-box
-# restart tests only. tools/build.py keeps it out of the shipped image.
+# Serial input 1 to 4 crashes data, phone, location or ui, and 5 to 8 makes them
+# loop for ever. For black-box restart tests only. tools/build.py keeps it out of the shipped image.
 crash-test = []
 # Serial input makes the disk or display misbehave, see src/faults.rs. Also
 # never in the shipped image.
