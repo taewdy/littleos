@@ -62,6 +62,55 @@ fn renumber(p: &mut Phone) {
 }
 
 const SCENES: &[Scene] = &[
+    ("no-time-home", |p| p.forget_time(true)),
+    ("no-time-lock", |p| {
+        p.keys(&[END, UP]);
+        p.forget_time(true);
+    }),
+    ("no-time-phone", |p| {
+        open(p, 0);
+        p.forget_time(true);
+    }),
+    ("no-time-messages", |p| {
+        open(p, 1);
+        p.forget_time(true);
+    }),
+    ("no-time-conversation", |p| {
+        talk(p, 2);
+        p.forget_time(true);
+    }),
+    ("no-time-zone", |p| {
+        open(p, 3);
+        let korean = p.services.settings.language == Language::Korean;
+        p.pick(if korean { "시간대" } else { "Time zone" });
+        p.forget_time(true);
+    }),
+    ("no-time-location", |p| {
+        share(p);
+        open(p, 3);
+        let korean = p.services.settings.language == Language::Korean;
+        p.pick(if korean {
+            "위치 공유"
+        } else {
+            "Location sharing"
+        });
+        p.forget_time(true);
+    }),
+    ("no-time-location-failed", |p| {
+        p.services.location_fault = Some(Fault::Invalid);
+        share(p);
+        open(p, 3);
+        let korean = p.services.settings.language == Language::Korean;
+        p.pick(if korean {
+            "위치 공유"
+        } else {
+            "Location sharing"
+        });
+        p.forget_time(true);
+        p.services.sharing.last_tried = Some(UNKNOWN_TIME + 1);
+        p.app.notified(notify::SHARING_CHANGED);
+        p.wait(SECOND);
+    }),
     ("home", |_| {}),
     ("home-sharing", share),
     ("home-full", |p| {

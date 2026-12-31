@@ -3271,6 +3271,144 @@ fn every_screen_fits_in_every_look() {
     }
 }
 
+/// Every place that shows a time says that it is unknown, or shows nothing, and
+/// never the time that stands for "unknown".
+#[test]
+fn an_unknown_time_is_never_shown_as_a_time() {
+    for (language, unknown) in [
+        (Language::English, "Time unknown"),
+        (Language::Korean, "시간 모름"),
+    ] {
+        for large_text in [true, false] {
+            for theme in [Theme::Dark, Theme::Light, Theme::Terminal] {
+                for (name, go) in journeys() {
+                    let what = format!("{name} {language:?} large {large_text} {theme:?}");
+                    let mut services = Services::lived_in();
+                    // One round went out, the next one failed.
+                    services.sharing = Sharing {
+                        enabled: true,
+                        recipients: vec![1],
+                        interval_minutes: 60,
+                        last_tried: Some(NOW),
+                        last_sent: Some(NOW),
+                    };
+                    let mut p = Phone::new(services);
+                    go(&mut p);
+                    p.on(name);
+                    p.services.settings = Settings {
+                        language,
+                        large_text,
+                        theme,
+                        clock_24h: false,
+                        utc_offset_minutes: 0,
+                    };
+                    p.forget_time(false);
+                    let texts = p.see().texts;
+                    // A clock, a date in 1970, or a day.
+                    for text in &texts {
+                        for bad in [
+                            "1970",
+                            "12:0",
+                            "AM",
+                            "PM",
+                            "오전",
+                            "오후",
+                            "January",
+                            " Jan",
+                            "1월",
+                            "Today",
+                            "오늘",
+                            "It is now",
+                            "지금 시각",
+                        ] {
+                            assert!(!text.contains(bad), "{what}: {text}");
+                        }
+                    }
+                    let says = texts.iter().filter(|t| t.contains(unknown)).count();
+                    let wanted = match name {
+                        "home" | "lock" => 1..=1,
+                        // Entries, bubbles, and the last round.
+                        "phone" | "messages" | "conversation" => 2..=20,
+                        "location" => 1..=1,
+                        _ => 0..=20,
+                    };
+                    assert!(wanted.contains(&says), "{what}: {texts:?}");
+                    for key in [UP, DOWN, DOWN] {
+                        check(&mut p, &what);
+                        p.key(key);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The failed round is one second later than the last good one, whatever that is.
+#[test]
+fn a_failed_round_without_a_time_is_told_without_one() {
+    for (language, wanted) in [
+        (
+            Language::English,
+            "The last try didn't go through. The phone will try again.",
+        ),
+        (
+            Language::Korean,
+            "마지막 시도에서 보내지 못했습니다. 다시 시도합니다.",
+        ),
+    ] {
+        for large_text in [true, false] {
+            for theme in [Theme::Dark, Theme::Light, Theme::Terminal] {
+                let mut services = Services::lived_in();
+                services.sharing.enabled = true;
+                services.sharing.recipients = vec![1];
+                services.location_fault = Some(Fault::Invalid);
+                let mut p = Phone::new(services);
+                p.keys(&[DOWN, DOWN, DOWN, SELECT]);
+                p.pick("Location sharing");
+                p.services.settings.language = language;
+                p.services.settings.large_text = large_text;
+                p.services.settings.theme = theme;
+                p.forget_time(false);
+                p.services.sharing.last_sent = Some(UNKNOWN_TIME);
+                p.services.sharing.last_tried = Some(UNKNOWN_TIME + 1);
+                p.app.notified(notify::SHARING_CHANGED);
+                p.wait(SECOND);
+                let said = p.see().texts.join(" ");
+                assert!(said.contains(wanted), "{said}");
+                check(&mut p, wanted);
+            }
+        }
+    }
+}
+
+/// A received text has the network's time although the phone has none.
+#[test]
+fn a_known_time_is_shown_in_full_while_now_is_unknown() {
+    let mut p = lived_in();
+    p.keys(&[DOWN, SELECT, DOWN, DOWN, SELECT]);
+    p.on("conversation");
+    p.forget_time(true);
+    let texts = p.see().texts;
+    assert!(texts.iter().any(|t| t.contains("Dec 2026")), "{texts:?}");
+    // Up to the text that was sent before.
+    p.keys(&[UP, UP, UP, UP, UP]);
+    p.sees("Time unknown · Sent");
+    // Nothing on the screen changes with the minute, so it sleeps on.
+    let mut q = lived_in();
+    q.forget_time(true);
+    q.app.input(&[]);
+    q.draw();
+    let before = q.pixels.clone();
+    q.clock = true;
+    // The next notification or key brings the time.
+    q.key(DOWN);
+    assert!(
+        q.pixels != before && q.shows("09:4") && !q.shows("Time unknown"),
+        "the clock appears once it is known: {:?}",
+        q.see().texts
+    );
+}
+
 /// A text or missed call is noticed on whatever screen the person is on.
 #[test]
 fn unread_and_missed_show_on_every_screen() {

@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 
 use littleos_proto::{
     CallKind, CallRecord, CallState, Contact, Fault, Language, MAX_TEXT_CHARS, Message,
-    MessageState, Thread, check,
+    MessageState, Thread, check, is_known,
 };
 
 use crate::app::{Act, App, Ask, Choice, Page, Screen, Who};
@@ -339,8 +339,8 @@ impl<'a> Ui<'a> {
         if with_time && !t.terminal {
             left = self.marks(left - 8, y);
         }
-        if with_time {
-            let now = time::clock_line(self.app.local_now(), &self.app.settings());
+        if let Some(now) = self.app.local_now().filter(|_| with_time) {
+            let now = time::clock_line(now, &self.app.settings());
             let w = width(self.t.bold, size, &now);
             self.text(
                 (right - w, y, w),
@@ -1218,9 +1218,11 @@ impl<'a> Ui<'a> {
                 let area = (self.m.margin, self.y + 12, app.width - 2 * self.m.margin);
                 self.y +=
                     12 + self.text(area, Align::Left, big, self.t.ink, &time::offset(*minutes));
-                let now = time::clock_line(time::local(app.wall, *minutes), &app.settings());
-                let text = strings::local_time(&now, self.lang);
-                self.say(false, self.t.ink, &text);
+                if app.local_now().is_some() {
+                    let now = time::clock_line(time::local(app.wall, *minutes), &app.settings());
+                    let text = strings::local_time(&now, self.lang);
+                    self.say(false, self.t.ink, &text);
+                }
                 let (w, h) = ((app.width - 2 * self.m.margin + 14) / 2, self.m.row);
                 for (i, (step, text)) in ZONE_STEPS.into_iter().enumerate() {
                     let (col, row) = (i as i32 % 2, i as i32 / 2);
@@ -1239,7 +1241,12 @@ impl<'a> Ui<'a> {
     fn big_clock(&mut self, top: i32) -> i32 {
         let app = self.app;
         let settings = app.settings();
-        let now = app.local_now();
+        let Some(now) = app.local_now() else {
+            let area = (self.m.margin, top, app.width - 2 * self.m.margin);
+            let big = (self.t.bold, self.m.title + 12);
+            let text = self.s(S::TimeUnknown);
+            return top + self.text(area, Align::Left, big, self.t.ink, text);
+        };
         let (digits, half) = time::clock(now, &settings);
         let mut size = 148;
         let half_font = (self.t.regular, self.m.title);
@@ -2046,9 +2053,9 @@ impl<'a> Ui<'a> {
             for message in app.messages.items.iter().rev() {
                 let offset = app.settings().utc_offset_minutes;
                 let on = time::local(message.time, offset);
-                if day != Some(on.day) {
+                if is_known(message.time) && day != Some(on.day) {
                     day = Some(on.day);
-                    let today = on.day == app.local_now().day;
+                    let today = app.local_now().is_some_and(|now| now.day == on.day);
                     let text = if today {
                         strings::pick(("Today", "오늘"), self.lang).into()
                     } else {
@@ -2114,10 +2121,7 @@ impl<'a> Ui<'a> {
             }
             MessageState::Failed => self.s(S::NotDelivered).into(),
         };
-        let at = time::clock_line(
-            time::local(message.time, self.app.settings().utc_offset_minutes),
-            &self.app.settings(),
-        );
+        let at = time::of_day(message.time, &self.app.settings());
         let caption: Cow<str> = if failed || note.is_empty() {
             if failed { note } else { at.into() }
         } else {
@@ -2376,7 +2380,8 @@ impl<'a> Ui<'a> {
                     let known = fault != Fault::Unavailable;
                     let text = match (s.last_tried, s.last_sent) {
                         (Some(tried), sent) if sent.is_none_or(|sent| tried > sent) => {
-                            strings::last_try_failed(&brief(tried), known, lang)
+                            let when = is_known(tried).then(|| brief(tried));
+                            strings::last_try_failed(when.as_deref(), known, lang)
                         }
                         (_, Some(_)) if known => self.s(S::NotToAll).into(),
                         (_, Some(_)) => self.s(S::MaybeNotToAll).into(),
