@@ -54,6 +54,8 @@ pub struct View {
     pub said: Vec<String>,
     /// Fixed wording that did not fit or cannot be drawn. Always a design mistake.
     pub cut: Vec<String>,
+    /// Everything that was shortened, in full.
+    pub shortened: Vec<String>,
 }
 
 const RADIUS: i32 = 18;
@@ -233,8 +235,11 @@ impl<'a> Ui<'a> {
         text: &str,
     ) -> i32 {
         let (x, y, w) = area;
-        let (shown, _) = fit(face, size, text, w);
+        let (shown, shortened) = fit(face, size, text, w);
         let used = width(face, size, &shown);
+        if shortened {
+            self.view.shortened.push(text.into());
+        }
         let x = match align {
             Align::Left => x,
             Align::Centre => x + (w - used) / 2,
@@ -1757,6 +1762,13 @@ impl<'a> Ui<'a> {
             kind.into()
         };
         let when = time::brief(call.time, self.app.wall, &self.app.settings());
+        // An unknown time is long and says little. It must not take room from the
+        // number, which may be all that tells who called.
+        let (under, when) = if is_known(call.time) {
+            (under, when)
+        } else {
+            (format!("{under} · {when}"), String::new())
+        };
         let name = self.app.name_of(&call.number);
         self.row(Act::CallRow(call.id), Some(icon), &name, &under, &when);
     }

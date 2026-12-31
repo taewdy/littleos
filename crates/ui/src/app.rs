@@ -294,6 +294,8 @@ pub struct Description {
     pub texts: Vec<String>,
     /// Fixed wording that was shortened to fit. Should always be empty.
     pub cut: Vec<String>,
+    /// Everything that was shortened, in full.
+    pub shortened: Vec<String>,
 }
 
 /// How a call that shall end began, or that it was answered.
@@ -730,6 +732,7 @@ impl App {
                 .collect(),
             texts: self.view.said.clone(),
             cut: self.view.cut.clone(),
+            shortened: self.view.shortened.clone(),
         }
     }
 

@@ -3343,6 +3343,62 @@ fn an_unknown_time_is_never_shown_as_a_time() {
     }
 }
 
+/// Who called is told by the number alone if nobody saved it.
+#[test]
+fn an_unknown_time_never_cuts_a_number_in_the_call_list() {
+    let longest = [
+        "888888888888888",
+        "+888888888888888",
+        "01088888888",
+        "0488888888",
+    ];
+    for (language, unknown) in [
+        (Language::English, "Time unknown"),
+        (Language::Korean, "시간 모름"),
+    ] {
+        for large_text in [true, false] {
+            for theme in [Theme::Dark, Theme::Light, Theme::Terminal] {
+                let mut services = Services::lived_in();
+                services.settings.language = language;
+                services.settings.large_text = large_text;
+                services.settings.theme = theme;
+                let mut calls = services.calls[..4].to_vec();
+                for (i, (call, number)) in calls.iter_mut().zip(longest).enumerate() {
+                    call.number = number.into();
+                    call.seconds = [0, 1260, 36_000, 0][i];
+                    call.kind = [
+                        CallKind::Rejected,
+                        CallKind::Incoming,
+                        CallKind::Outgoing,
+                        CallKind::Missed,
+                    ][i];
+                }
+                services.calls = calls;
+                let mut p = Phone::new(services);
+                p.key(SELECT);
+                p.on("phone");
+                p.forget_time(false);
+                let what = format!("{language:?} large {large_text} {theme:?}");
+                let texts = p.see().texts;
+                for number in [longest[0], longest[1], "010-8888-8888", "0488 888 888"] {
+                    assert!(texts.iter().any(|t| t == number), "{what}: {texts:?}");
+                }
+                // The second line may be shortened, but never the first.
+                for text in p.see().shortened {
+                    assert!(text.ends_with(unknown), "{what}: {text} is cut");
+                }
+                // All rows alike: the kind, the length if there is one, the time.
+                let ends = texts
+                    .iter()
+                    .filter(|t| t.ends_with(&format!(" · {unknown}")));
+                assert_eq!(ends.count(), 4, "{what}: {texts:?}");
+                assert!(!texts.iter().any(|t| t == unknown), "{what}: {texts:?}");
+                check(&mut p, &what);
+            }
+        }
+    }
+}
+
 /// The failed round is one second later than the last good one, whatever that is.
 #[test]
 fn a_failed_round_without_a_time_is_told_without_one() {
