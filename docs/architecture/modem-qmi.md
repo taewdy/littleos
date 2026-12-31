@@ -109,7 +109,7 @@ A QRTR service is announced as service, instance, node and port. The modem is no
 | SIM state | UIM `0x2F`, indication `0x32` | `0x10`: four `u16`, `u8` cards; each has five `u8` and `u8` applications. Application state 7 is ready, 2 needs a PIN, 3 a PUK |
 | Network events | NAS `0x03` | `0x13` serving, `0x17` time, `0x18` system, `0x19` signal, each `u8` 1 |
 | Registration | NAS `0x24`, both ways | `0x01`: `u8` state, calls attached, data attached, network, `u8` count, radios (`4` 2G, `5` 3G, `8` 4G). `0x12`: `u16` MCC, `u16` MNC, name. State 1 registered, 2 searching, 3 denied |
-| Can it make 4G calls here | NAS `0x4D`, indication `0x4E` | `0x21` and `0x29` (`u8` each), `0x2A` `u32` voice domain: 1 is IMS |
+| Can it make 4G calls here | NAS `0x4D` | `0x21` and `0x29` (`u8` each), `0x2A` `u32` voice domain: 1 is IMS. Indication `0x4E` only says that it is time to ask: it numbers its fields differently from `0x24` on, and libqmi knows no field for the last two there |
 | Signal | NAS `0x4F`, indication `0x51` | `0x14`: `i8` RSSI, `i8` RSRQ, `i16` RSRP, `i16` SNR |
 | Network time | NAS indication `0x4C` | `0x01`: `u16` year, then `u8` month, day, hour, minute, second, weekday. `0x10`: `i8` quarter hours from UTC. Ask with `0x7D`, answer in `0x11` |
 | Home country | NAS `0x25` | `0x01`: `u16` MCC, `u16` MNC. We never need to read the IMSI |
@@ -175,7 +175,7 @@ The limits 10 s, 5 s and 60 s are proposals. ModemManager waits 5 minutes for a 
 
 ### Bounds
 
-Everything from the modem is untrusted. Parsers borrow from the frame, copy only checked values, and never allocate by a length they read.
+Everything from the modem is untrusted. The parsers are in `crates/qmi`. They borrow from the frame, copy only checked values, and never allocate.
 
 | Item | Limit | Above it |
 | --- | --- | --- |
@@ -185,6 +185,7 @@ Everything from the modem is untrusted. Parsers borrow from the frame, copy only
 | Fields in a message | 64. A repeated field type drops the message | Same |
 | Calls | 8. Ids non-zero and unique | List dropped |
 | Digits in a number | 40, only `0-9 + * #` | Shown as unknown. The call is kept |
+| A number for a call that is not in the list | None. It is the sign of a wrong length | List dropped |
 | TPDU | 176 bytes | Not acknowledged, counted |
 | Cards, applications per card | 4, 8 | Dropped |
 | Network name | 64 bytes, valid text, no control characters | Numeric code shown |
