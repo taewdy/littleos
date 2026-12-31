@@ -1,6 +1,6 @@
 # Kernel support for the Pixel 3a, without a phone (proposed)
 
-- Status: Proposed. No code yet. **Nothing here has run on a phone.**
+- Status: Proposed to the owner. The coordinator approved it as the design for step 0 on 31 December 2026. **Nothing here has run on a phone.**
 - Covers step 0 of the [Pixel plan](pixel.md).
 - Requirements: [REL-001, SEC-001, UI-001, TEL-001](../requirements/README.md).
 
@@ -77,7 +77,9 @@ The device tree is untrusted. All of it is read into a fixed-size plan before an
 
 The frame buffer is the one exception to "`no-map` is never mapped", because upstream marks it `no-map` and its purpose is to be drawn on. The address is a board constant, so a device tree cannot use this exception to open another region.
 
-**Stop with a message** when: a size or address overflows, a limit above is exceeded, cell sizes are not 1 or 2, `ranges` under `/reserved-memory` is not empty, a bank ends above the kernel's half of the address space, no bank holds the kernel, or the kernel or device tree overlaps a reserved region. Ignoring extra banks would be safe, but ignoring extra reservations would not, so both stop.
+**Stop with a message** when: a size or address overflows, a limit above is exceeded, cell sizes are not 1 or 2, `ranges` under `/reserved-memory` is not empty, a bank ends above the kernel's half of the address space, no bank holds the kernel, or the kernel overlaps a reserved region. Ignoring extra banks would be safe, but ignoring extra reservations would not, so both stop.
+
+The device tree itself may lie in a reserved region. A bootloader may list it there, and we never allocate or map it, so the overlap does no harm.
 
 A reservation without a fixed address (`size` only) is ignored. It asks the kernel to pick memory for a driver we do not have.
 
@@ -106,7 +108,8 @@ The two trees disagree, so the board lists the firmware's own regions itself:
 ## 5. Text on the frame buffer
 
 - **Read:** `0x9c000000`, 1080 x 2220, 32-bit `a8r8g8b8`, 4320 bytes a row. If the tree has a `simple-framebuffer` node that differs, the kernel stops drawing and uses no other address.
-- **Mapping:** normal memory, not cached, not executable, kernel only. The display reads it directly, so no cache cleaning is needed.
+- **Mapping:** normal memory, not cached, not executable, kernel only. The display reads it directly, so our own writes need no cache cleaning.
+- **Lines the bootloader left:** dirty lines for this memory could be written back over our text later. The visible rows are cleaned and invalidated once, before the first drawing. The same is done for any other memory we map uncached.
 - **Font:** our own 8 x 16 glyphs for printable ASCII, drawn three times larger: 45 columns, 46 rows. At the bottom it starts again at the top and clears the line below. It never reads the screen back.
 - **When:** also before the MMU is on, so an early stop is visible. Drawing goes through one bounds-checked type.
 - The panel must still be on after the bootloader leaves. This is **assumed**. If it is off, we see nothing.
@@ -137,7 +140,12 @@ It wakes the processor every 2 s, which costs battery. That is acceptable until 
 
 In Qualcomm's public source [4], if the phone has a valid `dtbo` partition, the bootloader only accepts a device tree with a matching `qcom,msm-id`. The upstream tree for the Pixel 3a has none. The usual answer is to erase `dtbo`, which is a **write**, and steps 2 to 4 are meant to write nothing.
 
-Proposed: use the device tree from the phone's own stock boot image, which the owner extracts in step 1. The bootloader already accepts it. For this reason the kernel does not need a `simple-framebuffer` node, which that tree does not have.
+Decided on 31 December 2026: use the device tree from stock software, and never erase `dtbo`.
+
+1. **First source:** Google's factory image for the phone's exact build. Nothing is read from the phone, and it needs no root. The owner downloads it and accepts Google's terms.
+2. **Second source:** the phone's own boot image.
+
+The file stays outside the repository either way. The tree the kernel gets is **not the same as the file**: the bootloader merges `dtbo` into it and adds the memory banks. The stock tree has no `simple-framebuffer` node, so the kernel does not need one.
 
 Google's own bootloader may differ from the public source. Step 1 should record what it accepts.
 
@@ -174,11 +182,30 @@ The two GIC versions run side by side, so there are at most two QEMUs. The full 
 
 One commit or more for each: board split, relocation and `Image`, RAM banks, GICv3, screen text, `pixel3a` with watchdog and packaging, documents.
 
-## Decisions needed
+## Decisions
 
-1. **Device tree:** may step 1 include taking it from the phone's stock boot image? The alternative is to erase `dtbo`. Step 0 does not wait for this.
-2. **Watchdog:** keep it running if we find it running, as in section 6? The alternative is to turn it off, and a hang then stays until someone holds the power key.
-3. **A start at EL2:** is stopping enough? Moving down to EL1 is possible, but it needs EL2 registers, which this step must not rely on.
+By the coordinator, 31 December 2026:
+
+1. The device tree comes from stock software (section 7).
+2. If the watchdog is running, it stays running (section 6).
+3. At EL2, stopping is enough.
+
+## What the first phone run must confirm
+
+The kernel prints what it can. It never prints a serial number, the command line, or anything else from the device tree that could identify the phone.
+
+| Fact | Expected | Printed |
+| --- | --- | --- |
+| The bootloader accepts the boot image and its device tree | Yes | Any text at all |
+| The panel is still on | Yes | Any text at all |
+| Exception level | 1 | Yes |
+| Load address | `0x80080000` | Yes |
+| Device tree address and size | 8-byte aligned, at most 2 MiB | Yes |
+| RAM banks and how much is usable | Several banks | Yes |
+| Interrupt controller answers | GICv3, our redistributor found | Yes |
+| Timer interrupt number | 19 | Yes, once it has fired |
+| Timer frequency | 19.2 MHz | Yes |
+| Watchdog left running, and its limit | Unknown | Yes |
 
 ## Sources
 
