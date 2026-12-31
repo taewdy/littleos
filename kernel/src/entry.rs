@@ -230,6 +230,7 @@ pub(super) fn map_kernel(
     memory: &mut Machine,
     tables: &mut Frames,
     map: &Map,
+    controller: &[Range<u64>],
 ) -> Result<u64, Error> {
     let root = paging::create(memory, tables).ok_or(Error::NoMemory)?;
     let text = &raw const __text_start as u64..&raw const __text_end as u64;
@@ -253,8 +254,8 @@ pub(super) fn map_kernel(
         paging::map_range(memory, tables, root, range, bits)?;
     }
     let bits = attributes(Kind::Device, Access::ReadWrite);
-    for range in board::REGISTERS {
-        paging::map_range(memory, tables, root, range, bits)?;
+    for range in board::REGISTERS.iter().chain(controller) {
+        paging::map_range(memory, tables, root, range.clone(), bits)?;
     }
     Ok(root)
 }

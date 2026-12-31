@@ -11,7 +11,7 @@ mod machine;
 mod timer;
 
 use core::cell::UnsafeCell;
-use core::fmt::Write;
+use core::fmt::{Display, Write};
 use core::mem::MaybeUninit;
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -63,8 +63,8 @@ fn device_tree(address: Option<u64>) -> Result<&'static [u8], Problem> {
     Ok(unsafe { core::slice::from_raw_parts(address as *const u8, size) })
 }
 
-/// The memory cannot be used safely.
-fn stop(problem: Problem) -> ! {
+/// The board is not what this kernel needs.
+fn stop(problem: impl Display) -> ! {
     panic!("cannot start: {problem}")
 }
 
@@ -78,6 +78,7 @@ extern "C" fn kernel_main(passed: u64, level: u64) {
     assert!(level == 1, "started at EL{level}, not EL1");
     let blob = device_tree(board::device_tree(passed)).unwrap_or_else(|problem| stop(problem));
     let tree = fdt::read(blob).unwrap_or_else(|problem| stop(problem));
+    let controller = gic::find(tree.controller).unwrap_or_else(|problem| stop(problem));
     let mut map = tree.memory;
     let at = blob.as_ptr() as u64;
     let start = map
@@ -103,7 +104,8 @@ extern "C" fn kernel_main(passed: u64, level: u64) {
     // The kernel's own tables live for ever, so they need no place in `frames`.
     let mut used = [0; words(TABLE_FRAMES)];
     let mut tables = Frames::new(start.tables.start, TABLE_FRAMES, &mut used);
-    let root = entry::map_kernel(&mut machine, &mut tables, &map).expect("kernel mappings");
+    let root =
+        entry::map_kernel(&mut machine, &mut tables, &map, &controller).expect("kernel mappings");
     entry::discard(early);
     entry::discard(entry::image());
     entry::enable_mmu(root);

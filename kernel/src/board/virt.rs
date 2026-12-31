@@ -1,4 +1,4 @@
-//! QEMU virt-11.1 with one CPU: PL011 UART0, GICv2, PL031 clock and
+//! QEMU virt-11.1 with one CPU: PL011 UART0, GICv2 or GICv3, PL031 clock and
 //! virtio-mmio slots. The generic loader meets the start-up conditions.
 
 #[cfg(feature = "fault-devices")]
@@ -10,6 +10,7 @@ use crate::timer;
 use core::ops::Range;
 use core::ptr::read_volatile;
 use littleos_kernel::devices::{Hub, SLOTS};
+use littleos_kernel::fdt::{Controller, Version};
 use littleos_kernel::frames::Frames;
 use slots::{Shared, Slots};
 
@@ -17,8 +18,20 @@ pub(crate) const UART: usize = 0x0900_0000;
 /// PL011 receive, shared peripheral 1.
 #[cfg(any(feature = "crash-test", feature = "fault-devices"))]
 pub(crate) const UART_INTERRUPT: u32 = 33;
-pub(crate) const DISTRIBUTOR: usize = 0x0800_0000;
-pub(crate) const CPU_INTERFACE: usize = 0x0801_0000;
+/// QEMU has one or the other (`gic-version`).
+pub(crate) const CONTROLLERS: [Controller; 2] = [
+    Controller {
+        version: Version::V2,
+        bases: [0x0800_0000, 0x0801_0000],
+    },
+    Controller {
+        version: Version::V3,
+        bases: [0x0800_0000, 0x080a_0000],
+    },
+];
+pub(crate) const REDISTRIBUTORS: u64 = 0x00f6_0000;
+/// Private peripheral 11.
+pub(crate) const TIMER_INTERRUPT: u32 = 27;
 const CLOCK: usize = 0x0901_0000;
 const VIRTIO: usize = 0x0a00_0000;
 const VIRTIO_STRIDE: usize = 0x200;
@@ -26,9 +39,7 @@ const VIRTIO_STRIDE: usize = 0x200;
 const VIRTIO_INTERRUPT: u32 = 48;
 const RAM: u64 = 0x4000_0000;
 
-pub(crate) const REGISTERS: [Range<u64>; 5] = [
-    DISTRIBUTOR as u64..DISTRIBUTOR as u64 + 0x1000,
-    CPU_INTERFACE as u64..CPU_INTERFACE as u64 + 0x2000,
+pub(crate) const REGISTERS: [Range<u64>; 3] = [
     UART as u64..UART as u64 + 0x1000,
     CLOCK as u64..CLOCK as u64 + 0x1000,
     VIRTIO as u64..VIRTIO as u64 + (SLOTS * VIRTIO_STRIDE) as u64,

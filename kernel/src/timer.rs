@@ -1,9 +1,6 @@
-//! The Arm generic timer, and sleeping until an interrupt.
+//! The Arm generic timer, EL1 virtual timer, and sleeping until an interrupt.
 
 use core::arch::asm;
-
-/// EL1 virtual timer, private peripheral 11.
-pub(crate) const INTERRUPT: u32 = 27;
 
 /// Ticks per second of the generic timer.
 fn frequency() -> u128 {

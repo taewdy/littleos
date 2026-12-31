@@ -287,6 +287,8 @@ def check_starts(image):
         "high-bank": (tree([(0x80000000, 1 << 39)]), "RAM bank at 0x80000000 ends too high"),
         "kernel-in-hole": (tree(holes=[(0x80100000, 0x1000)]), "the kernel is not in free RAM"),
         "kernel-outside": (tree([(0xA0000000, 0x10000000)]), "the kernel is not in free RAM"),
+        "other-controller": (phone((controller()[0], 0x17A00000, 0x10000, 0x17A60000, 0x100000),
+                                   BANKS, HOLES), "unknown interrupt controller"),
         "little-memory": (tree([(0x80000000, 0x700000)]), "not enough memory"),
     }  # fmt: skip
     for name, (blob, reason) in refused.items():

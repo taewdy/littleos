@@ -9,6 +9,7 @@ pub mod devices;
 pub mod elf;
 pub mod fdt;
 pub mod frames;
+pub mod gicv3;
 pub mod hardware;
 pub mod input;
 pub mod kernel;

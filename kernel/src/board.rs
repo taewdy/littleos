@@ -13,10 +13,12 @@ pub(crate) use virt::UART_INTERRUPT;
 /// that take input, its interrupt.
 pub(crate) use virt::{UART, uart_clock};
 
-/// GICv2 registers.
-pub(crate) use virt::{CPU_INTERFACE, DISTRIBUTOR};
+/// The interrupt controllers a device tree may name, and the size of the window
+/// of all redistributors of a GICv3. Then the interrupt of the EL1 virtual timer.
+pub(crate) use virt::{CONTROLLERS, REDISTRIBUTORS, TIMER_INTERRUPT};
 
-/// Everything the kernel maps as device memory, in whole pages.
+/// Everything the kernel maps as device memory, in whole pages, apart from the
+/// interrupt controller.
 pub(crate) use virt::REGISTERS;
 
 /// Where the device tree is, given what the loader passed.
