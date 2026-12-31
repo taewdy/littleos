@@ -36,6 +36,8 @@ Beside each ELF, `tools/build.py` writes the same kernel as an arm64 `Image` (`l
 | Fault probes | `--features probe-stack`, `probe-text` or `probe-halt` | A kernel fault prints one line and stops, also if a second fault follows |
 | Pixel's memory | shipped, self-test and `--features screen` | Starts as an `Image` at the Pixel 3a's address, among its reserved regions, with text on its picture. Starts at other addresses. Damaged device trees, a start at EL2 and a kernel outside free RAM are refused with one line |
 
+`tools/mutants.py` breaks the safe modules one line at a time and lists what the host tests miss. Broken code can fill all memory within seconds, so each run goes through [tools/guard.py](../tools/guard.py), which ends it with everything it started. `python3 tests/guard.py` tests that.
+
 ### Files for a Pixel 3a
 
 ```sh
