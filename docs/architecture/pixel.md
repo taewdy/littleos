@@ -51,7 +51,7 @@ The design for step 0 is in [pixel-kernel.md](pixel-kernel.md). Each step ends w
 | --- | --- | --- | --- |
 | 0 | GICv3, arm64 `Image` format, several RAM banks with holes, a plain frame buffer | QEMU, no phone needed | `kernel_boot.py` passes with `gic-version=2` and `3`, and the whole phone run still passes |
 | 1 | Record the phone: exact model, firmware, unlock, backup of the radio partitions, restore tried once | Phone | The owner's record exists outside the repository, and stock Android runs again after a restore |
-| 2 | First light: fill the screen with one colour | Phone, RAM start | A photo |
+| 2 | First light: the `first-light` build shows text and restarts the phone 20 s after its greeting | Phone, RAM start | A photo of the text, or a restart 20 s after the start, three times in a row. The restart counts even if the screen stays dark |
 | 3 | Kernel greeting and self-tests drawn on the screen, watchdog handled, a way back to the bootloader | Phone, RAM start | The self-tests pass on the phone 10 times in a row |
 | 4 | Keys and touch, then the real interface at this screen size | Phone, RAM start | The home screen works by touch. Nothing is stored yet |
 | 5 | Storage, encrypted, in one agreed partition | Phone, first write | Power cuts lose nothing that was confirmed |
@@ -63,7 +63,11 @@ The design for step 0 is in [pixel-kernel.md](pixel-kernel.md). Each step ends w
 
 ## Safety rules
 
-1. **Steps 2 to 4 only use `fastboot boot`**, which starts from RAM and writes no image. A hang can still mark a slot as unbootable, as it did once on a OnePlus 6T [2], so step 1 comes first.
+1. **Steps 2 to 4 only use `fastboot boot`.** It starts from RAM and writes no image, but **it may change the slot flags on the phone**: Qualcomm's public bootloader source clears one before the start, and if it cannot load or accept the file it marks the installed slot as unbootable and may switch to the other slot ([details](pixel-kernel.md#risk-fastboot-boot-can-change-the-slot-flags)). A OnePlus 6T lost a slot after a hang [2]. Therefore, for every try:
+   - The way back from step 1 has been tested and is ready before the first try.
+   - The owner has agreed to this risk in particular. Agreeing to "RAM start only" is not enough.
+   - Record the slot flags before and after with `fastboot getvar all`. Remove the serial number before keeping the output, and keep it outside the repository.
+   - If a flag has changed, stop and tell the owner before the next try.
 2. **Every write to the phone needs the owner's go-ahead** for that phone and that partition. This includes unlocking, which erases it.
 3. **Never write** the bootloader, `persist`, or the modem's own partitions (`modem*`, `modemst1`, `modemst2`, `fsg`, `fsc`). They hold the radio's calibration and identity. The modem's writes stay in RAM until the owner decides otherwise.
 4. **Never lock the bootloader again** while anything but complete stock software is installed.

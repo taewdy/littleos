@@ -7,6 +7,8 @@ mod console;
 mod crash;
 mod entry;
 mod gic;
+#[cfg(feature = "first-light")]
+mod light;
 mod machine;
 #[cfg(feature = "screen")]
 mod picture;
@@ -162,6 +164,8 @@ extern "C" fn kernel_main(passed: u64, level: u64) {
     #[cfg(feature = "fault-devices")]
     board::faults::enable();
     console::write(b"Hello, LittleOS kernel!\n");
+    #[cfg(feature = "first-light")]
+    light::start(tree.firmware);
     #[cfg(any(feature = "probe-stack", feature = "probe-text"))]
     entry::probe();
 }
@@ -199,13 +203,22 @@ fn run(system: &mut System, frame: &mut Frame) {
             };
             timer_seen(interrupt.number());
             serve(system, interrupt.number());
+            #[cfg(feature = "first-light")]
+            let by_timer = interrupt.number() == board::TIMER_INTERRUPT;
             // Dropping `interrupt` ends it. Until then no other one, not even
             // the timer, would end a sleep, so nothing in `serve` may wait.
+            drop(interrupt);
+            #[cfg(feature = "first-light")]
+            light::interrupted(by_timer);
         }
+        #[cfg(feature = "first-light")]
+        let ours = earliest(board::tend(), light::due());
+        #[cfg(not(feature = "first-light"))]
+        let ours = board::tend();
         match system.resume(frame) {
-            Next::Run { until } => return timer::set_alarm(earliest(until, board::tend())),
+            Next::Run { until } => return timer::set_alarm(earliest(until, ours)),
             Next::Idle { until } => {
-                timer::set_alarm(earliest(until, board::tend()));
+                timer::set_alarm(earliest(until, ours));
                 timer::wait();
             }
         }

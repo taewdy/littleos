@@ -12,6 +12,9 @@ publish = false
 # Google Pixel 3a instead of QEMU virt. Never run on a phone. Use tools/build.py
 # --board pixel3a, which also makes the file a bootloader takes.
 pixel3a = ["screen"]
+# Restart the machine 20 s after the greeting, through its firmware, to show that
+# the kernel ran even if the screen stays dark. The only build that calls firmware.
+first-light = []
 # Text on the bootloader's picture. On virt only for tests/kernel_boot.py.
 screen = []
 # Debug text from the Log system call and user fault reports on serial.

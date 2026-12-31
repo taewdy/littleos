@@ -1,8 +1,9 @@
-//! Reads memory, the interrupt controller and the bootloader's picture from a
-//! flattened device tree. The blob is untrusted. Layout from Devicetree
+//! Reads memory, the interrupt controller, the bootloader's picture and the way to
+//! call firmware from a flattened device tree. The blob is untrusted. Layout from Devicetree
 //! Specification v0.4, chapters 2, 3 and 5.
 
 use crate::memory::{Map, Problem};
+use crate::restart::{self, Conduit};
 
 /// Largest blob a loader may pass (Linux, Documentation/arch/arm64/booting.rst).
 pub const MAX_SIZE: usize = 2 << 20;
@@ -57,6 +58,8 @@ pub struct Tree {
     pub memory: Map,
     pub controller: Option<Controller>,
     pub picture: Option<Picture>,
+    /// How to reach the firmware that can restart the machine.
+    pub firmware: Option<Conduit>,
 }
 
 /// Nodes further down than this are skipped. Nothing we look for is there.
@@ -76,6 +79,8 @@ struct Node<'a> {
     controller: Option<Version>,
     is_picture: bool,
     picture: Picture,
+    compatible: &'a [u8],
+    method: &'a [u8],
     /// It has had a child, so all its properties must have come.
     closed: bool,
 }
@@ -95,6 +100,8 @@ const NEW: Node = Node {
         stride: 0,
         words: false,
     },
+    compatible: b"",
+    method: b"",
     closed: false,
 };
 
@@ -108,7 +115,9 @@ impl<'a> Node<'a> {
             b"reg" => self.reg = Some(value),
             b"device_type" => self.memory = value == b"memory\0",
             b"status" => self.disabled = !matches!(value, b"okay\0" | b"ok\0"),
+            b"method" => self.method = value,
             b"compatible" => {
+                self.compatible = value;
                 for one in value.split(|&byte| byte == 0) {
                     match one {
                         b"arm,gic-v3" => self.controller = Some(Version::V3),
@@ -176,6 +185,9 @@ impl Tree {
         }
         if node.is_picture && self.picture.is_none() {
             self.picture = Some(node.picture);
+        }
+        if depth == 2 && !node.disabled && self.firmware.is_none() {
+            self.firmware = restart::conduit(node.compatible, node.method);
         }
         Ok(())
     }

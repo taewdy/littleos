@@ -44,7 +44,7 @@ def blob(root, reserve=()):
     return struct.pack(">10I", *header) + entries + bytes(words) + bytes(names)
 
 
-def phone(controller, banks, holes, chosen=None, reserve=()):
+def phone(controller, banks, holes, chosen=None, reserve=(), firmware=None):
     """A tree of the Pixel's kind for the devices of QEMU virt."""
     compatible, *bases = controller
     regions = {
@@ -66,4 +66,7 @@ def phone(controller, banks, holes, chosen=None, reserve=()):
             },
         ),
     }
+    if firmware:
+        # What calls it: "hvc" or "smc".
+        children["psci"] = ({"compatible": text("arm,psci-1.0"), "method": text(firmware)}, {})
     return blob((WIDE, children), reserve)

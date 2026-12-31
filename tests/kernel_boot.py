@@ -206,11 +206,50 @@ def place(scratch, name, contents, address, more=""):
     return ["-device", f"loader,file={escaped},addr={address:#x},force-raw=on{more}"]
 
 
-def loaded(scratch, image, address, tree, tree_at=TREE_AT):
+# Starts the kernel at EL1 on a machine that starts at EL2. Kernels never do this.
+# HCR_EL2: AArch64 below. The system registers of a GICv3 are given to EL1.
+# Afterwards EL2 answers every call with -1.
+FROM_LEVEL_2 = [
+    0x58000240,  # ldr x0, tree
+    0x58000261,  # ldr x1, address
+    0x58000282,  # ldr x2, HCR
+    0xD51C1102,  # msr HCR_EL2, x2
+    0xD28078A2,  # mov x2, #0x3c5
+    0xD51C4002,  # msr SPSR_EL2, x2
+    0xD51C4021,  # msr ELR_EL2, x1
+    0xD51CE07F,  # msr CNTVOFF_EL2, xzr
+    0x10003F02,  # adr x2, vectors
+    0xD51CC002,  # msr VBAR_EL2, x2
+    0x580001C2,  # ldr x2, is it a GICv3
+    0xB4000082,  # cbz x2, past the isb
+    0xD28001E2,  # mov x2, #0xf
+    0xD51CC9A2,  # msr ICC_SRE_EL2, x2
+    0xD5033FDF,  # isb
+    0xAA1F03E1,  # mov x1, xzr
+    0xAA1F03E2,  # mov x2, xzr
+    0xD69F03E0,  # eret
+]
+LEVEL_2_ANSWERS = [
+    0x92800000,  # mov x0, #-0x1
+    0xD69F03E0,  # eret
+]
+
+
+def lowered(tree_at, address):
+    """That code, with its data after it and its vectors at 2 KiB."""
+    code = struct.pack(f"<{len(FROM_LEVEL_2)}I", *FROM_LEVEL_2)
+    code += struct.pack("<4Q", tree_at, address, 1 << 31, GIC == 3)
+    # Synchronous, from EL1.
+    return code.ljust(0xC00, b"\0") + struct.pack("<2I", *LEVEL_2_ANSWERS)
+
+
+def loaded(scratch, image, address, tree, tree_at=TREE_AT, level_2=False):
     """Start the `Image` at this address as a bootloader does: `x0` points to the
     device tree and the other registers are zero."""
     # ldr x0, tree; ldr x1, entry; br x1; nop; tree: .quad; entry: .quad
     jump = struct.pack("<4I2Q", 0x58000080, 0x580000A1, 0xD61F0020, 0xD503201F, tree_at, address)
+    if level_2:
+        jump = lowered(tree_at, address)
     return [
         *place(scratch, "kernel", beside(image).read_bytes(), address),
         *place(scratch, "tree", tree, tree_at),
@@ -333,10 +372,60 @@ def check_screen(image):
 
     other = {**described, "width": struct.pack(">I", 720)}
     shown, _, serial = boot("screen-other", other, lambda s: timer in s)
+    # Too early for text: a white band. The rest is as the bootloader left it.
+    with tempfile.TemporaryDirectory(prefix="los") as scratch:
+        scratch = Path(scratch)
+        tree = phone(controller(), BANKS, HOLES)
+        devices = loaded(scratch, image, 0x80080800, tree) + place(scratch, "noise", noise, base)
+        devices += ["-qmp", f"unix:{scratch}/qmp,server=on,wait=off"]
+        with Machine(image, "screen-odd-start", 3072, devices=devices, start="none") as machine:
+            assert machine.idle() < IDLE_LIMIT
+            kept = scratch / "kept"
+            Control(scratch / "qmp").send("pmemsave", val=base, size=size, filename=str(kept))
+            picture = kept.read_bytes()
+    assert not machine.serial() and not guest_errors(machine.trace())
+    assert picture == b"\xff" * (4320 * 64) + noise[4320 * 64 :]
+
     # It says so there, and draws nothing more. The rest runs on.
     assert [line for line in shown if line][-1] == "the device tree describes another picture", shown
     assert "Hello, LittleOS kernel!" in serial and "Hello, LittleOS kernel!" not in shown
     print("PASS text on the picture, pixel by pixel, also before a stop")
+
+
+def check_light(image):
+    """The build that restarts the machine 20 s after the greeting."""
+
+    def boot(name, firmware, level_2):
+        """Until QEMU ends by itself, which a restart does here, or the kernel
+        says that there is none."""
+        tree = phone(controller(), BANKS, HOLES, firmware=firmware)
+        options = ",virtualization=on" if level_2 else ""
+        with tempfile.TemporaryDirectory(prefix="los") as scratch:
+            devices = loaded(Path(scratch), image, 0x80080000, tree, level_2=level_2)
+            with Machine(image, name, 3072, devices=devices, start="none", options=options) as machine:
+                machine.wait(lambda s: GREETING in s, 20)
+                start, limit = time.monotonic(), 30
+                while machine.vm.poll() is None and b"no restart" not in machine.serial():
+                    assert time.monotonic() - start < limit, machine.serial()
+                    if b"failed" in machine.serial():
+                        break
+                    time.sleep(0.02)
+                took, ended = time.monotonic() - start, machine.vm.poll()
+                if ended is None:
+                    assert machine.idle() < IDLE_LIMIT, "it must run on"
+        assert not guest_errors(machine.trace()), guest_errors(machine.trace())[:5]
+        return machine.serial().decode().removeprefix(GREETING.decode()), took, ended
+
+    waits = "restart in 20 s\nrestarting\n"
+    for name, firmware, level_2 in (("hvc", "hvc", False), ("smc", "smc", True)):
+        said, took, ended = boot(f"light-{name}", firmware, level_2)
+        assert (said, ended) == (waits, 0) and 19.8 < took < 22, (name, said, took, ended)
+    # Called with the other instruction, our own EL2 answers.
+    said, took, ended = boot("light-returns", "hvc", True)
+    assert (said, ended) == (waits + "the restart failed: -1\n", None) and took > 19.8, said
+    said, _, ended = boot("light-none", None, False)
+    assert (said, ended) == ("no restart: no PSCI in the device tree\n", None), said
+    print("PASS restart 20 s after the greeting by HVC and by SMC, and what is said without one")
 
 
 def check_package():
@@ -351,6 +440,8 @@ def check_package():
         made = subprocess.check_output([*command, *output, tree], text=True)
         packed = Path(made.splitlines()[-1]).read_bytes()
         raw = (Path(scratch) / "kernel.Image").read_bytes()
+        light = [*command, "--features", "first-light", *output, tree]
+        subprocess.check_output(light)
         for bad in (b"", b"text", trees[0][:-1], trees[0] + b"more"):
             tree.write_bytes(bad)
             result = subprocess.run([*command, *output, tree], capture_output=True, text=True)
@@ -914,6 +1005,7 @@ IMAGES = {
     "phone": ("phone", []),
     "selftest": ("selftest", ["trace"]),
     "screen": ("phone", ["screen"]),
+    "light": ("phone", ["first-light"]),
     "devices": ("devices", ["trace"]),
     "crash": ("crash", []),
     "hang": ("crash", ["trace"]),
@@ -936,6 +1028,7 @@ def check_all(images):
     check_selftest(images / "selftest", "image")
     check_layout(images / "selftest")
     check_screen(images / "screen")
+    check_light(images / "light")
     check_devices(images / "devices")
     check_crash(images / "crash")
     check_hang(images / "hang")

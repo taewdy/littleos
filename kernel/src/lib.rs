@@ -17,6 +17,7 @@ pub mod kernel;
 pub mod memory;
 pub mod paging;
 pub mod phone;
+pub mod restart;
 pub mod screen;
 pub mod uart;
 pub mod watch;

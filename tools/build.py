@@ -57,6 +57,7 @@ VARIANTS = {
 }
 CRASH_FEATURE = "crash-test"
 FAULT_FEATURE = "fault-devices"
+LIGHT_FEATURE = "first-light"
 # The kernel embeds these wherever the feature is on.
 MARKERS = {
     CRASH_FEATURE: b"LITTLEOS CRASH TEST IMAGE",
@@ -69,6 +70,18 @@ def check_private(name, contents):
     for place in (Path.home(), ROOT):
         if str(place).encode() in contents:
             raise SystemExit(f"{name}: contains a path of this computer")
+
+
+def firmware_calls(elf):
+    """How many instructions of the kernel, HVC or SMC, call firmware."""
+    segments, size = *struct.unpack_from("<Q", elf, 32), struct.unpack_from("<H", elf, 54)[0]
+    found = 0
+    for index in range(struct.unpack_from("<H", elf, 56)[0]):
+        kind, flags, offset, _, _, length = struct.unpack_from("<IIQQQQ", elf, segments + index * size)
+        if kind == 1 and flags & 1:
+            words = struct.unpack_from(f"<{length // 4}I", elf, offset)
+            found += sum(word & 0xFFE0001F in (0xD4000002, 0xD4000003) for word in words)
+    return found
 
 
 def cargo(directory, target_dir, *arguments, **environment):
@@ -208,6 +221,8 @@ def build(variant="phone", features=(), target_dir=None, output=None):
     contents = image.read_bytes()
     raw = arm64_image(contents)
     check_private(image, contents)
+    if (firmware_calls(contents) > 0) != (LIGHT_FEATURE in features):
+        raise SystemExit(f"{image}: only a {LIGHT_FEATURE} build may call firmware")
     for feature, marker in MARKERS.items():
         if (marker in contents) != (feature in features):
             raise SystemExit(f"{image}: wrong {feature} setting in the image")

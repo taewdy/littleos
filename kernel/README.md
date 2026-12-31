@@ -33,6 +33,7 @@ Beside each ELF, `tools/build.py` writes the same kernel as an arm64 `Image` (`l
 | Devices | `--variant devices --features trace` | Disk contents seen from the host, modem echo and hang-ups, exact screen pixels, key and touch events, an input flood |
 | Crash test | `--variant crash` | Serial bytes `1` to `4` crash data, phone, location or ui, and `5` to `8` make them loop for ever until the kernel ends them. The build fails if the shipped image contains this |
 | Device faults | `--variant faults --features trace`, also with `fault-small-disk` | Disk and display disturbed underneath their real drivers: a reset request, no answer at all, an interrupt that never ends, a disk the kernel refuses. The rest of the phone must keep running. With `crash-test` as well, data loops while a disk request is under way. The build fails if the shipped image contains this |
+| First light | `--features first-light` | Restarts through the firmware 20 s after the greeting, by either instruction. No other build contains a firmware call |
 | Fault probes | `--features probe-stack`, `probe-text` or `probe-halt` | A kernel fault prints one line and stops, also if a second fault follows |
 | Pixel's memory | shipped, self-test and `--features screen` | Starts as an `Image` at the Pixel 3a's address, among its reserved regions, with text on its picture. Starts at other addresses. Damaged device trees, a start at EL2 and a kernel outside free RAM are refused with one line |
 
@@ -43,9 +44,11 @@ Beside each ELF, `tools/build.py` writes the same kernel as an arm64 `Image` (`l
 ```sh
 python3 tools/build.py --board pixel3a
 python3 tools/build.py --board pixel3a --device-tree FILE
+python3 tools/build.py --board pixel3a --device-tree FILE --features first-light
+python3 tools/build.py --board pixel3a --device-tree FILE --variant selftest --features trace
 ```
 
-The first makes an `Image`. The second makes `littleos-boot.img` for `fastboot boot`, which starts from RAM. The script never talks to a phone. The device tree is the owner's own file and may not be published, so the boot image may not be either. Read the [plan and its safety rules](../docs/architecture/pixel.md) before anything touches a phone. No bootloader has accepted this file yet.
+The first makes an `Image`. The second makes `littleos-boot.img` for `fastboot boot`, which starts from RAM. The third restarts the phone 20 s after the greeting, to show that the kernel ran even if the screen stays dark. The fourth runs the self-tests; without `trace` they would say nothing. The script never talks to a phone. The device tree is the owner's own file and may not be published, so the boot image may not be either. Read the [plan and its safety rules](../docs/architecture/pixel.md) before anything touches a phone: `fastboot boot` writes no image, but it may change the slot flags. No bootloader has accepted this file yet.
 
 ## How it works
 

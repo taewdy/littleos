@@ -274,6 +274,49 @@ fn a_phone_tree_gives_banks_holes_controller_and_picture() {
 }
 
 #[test]
+fn only_a_framebuffer_node_describes_the_picture_and_the_first_one_counts() {
+    let picture = |others: &[(&[u8], u32)]| {
+        let mut b = Blob::default();
+        b.begin("").cells(2, 2);
+        for (compatible, width) in others {
+            b.begin("a")
+                .prop("compatible", compatible)
+                .prop("width", &width.to_be_bytes())
+                .end();
+        }
+        read(&b.end().finish()).unwrap().picture.map(|p| p.width)
+    };
+    let (this, other): (&[u8], &[u8]) = (b"simple-framebuffer\0", b"panel\0");
+    assert_eq!(picture(&[(other, 1)]), None);
+    assert_eq!(picture(&[(other, 1), (this, 2), (other, 3)]), Some(2));
+    assert_eq!(picture(&[(this, 2), (this, 3)]), Some(2));
+}
+
+#[test]
+fn the_way_to_the_firmware_is_a_node_of_the_root() {
+    let tree = |inside: bool, status: &[u8]| {
+        let mut b = Blob::default();
+        b.begin("").cells(2, 2);
+        if inside {
+            b.begin("soc");
+        }
+        b.begin("psci")
+            .prop("method", b"smc\0")
+            .prop("compatible", b"arm,psci-1.0\0")
+            .prop("status", status)
+            .end();
+        if inside {
+            b.end();
+        }
+        read(&b.end().finish()).unwrap().firmware
+    };
+    assert_eq!(tree(false, b"okay\0"), Some(restart::Conduit::Secure));
+    assert_eq!(tree(false, b"disabled\0"), None);
+    assert_eq!(tree(true, b"okay\0"), None);
+    assert_eq!(read(&phone()).unwrap().firmware, None);
+}
+
+#[test]
 fn an_older_controller_is_told_apart() {
     let mut b = Blob::default();
     b.begin("").cells(2, 2);

@@ -85,14 +85,15 @@ A reservation without a fixed address (`size` only) is ignored. It asks the kern
 
 ### Regions on the Pixel 3a that must be known
 
-The two trees disagree, so the board lists the firmware's own regions itself:
+The trees disagree about small things, so the board lists the firmware's own regions itself:
 
 | Region | Upstream Linux [1] | Google's 4.9 kernel [2] | Board list |
 | --- | --- | --- | --- |
 | Hypervisor, boot, secure firmware | `0x85700000` to `0x85f00000`, `0x85fc0000` to `0x88f00000` | The same | Yes |
 | Secure applications | `0x9e400000` to `0x9f800000` | The same | Yes |
-| Modem | `0x8b000000`, `0x9800000` long | `0x8b000000`, `0x7e00000` long | No, from the tree |
-| Audio processor | `0x95800000` | `0x93e00000` | No, from the tree |
+| Modem | `0x8b000000`, `0x9800000` long | The same, set by Google's own overlay for this phone [9] | No, from the tree |
+| Audio processor | `0x95800000` | The same, from that overlay [9] | No, from the tree |
+| Debug and crash logs | Not there | `0xa1800000` to `0xa1c11000`, in four regions, only in that overlay [9] | No, from the tree |
 | Frame buffer | `0x9c000000`, `0x2400000` long, `no-map` | The same address, not `no-map` | Yes |
 
 ## 4. GICv3
@@ -101,6 +102,7 @@ The two trees disagree, so the board lists the firmware's own regions itself:
 - **Our redistributor** is found by comparing this CPU's affinity with `GICR_TYPER`. The search ends at the last frame or at the end of the window. Only that frame is mapped.
 - **Set-up at EL1:** turn on the system registers with `ICC_SRE_EL1` and read it back. Turn group 1 off, set affinity routing, then turn group 1 on, because changing the routing while the group is on is not allowed [3]. Put our interrupts in group 1, route shared ones to this CPU, and disable and clear everything the bootloader left enabled, pending or active.
 - **Waking the redistributor:** cleared and waited for on QEMU. On a phone with secure firmware that register reads as zero and ignores writes [3], so the same code works.
+- **Priority mask:** secure firmware may have left it below `0x80`. Then it reads as 0 to us and ignores writes, and no interrupt of ours would ever arrive. So it is read back, and the kernel stops with a message if our priority does not get through.
 - Every wait has a 100 ms limit. After that the kernel stops with a message.
 - Interrupt numbers 1020 to 1023 are ignored and not acknowledged.
 - **Timer:** the virtual timer is interrupt 27 on `virt` and **19 on the Pixel** (read: the third timer entry is PPI 3, in both trees).
@@ -114,6 +116,8 @@ The two trees disagree, so the board lists the firmware's own regions itself:
 - **Corners:** the panel's round corners may hide a few characters of the first and last lines.
 - **When:** also before the MMU is on, so an early stop is visible. Drawing goes through one bounds-checked type.
 - The panel must still be on after the bootloader leaves. This is **assumed**. If it is off, we see nothing.
+- **The panel may not show what we draw.** It is a command-mode panel [10]: it has its own copy of the picture, and the display hardware must send every change. It is **assumed** that the bootloader leaves that refreshing on. If not, a working kernel looks dead. That is why there is a `first-light` build (section 6a).
+- **Too early for text:** if the kernel lies at a wrong address, or something faults before Rust can run, a white band appears across the top. If the MMU is on at the start, nothing is shown, because a store could then go anywhere.
 - The 480 x 800 interface is not drawn here. That is step 4.
 
 ## 6. Watchdog
@@ -129,6 +133,16 @@ Proposed:
 
 It wakes the processor every 2 s, which costs battery. That is acceptable until step 8. If the watchdog is off, a hang needs a long press on the power key (assumed).
 
+## 6a. First light
+
+`--features first-light` restarts the phone 20 seconds after the greeting. A phone that does so has run this kernel, with a working timer and interrupt controller, whatever its screen shows.
+
+- Only the timer's interrupt can trigger it.
+- It uses the standard firmware call PSCI `SYSTEM_RESET` (Arm DEN 0022), with the instruction that the device tree's `psci` node names. Google's tree names `smc` [2]. The watchdog is not used for this, because it may end in a crash-dump mode.
+- If there is no such node, or the call returns, the kernel says so and runs on.
+- This is the only build that calls firmware. `tools/build.py` counts the `HVC` and `SMC` instructions in every kernel and refuses any other build that has one.
+- A crash or a bootloader that gives up also restarts a phone, but not after the same 20 seconds each time. So the time from start to restart must be measured, three times.
+
 ## 7. Packaging for `fastboot boot`
 
 `tools/build.py --board pixel3a --device-tree FILE` writes one boot image. It never runs `fastboot`, and it has no option to write to a phone. Without `--device-tree` it writes only the `Image`.
@@ -137,9 +151,18 @@ It wakes the processor every 2 s, which costs battery. That is acceptable until 
 - **Gzip is needed, not just smaller.** In Qualcomm's public source, the position of the device tree comes from the decompressor. For an uncompressed 64-bit kernel it is never set [4].
 - The device tree is given by the owner and stays outside the repository. A tree from Linux is GPL-2.0, and one from the phone must not be published.
 
+### Risk: `fastboot boot` can change the slot flags
+
+It writes no image, but it is not free of writes. In Qualcomm's public source [4]:
+
+- `CmdBoot` calls `ClearUnbootable` before it loads the file (`FastbootCmds.c`, line 2509).
+- If loading or verification fails, `HandleActiveSlotUnbootable` marks the installed slot as unbootable. If the other slot is bootable and has started successfully before, it becomes the active one and the phone restarts (`VerifiedBoot.c`, line 1159; `PartitionTableUpdate.c`, line 1440).
+
+So a file the bootloader does not like can stop the installed system from starting. The [safety rules](pixel.md#safety-rules) say what must be done around each try.
+
 ### Finding: the usual device tree may need a write to the phone
 
-In Qualcomm's public source [4], if the phone has a valid `dtbo` partition, the bootloader only accepts a device tree with a matching `qcom,msm-id`. The upstream tree for the Pixel 3a has none. The usual answer is to erase `dtbo`, which is a **write**, and steps 2 to 4 are meant to write nothing.
+In Qualcomm's public source [4], if the phone has a valid `dtbo` partition, the bootloader only accepts a device tree with a matching `qcom,msm-id`. The upstream tree for the Pixel 3a has none. The usual answer is to erase `dtbo`, which writes to a partition. Steps 2 to 4 must not do that.
 
 Decided on 31 December 2026: use the device tree from stock software, and never erase `dtbo`.
 
@@ -154,7 +177,7 @@ Google's own bootloader may differ from the public source. Step 1 should record 
 
 - **A picture for programs.** Only the kernel's text is drawn, so the part of the Pi work that let a program own the frame buffer was not brought over.
 - **Wall clock:** the ABI has no way to say "no clock", so `pixel3a` returns 0, which is 1970. This must be solved before step 5 stores anything.
-- Serial, touch, keys, storage, modem, more than one CPU, and restarting through the firmware.
+- Serial, touch, keys, storage, modem, more than one CPU. Restarting through the firmware, apart from `first-light`.
 
 ## 9. Tests
 
@@ -172,6 +195,7 @@ Each is written to fail first.
 And, once each:
 
 - **The Pixel's memory layout.** 3 GiB of QEMU RAM covers the Pixel's addresses. The `Image` is placed at `0x80080000` with a device tree written by the test: two separate banks, the regions above, and the frame buffer at `0x9c000000`. A few instructions made by the test set `x0`. The test puts a pattern in the holes first, runs the self-tests, then checks that the holes are unchanged and the greeting is on the screen.
+- `first-light` restarts QEMU by `HVC` and by `SMC`, 20 s after the greeting. A call that returns, and a tree without the node, are reported.
 - An `Image` at an unusual address, to show that relocation works.
 - Damaged device trees: the kernel stops with its message and no guest error.
 - A start at EL2: the kernel stops.
@@ -219,6 +243,10 @@ The kernel prints what it can. It never prints a serial number, the command line
 | Timer interrupt number | 19 | Yes, once it has fired |
 | Timer frequency | 19.2 MHz | Yes |
 | Watchdog left running, and its limit | Unknown | Yes |
+| The panel keeps showing what is drawn | Unknown | Any text at all. If there is none, `first-light` tells whether the kernel ran |
+| The priority mask lets our interrupts through | Yes | Only if not |
+| `first-light` restarts 20 s after the greeting | Yes | "restart in 20 s", then the restart itself |
+| Slot flags the same before and after | Unknown | No. `fastboot getvar all`, without the serial number |
 
 ## Sources
 
@@ -227,8 +255,10 @@ Linux and Google's kernel are GPL-2.0: facts only, no copied code. SHA-256 of wh
 1. Linux `f69035c81d74`: `sdm670.dtsi`, `sdm670-google-common.dtsi`, `sdm845.dtsi`, `drivers/watchdog/qcom-wdt.c`.
 2. Google's kernel for the Pixel 3a, `kernel/msm` at `ab4493f31457`: `arch/arm64/boot/dts/qcom/sdm670.dtsi`.
 3. Arm IHI 0069G, GICv3 and GICv4. Sections 12.9.4 (`GICD_CTLR`), 12.11 (`GICR_TYPER`, `GICR_WAKER`). SHA-256 `f5461ced0b908141c87f655e602ff6340a90f14028ea009239c388ed69b78ac6`.
-4. Qualcomm's bootloader, `abl/tianocore/edk2` at `07555f476b29`: `BootLinux.c`, `LocateDeviceTree.c`, `ShutdownServices.c`. It is a public branch for the same family of chips, not shown to be the one in this phone.
+4. Qualcomm's bootloader, `abl/tianocore/edk2` at `07555f476b29`: `BootLinux.c`, `LocateDeviceTree.c`, `ShutdownServices.c`, `FastbootCmds.c`, `VerifiedBoot.c`, `PartitionTableUpdate.c`. It is a public branch for the same family of chips, not shown to be the one in this phone.
 5. [Linux patch discussion](https://lkml.iu.edu/2510.0/05893.html), 6 October 2025: "Kernel TextOffset does not match". Reported for the Pixel 3 and 3 XL. Assumed for the 3a.
 6. Linux `f69035c81d74`: `Documentation/arch/arm64/booting.rst`, `arch/arm64/include/asm/image.h`.
 7. postmarketOS `pmaports` at `67bc6ac0d3db`: `device/community/device-google-sargo/deviceinfo`. Read on 31 December 2026 from `gitlab.nura.eco`, where the project's old address now redirects.
 8. QEMU `v11.1.0`: `hw/arm/virt.c`, `hw/arm/boot.c`.
+9. As 2: `arch/arm64/boot/dts/google/sdm670-b4s4-memory.dtsi`. SHA-256 `6da11b460efcb717953cf9b46c8c2d4525563e09af95dd7b77d570a5f6abf996`.
+10. As 2: `arch/arm64/boot/dts/google/dsi-panel-s6e3fa7-1080p-cmd.dtsi`, `qcom,mdss-dsi-panel-type = "dsi_cmd_mode"`. SHA-256 `61e52e1141ccc4bc38fb2a0660a401df317cb94e47e80ed0af52b4478802bdfe`.
