@@ -35,7 +35,7 @@ Beside each ELF, `tools/build.py` writes the same kernel as an arm64 `Image` (`l
 | Device faults | `--variant faults --features trace`, also with `fault-small-disk` | Disk and display disturbed underneath their real drivers: a reset request, no answer at all, an interrupt that never ends, a disk the kernel refuses. The rest of the phone must keep running. With `crash-test` as well, data loops while a disk request is under way. The build fails if the shipped image contains this |
 | First light | `--features first-light` | Restarts through the firmware 20 s after the greeting, by either instruction. No other build contains a firmware call |
 | Fault probes | `--features probe-stack`, `probe-text` or `probe-halt` | A kernel fault prints one line and stops, also if a second fault follows |
-| Pixel's memory | shipped, self-test and `--features screen` | Starts as an `Image` at the Pixel 3a's address, among its reserved regions, with text on its picture. Starts at other addresses. Damaged device trees, a start at EL2 and a kernel outside free RAM are refused with one line |
+| Pixel's memory | shipped, self-test and both with `--features screen`, which also has no clock | Starts as an `Image` at the Pixel 3a's address, among its reserved regions, with text on its picture. Starts at other addresses. Damaged device trees, a start at EL2 and a kernel outside free RAM are refused with one line |
 
 `tools/mutants.py` breaks the safe modules one line at a time and lists what the host tests miss. Broken code can fill all memory within seconds, so each run goes through [tools/guard.py](../tools/guard.py), which ends it with everything it started. `python3 tests/guard.py` tests that.
 
@@ -83,7 +83,7 @@ All logic apart from registers and raw memory is safe code in the library half o
 ## Limits
 
 - Addresses are fixed for each board, in [virt.rs](src/board/virt.rs) and [pixel3a.rs](src/board/pixel3a.rs). [board.rs](src/board.rs) lists what a board must supply. Only memory and the version of the interrupt controller are discovered.
-- The Pixel 3a build has no devices, no clock (the time is 1970) and no serial port. It draws the kernel's text on the picture the bootloader left.
+- The Pixel 3a build has no devices, no clock and no serial port. The time is unknown, and until [clock.md](../docs/architecture/clock.md) is built the kernel refuses to write to a disk on such a board. It draws the kernel's text on the picture the bootloader left.
 - Virtio drivers run in the kernel and the board has no IOMMU, so a malicious device could write anywhere.
 - A device that keeps finishing work without pause can still take most of the CPU. Only interrupts without finished work are limited.
 - A program that loops forever uses its share of the CPU until its limit of 2 to 5 seconds. One that keeps coming back to `Receive` without doing its work is not noticed.

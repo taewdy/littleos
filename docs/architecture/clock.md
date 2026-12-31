@@ -1,0 +1,94 @@
+# Unknown time
+
+**Status: Proposed.** A first part is built, because the Pixel 3a build needs it:
+
+| Part | Built |
+| --- | --- |
+| `WallClock` answers `Unavailable` while the time is not known | Yes |
+| `ui` shows an unknown time as unknown, never as 1970 | Yes. The pictures are not approved yet |
+| `phone` stores time 0 for what it cannot date, and keeps the service centre's time | Yes, as before |
+| **The kernel refuses `BlockWrite` while the time is not known** | Yes, for now. It goes away when the parts below are built |
+| `SetWallClock`, `CLOCK_CHANGED`, the time from the network | No |
+| Order of items without a time in `data` | No. Today they would sink below everything else |
+| `location` by the monotonic clock | No. Today a round waits one interval, and any change starts the wait again |
+
+It changes `crates/abi`, the kernel, `phone`, `location`, `data`, `ui` and the simulator. Related: [Pixel plan](pixel.md), [data format](storage-format.md), MSG-001, TEL-001, LOC-001.
+
+**Problem.** LittleOS has no driver for a clock on the Pixel 3a, and nobody has checked whether that phone's own clock keeps the date. Until the network tells it, the phone does not know the time. That may take minutes, or never happen without a SIM. A guessed time would put messages in the wrong place for good.
+
+**Rule: an unknown time is never written down or shown as a time.** Calls, texts and location sharing keep working without it.
+
+## Decisions needed
+
+1. Is it right that items stored without a time are kept in the order they arrived and shown with "Time unknown", also later when the time is known? (Recommended.)
+2. Without a known time, may a location round go out after one interval at the latest, although it may then come sooner than the family expects? (Recommended.)
+3. May `phone` alone decide when a new network time is good enough? (Recommended.)
+
+## Kernel and ABI
+
+- `WallClock` returns `Unavailable` until the time is set.
+- `SetWallClock(seconds)` is new. The manifest allows it for `phone` only; everyone else gets `Denied`. The kernel refuses times before 1 January 2020 or after 31 December 2099.
+- The kernel keeps the difference between that time and its own monotonic clock. A restart of `phone` therefore loses nothing; a restart of the phone does.
+- Each successful call sends a new kernel notification, `CLOCK_CHANGED`, to `phone`, `location` and `ui`.
+- No timer, time-out or limit in the kernel uses this clock.
+- On `virt` the PL031 gives the time, so nothing changes there. The test build with the feature `screen` ignores it.
+
+## Where the time comes from
+
+`phone` asks the modem for the network's time after registration and then once an hour. On the Pixel that is a QMI request, which has not been looked up yet. Step 6 of the [plan](pixel.md) comes first.
+
+- A modem that has not heard from the network may report a made-up date. Only an answer in the allowed range counts, and only while registered.
+- A difference of up to 5 seconds changes nothing.
+- The first time is taken at once. Any later change needs the same answer twice, one minute apart, so that one bad reading does not move the clock.
+- The time stamp of a text never sets the clock.
+- The network is not authenticated for this. A false base station can set a wrong time. Nothing that protects the person may depend on this clock alone.
+
+The UTC offset stays the person's own setting.
+
+## What each program does
+
+| Program | While the time is unknown | When it becomes known |
+| --- | --- | --- |
+| `phone` | Works as usual; its waits use the monotonic clock. A received text keeps the service centre's time, as it does today. A sent text, a call, and a text without a time stamp are stored with time 0 | Stamps new items. Leaves the old ones alone |
+| `data` | Accepts time 0 as "unknown" and orders by arrival, see below | Nothing |
+| `location` | Schedules by monotonic time, see below | Schedules again, once |
+| `ui` | Shows no clock and no date, only "Time unknown" on the home and lock screens. In Korean: "시간 모름". The time-zone screen shows no example. The length of a call is right | Draws the clock |
+
+## Stored messages and calls
+
+- **Unknown is 0 on the disk.** The format keeps version 1, because every number is already allowed there.
+- **Order.** An item without a time counts as being as late as the latest item with a smaller ID, and lists use that. IDs only grow, so a new text goes to the end of its conversation and to the top of the lists. With today's order, by plain time, it would sink below everything else, and an unread text could be missed.
+- **The time stamp of a received text** can lie before an earlier reply without a time. The reply then stays above it. That is accepted.
+- **No later correction.** `phone` could work out the true time once the clock is set. This would rewrite records, race with a person deleting them, and work only until a restart. Not proposed now.
+- A text shows "Time unknown" instead of a time. A day heading is shown only above items with a time.
+
+## Location sharing
+
+Today a round is due when the last one is one interval old by the clock. With an unknown clock:
+
+- The wait since the last round cannot be known. The round is due **one interval after start** at the latest.
+- When the time becomes known, the usual rule applies again. A round that is overdue goes out at once, and only one, however many were missed.
+- Since both the network and the time come from the modem, this normally resolves before a round could be sent anyway.
+- The text of a round carries the time of the position itself, which comes from the satellites, not from this clock.
+- A round that somebody received is stored with the position's time. A failed round without a position is stored as one second after the last success, which is how failure is recognised today. If there was no success either, it is stored with time 0, and `ui` says that the last try failed, without a time.
+- A program that restarts again and again starts its wait again each time. To limit this, `location` tells how long the phone has been running from the monotonic clock, which survives its restarts, and counts the interval from the start of the phone.
+
+## When the clock jumps
+
+| Jump | Effect |
+| --- | --- |
+| From unknown to known | As above |
+| Forward | At most one location round comes early. Nothing expires: no stored item has a time limit |
+| Back, to correct a time that was wrong | A location round waits one interval at most, as today. Messages stored with a time that is now in the future stay on top until the time catches up. New items are stored with the correct time |
+| Back or forward by the hour (daylight saving) | None: the clock is UTC |
+
+To keep a conversation readable after a correction, a **sent** text is never stamped earlier than the newest text in the same conversation, if that one is less than an hour ahead. Beyond an hour the correct time wins.
+
+## Tests first
+
+- **Kernel:** unknown at start, only `phone` may set it, range limits, notification, the clock keeps running, a restarted `phone` finds it set.
+- **`store`:** every mix of known and unknown times in up to five items, compared with a simple model of the order; a disk written today reads the same.
+- **`phone`:** made-up modem dates, one bad reading, two equal ones, no registration.
+- **`location`:** unknown throughout, unknown then known before and after the due time, jumps both ways. Never two rounds for one wait.
+- **`ui`:** every screen that shows a time, in both languages, without one.
+- **Whole phone, simulated:** power cut with no network, one text in and one out, a call; then the network appears. The unread text must be on top throughout.

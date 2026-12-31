@@ -61,7 +61,7 @@ impl Hardware for Machine {
     fn now(&self) -> u64 {
         timer::now()
     }
-    fn wall_clock(&self) -> u64 {
+    fn wall_clock(&self) -> Option<u64> {
         board::wall_clock()
     }
     fn log(&mut self, text: &[u8]) {

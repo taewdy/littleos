@@ -174,6 +174,7 @@ def check_selftest(image, start="elf"):
         wanted = [f"test {name} ok" for name in expected_tests()]
         details = "\n".join(line for line in lines if not line.startswith("user"))
         assert results == wanted, details
+        assert "no clock" not in serial.decode(), "virt has one"
         assert not guest_errors(trace), guest_errors(trace)[:5]
         print(f"PASS self-test image as {start}, {cpu}, {len(results)} tests")
 
@@ -257,12 +258,13 @@ def loaded(scratch, image, address, tree, tree_at=TREE_AT, level_2=False):
     ]
 
 
-def check_layout(image):
+def check_layout(image, name="layout", clock=True):
     """The self-tests with the Pixel's memory layout at its real addresses. The
     edges of the holes must stay as they were. That no page of a hole is ever
     allocated or mapped is shown by the host tests."""
     pattern = random.Random(3).randbytes(4096)
-    holes = [*HOLES, PICTURE]
+    # With text on it the picture does not stay as it was.
+    holes = HOLES if name == "pixel-like" else [*HOLES, PICTURE]
     # The tree itself is on both lists, as a bootloader may do.
     tree = phone(controller(), BANKS, [*holes, (TREE_AT, 0x1000)], reserve=[(TREE_AT, 0x1000)])
     with tempfile.TemporaryDirectory(prefix="los") as scratch:
@@ -274,7 +276,7 @@ def check_layout(image):
         for index, at in enumerate(edges):
             devices += place(scratch, f"hole{index}", pattern, at)
         devices += ["-qmp", f"unix:{scratch}/qmp,server=on,wait=off"]
-        with Machine(image, "layout", 3072, devices=devices, start="none") as machine:
+        with Machine(image, name, 3072, devices=devices, start="none") as machine:
             machine.wait(lambda s: b"tests done" in s, 180)
             control = Control(scratch / "qmp")
             for at in edges:
@@ -284,8 +286,9 @@ def check_layout(image):
         lines = machine.serial().decode(errors="replace").splitlines()
         results = [line for line in lines if line.startswith("test ")]
         assert results == [f"test {name} ok" for name in expected_tests()], lines
+        assert ("no clock" in " ".join(lines)) != clock
         assert not guest_errors(machine.trace()), guest_errors(machine.trace())[:5]
-    print(f"PASS the Pixel's memory layout: {len(results)} tests, {len(edges)} edges untouched")
+    print(f"PASS the Pixel's memory layout, {name}: {len(results)} tests, {len(edges)} edges untouched")
 
 
 def letters():
@@ -1005,6 +1008,7 @@ IMAGES = {
     "phone": ("phone", []),
     "selftest": ("selftest", ["trace"]),
     "screen": ("phone", ["screen"]),
+    "pixel-like": ("selftest", ["screen", "trace"]),
     "light": ("phone", ["first-light"]),
     "devices": ("devices", ["trace"]),
     "crash": ("crash", []),
@@ -1027,6 +1031,8 @@ def check_all(images):
     check_selftest(images / "selftest")
     check_selftest(images / "selftest", "image")
     check_layout(images / "selftest")
+    # Text on the picture and no clock, as on the Pixel.
+    check_layout(images / "pixel-like", "pixel-like", clock=False)
     check_screen(images / "screen")
     check_light(images / "light")
     check_devices(images / "devices")

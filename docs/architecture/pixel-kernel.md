@@ -176,7 +176,7 @@ Google's own bootloader may differ from the public source. Step 1 should record 
 ## 8. Not in this step
 
 - **A picture for programs.** Only the kernel's text is drawn, so the part of the Pi work that let a program own the frame buffer was not brought over.
-- **Wall clock:** the ABI has no way to say "no clock", so `pixel3a` returns 0, which is 1970. This must be solved before step 5 stores anything.
+- **Wall clock:** there is no driver, so `WallClock` answers `Unavailable` and the interface says "Time unknown". Until the rest of the [clock proposal](clock.md) is built, the kernel refuses to write to a disk on a board without a clock.
 - Serial, touch, keys, storage, modem, more than one CPU. Restarting through the firmware, apart from `first-light`.
 
 ## 9. Tests
@@ -196,6 +196,7 @@ And, once each:
 
 - **The Pixel's memory layout.** 3 GiB of QEMU RAM covers the Pixel's addresses. The `Image` is placed at `0x80080000` with a device tree written by the test: two separate banks, the regions above, and the frame buffer at `0x9c000000`. A few instructions made by the test set `x0`. The test puts a pattern in the holes first, runs the self-tests, then checks that the holes are unchanged and the greeting is on the screen.
 - `first-light` restarts QEMU by `HVC` and by `SMC`, 20 s after the greeting. A call that returns, and a tree without the node, are reported.
+- The self-tests in a build with text on the picture and no clock, as on the Pixel.
 - An `Image` at an unusual address, to show that relocation works.
 - Damaged device trees: the kernel stops with its message and no guest error.
 - A start at EL2: the kernel stops.

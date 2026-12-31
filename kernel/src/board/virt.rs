@@ -79,10 +79,13 @@ pub(crate) fn stopped() -> ! {
     }
 }
 
-/// From the PL031.
-pub(crate) fn wall_clock() -> u64 {
+/// From the PL031. With the feature `screen` there is none, as on the Pixel.
+pub(crate) fn wall_clock() -> Option<u64> {
+    if cfg!(feature = "screen") {
+        return None;
+    }
     // SAFETY: The data register is readable at any time.
-    u64::from(unsafe { read_volatile(CLOCK as *const u32) })
+    Some(u64::from(unsafe { read_volatile(CLOCK as *const u32) }))
 }
 
 pub(crate) type Devices = Hub<Slots>;

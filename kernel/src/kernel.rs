@@ -334,7 +334,10 @@ impl<'a, H: Hardware, D: Devices> Kernel<'a, H, D> {
                 done
             }
             Syscall::Monotonic => Ok(Outcome::Return(self.hardware.now())),
-            Syscall::WallClock => Ok(Outcome::Return(self.hardware.wall_clock())),
+            Syscall::WallClock => {
+                let time = self.hardware.wall_clock().ok_or(Error::Unavailable)?;
+                Ok(Outcome::Return(time))
+            }
             Syscall::Log => {
                 if x[1] > MAX_MESSAGE as u64 {
                     return Err(Error::TooLarge);
@@ -412,6 +415,9 @@ impl<'a, H: Hardware, D: Devices> Kernel<'a, H, D> {
             Syscall::BlockWrite => {
                 allow(rights.block)?;
                 let (sector, len) = self.check_transfer(me, x, false)?;
+                // Until records without a time are put in order (clock.md), a board
+                // that does not know the time stores nothing at all.
+                self.hardware.wall_clock().ok_or(Error::Unavailable)?;
                 self.operate(me, Operation::Write { sector, len }, x[1])
             }
             Syscall::BlockFlush => {

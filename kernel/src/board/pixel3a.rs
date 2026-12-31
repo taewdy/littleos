@@ -35,9 +35,9 @@ pub(crate) fn device_tree(passed: u64) -> Option<u64> {
     (passed != 0).then_some(passed)
 }
 
-/// There is no driver for the clock yet: 1970.
-pub(crate) fn wall_clock() -> u64 {
-    0
+/// There is no driver for the clock yet.
+pub(crate) fn wall_clock() -> Option<u64> {
+    None
 }
 
 pub(crate) type Devices = Absent;

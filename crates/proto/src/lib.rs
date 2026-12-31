@@ -29,8 +29,16 @@ pub const MAX_CONTACTS: usize = 500;
 pub const MAX_PAGE: usize = 16;
 
 pub type Id = u32;
-/// Unix seconds, UTC.
+/// Unix seconds, UTC. [`UNKNOWN_TIME`] if nobody knew the time.
 pub type Time = u64;
+pub const UNKNOWN_TIME: Time = 0;
+/// 1 January 2020, before the first LittleOS. A clock that says less is not set,
+/// and nothing that carries less has a time.
+const FIRST_TIME: Time = 1_577_836_800;
+
+pub fn is_known(time: Time) -> bool {
+    time >= FIRST_TIME
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fault {

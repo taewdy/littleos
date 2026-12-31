@@ -24,7 +24,7 @@ pub enum Syscall {
     Yield = 1,
     /// () -> monotonic nanoseconds since boot.
     Monotonic = 2,
-    /// () -> Unix seconds, UTC.
+    /// () -> Unix seconds, UTC. `Unavailable` while the time is not known.
     WallClock = 3,
     /// (ptr, len) Debug text to serial. No output unless the kernel is built
     /// with the `trace` feature.
@@ -55,6 +55,8 @@ pub enum Syscall {
     /// (sector, ptr, len) len is a multiple of 512, at most 64 KiB.
     BlockRead = 13,
     /// (sector, ptr, len) As above. Durable only after `BlockFlush`.
+    /// `Unavailable` while the time is not known, see `WallClock`: records are
+    /// not yet ordered correctly without one.
     BlockWrite = 14,
     BlockFlush = 15,
     /// (ptr, cap) -> bytes read, 0 if none. Never blocks.

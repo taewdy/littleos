@@ -56,7 +56,7 @@ pub(crate) use chosen::device_tree;
 /// source off.
 pub(crate) use chosen::stopped;
 
-/// Unix seconds.
+/// Unix seconds, or `None` if nothing on the board knows the time.
 pub(crate) use chosen::wall_clock;
 
 /// The phone's devices: their type, how to find them once the interrupt
