@@ -224,7 +224,8 @@ pub(super) fn image() -> Range<u64> {
     &raw const __text_start as u64..&raw const __image_end as u64
 }
 
-/// Identity mappings for the kernel image, usable RAM and device registers.
+/// Identity mappings for the kernel image, usable RAM, the board's picture and
+/// device registers.
 /// Nothing else is mapped, so the holes in RAM cannot even be read ahead of time.
 pub(super) fn map_kernel(
     memory: &mut Machine,
@@ -253,6 +254,13 @@ pub(super) fn map_kernel(
     for range in map.usable() {
         paging::map_range(memory, tables, root, range, bits)?;
     }
+    #[cfg(feature = "screen")]
+    {
+        let picture = board::SCREEN.bytes();
+        let whole = picture.start..picture.end.next_multiple_of(FRAME);
+        let bits = attributes(Kind::KernelUncached, Access::ReadWrite);
+        paging::map_range(memory, tables, root, whole, bits)?;
+    }
     let bits = attributes(Kind::Device, Access::ReadWrite);
     for range in board::REGISTERS.iter().chain(controller) {
         paging::map_range(memory, tables, root, range.clone(), bits)?;
@@ -267,22 +275,36 @@ pub(super) fn allow_system_errors() {
     unsafe { asm!("dsb sy", "msr daifclr, #4", "isb", options(nostack)) };
 }
 
-/// Forget what the caches hold of this range. Only while the MMU is off: then
-/// everything this kernel stored went to memory, past the caches. A copy in a
-/// cache is from the loader, and could hide or even overwrite it.
-pub(super) fn discard(range: Range<u64>) {
+/// Give `each` one address in every cache line of a range, between barriers.
+fn lines(range: Range<u64>, each: impl Fn(u64)) {
     let sizes: u64;
     // SAFETY: Reads a constant register.
     unsafe { asm!("mrs {}, ctr_el0", out(reg) sizes, options(nomem, nostack)) };
     let line = 4_u64 << (sizes >> 16 & 0xf);
+    crate::machine::barrier();
+    (range.start - range.start % line..range.end)
+        .step_by(line as usize)
+        .for_each(each);
+    crate::machine::barrier();
+}
+
+/// Forget what the caches hold of this range. Only while the MMU is off: then
+/// everything this kernel stored went to memory, past the caches. A copy in a
+/// cache is from the loader, and could hide or even overwrite it.
+pub(super) fn discard(range: Range<u64>) {
     // SAFETY: The callers pass whole frames that only this kernel uses.
-    unsafe {
-        asm!("dsb sy", options(nostack));
-        for at in range.step_by(line as usize) {
-            asm!("dc ivac, {}", in(reg) at, options(nostack));
-        }
-        asm!("dsb sy", options(nostack));
-    }
+    lines(range, |at| unsafe {
+        asm!("dc ivac, {}", in(reg) at, options(nostack, preserves_flags));
+    });
+}
+
+/// Write to memory what a loader may have left in the caches, and drop it there.
+/// Afterwards loads and stores past the caches see and change the only copy.
+pub(super) fn write_back(range: Range<u64>) {
+    // SAFETY: Changes no value that a program could read.
+    lines(range, |at| unsafe {
+        asm!("dc civac, {}", in(reg) at, options(nostack, preserves_flags));
+    });
 }
 
 /// Turn on translation, caches and the restrictions on EL0. Everything stored so

@@ -3,7 +3,7 @@
 use core::arch::asm;
 
 /// Ticks per second of the generic timer.
-fn frequency() -> u128 {
+pub(crate) fn frequency() -> u128 {
     let hertz: u64;
     // SAFETY: Reads a constant register.
     unsafe { asm!("mrs {}, cntfrq_el0", out(reg) hertz, options(nomem, nostack)) };

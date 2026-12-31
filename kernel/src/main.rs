@@ -8,10 +8,15 @@ mod crash;
 mod entry;
 mod gic;
 mod machine;
+#[cfg(feature = "screen")]
+mod picture;
+#[cfg(not(feature = "pixel3a"))]
+mod pl011;
 mod timer;
 
+use console::report;
 use core::cell::UnsafeCell;
-use core::fmt::{Display, Write};
+use core::fmt::Display;
 use core::mem::MaybeUninit;
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -54,11 +59,15 @@ fn device_tree(address: Option<u64>) -> Result<&'static [u8], Problem> {
     let address = address
         .filter(|at| at.is_multiple_of(8) && *at < USER_START)
         .ok_or(Problem::NotATree)?;
+    // We read it past the caches, and the boot protocol does not promise that a
+    // loader wrote it back.
+    entry::write_back(address..address + 8);
     // SAFETY: The loader says a device tree is here, or the board does. Nothing
     // writes it: it stays out of use for good. If there is no memory, the read
     // faults, which is reported. The header is checked before more is read.
     let header = unsafe { core::slice::from_raw_parts(address as *const u8, 8) };
     let size = fdt::total_size(header).ok_or(Problem::NotATree)?;
+    entry::write_back(address..address + size as u64);
     // SAFETY: As above. The size is at most 2 MiB.
     Ok(unsafe { core::slice::from_raw_parts(address as *const u8, size) })
 }
@@ -75,11 +84,38 @@ extern "C" fn kernel_main(passed: u64, level: u64) {
     // From here on a fault left by the loader, or by us, is reported where it
     // happens and not only when the first program runs.
     entry::allow_system_errors();
+    report(format_args!(
+        "EL{level}, kernel at {:#x}",
+        entry::image().start
+    ));
+    // After the first text, so that it is seen if there is nothing to look at.
+    match board::find_watchdog() {
+        Some(limit) => report(format_args!("watchdog runs, limit {limit} ms")),
+        None => report(format_args!("no watchdog runs")),
+    }
     assert!(level == 1, "started at EL{level}, not EL1");
     let blob = device_tree(board::device_tree(passed)).unwrap_or_else(|problem| stop(problem));
+    report(format_args!(
+        "device tree at {:#x}, {} bytes",
+        blob.as_ptr() as u64,
+        blob.len()
+    ));
     let tree = fdt::read(blob).unwrap_or_else(|problem| stop(problem));
     let controller = gic::find(tree.controller).unwrap_or_else(|problem| stop(problem));
+    report(format_args!(
+        "GIC registers at {:#x} and {:#x}",
+        controller[0].start, controller[1].start
+    ));
+    #[cfg(feature = "screen")]
+    picture::check(tree.picture);
     let mut map = tree.memory;
+    for bank in map.banks() {
+        report(format_args!("RAM {:#x} to {:#x}", bank.start, bank.end));
+    }
+    for (base, size) in board::RESERVED {
+        map.reserve(base, size)
+            .unwrap_or_else(|problem| stop(problem));
+    }
     let at = blob.as_ptr() as u64;
     let start = map
         .claim(entry::image(), at..at + blob.len() as u64)
@@ -87,6 +123,9 @@ extern "C" fn kernel_main(passed: u64, level: u64) {
         .unwrap_or_else(|problem| stop(problem));
     let early = start.bitmap.start..start.tables.end;
     entry::discard(early.clone());
+
+    let usable: u64 = map.usable().map(|range| range.end - range.start).sum();
+    report(format_args!("RAM usable: {} MiB", usable >> 20));
 
     // SAFETY: This range lies inside usable RAM, away from the kernel and the
     // device tree, and is reserved in the allocator below. It is page aligned,
@@ -110,6 +149,7 @@ extern "C" fn kernel_main(passed: u64, level: u64) {
     entry::discard(entry::image());
     entry::enable_mmu(root);
     gic::init();
+    report(format_args!("timer at {} Hz", timer::frequency()));
     let devices = board::discover(&mut machine, &mut frames);
 
     let mut system = Kernel::new(machine, devices, frames, root, IMAGES);
@@ -157,17 +197,35 @@ fn run(system: &mut System, frame: &mut Frame) {
             let Some(interrupt) = gic::next() else {
                 break;
             };
+            timer_seen(interrupt.number());
             serve(system, interrupt.number());
             // Dropping `interrupt` ends it. Until then no other one, not even
             // the timer, would end a sleep, so nothing in `serve` may wait.
         }
         match system.resume(frame) {
-            Next::Run { until } => return timer::set_alarm(until),
+            Next::Run { until } => return timer::set_alarm(earliest(until, board::tend())),
             Next::Idle { until } => {
-                timer::set_alarm(until);
+                timer::set_alarm(earliest(until, board::tend()));
                 timer::wait();
             }
         }
+    }
+}
+
+fn earliest(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        _ => a.or(b),
+    }
+}
+
+/// Say once that the timer's interrupt comes, and by which number.
+fn timer_seen(number: u32) {
+    static SEEN: AtomicBool = AtomicBool::new(false);
+    if cfg!(feature = "screen") && number == board::TIMER_INTERRUPT && !SEEN.load(Ordering::Relaxed)
+    {
+        SEEN.store(true, Ordering::Relaxed);
+        report(format_args!("timer interrupt {number} came"));
     }
 }
 
@@ -175,21 +233,12 @@ fn serve(system: &mut System, number: u32) {
     board::interrupt(&mut system.devices, number);
     #[cfg(any(feature = "crash-test", feature = "fault-devices"))]
     if number == board::UART_INTERRUPT {
-        while let Some(byte) = console::read_byte() {
+        while let Some(byte) = pl011::read_byte() {
             #[cfg(feature = "crash-test")]
             crash::byte(system, byte);
             #[cfg(feature = "fault-devices")]
             board::faults::byte(byte);
         }
-    }
-}
-
-struct Console;
-
-impl Write for Console {
-    fn write_str(&mut self, text: &str) -> core::fmt::Result {
-        console::write(text.as_bytes());
-        Ok(())
     }
 }
 
@@ -221,21 +270,20 @@ extern "C" fn fatal(vector: usize, esr: u64, elr: u64, far: u64) -> ! {
     const KINDS: [&str; 4] = ["synchronous", "IRQ", "FIQ", "SError"];
     const ORIGINS: [&str; 4] = ["EL1 SP0", "EL1", "EL0", "EL0 AArch32"];
     stopping();
-    let _ = writeln!(
-        Console,
-        "Kernel fault: {} from {} esr={esr:#010x} elr={elr:#x} far={far:#x}",
+    console::print(format_args!(
+        "Kernel fault: {} from {} esr={esr:#010x} elr={elr:#x} far={far:#x}\n",
         KINDS[vector % 4],
         ORIGINS[vector / 4 % 4],
-    );
+    ));
     halt()
 }
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
     stopping();
-    let _ = write!(Console, "Kernel panic: {}", info.message());
+    console::print(format_args!("Kernel panic: {}", info.message()));
     if let Some(place) = info.location() {
-        let _ = write!(Console, " at {}:{}", place.file(), place.line());
+        console::print(format_args!(" at {}:{}", place.file(), place.line()));
     }
     console::write(b"\n");
     halt()

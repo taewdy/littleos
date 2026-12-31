@@ -12,7 +12,7 @@
 //! With `fault-small-disk` the disk also claims a transfer limit too small for
 //! the kernel, from boot.
 
-use crate::console;
+use crate::pl011;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicU8, AtomicU32, Ordering::Relaxed};
 use littleos_kernel::devices::SLOTS;
@@ -29,7 +29,7 @@ static RINGS: [AtomicU32; SLOTS] = [const { AtomicU32::new(0) }; SLOTS];
 
 pub(crate) fn enable() {
     core::hint::black_box(&MARKER);
-    console::enable_input();
+    pl011::enable_input();
 }
 
 pub(crate) fn byte(byte: u8) {

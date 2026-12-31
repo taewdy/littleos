@@ -55,6 +55,24 @@ pub(crate) fn device_tree(passed: u64) -> Option<u64> {
     Some(if passed == 0 { RAM } else { passed })
 }
 
+/// With the feature `screen`, the Pixel 3a's picture at its real address, for the
+/// test that starts this board with that phone's memory layout.
+#[cfg(feature = "screen")]
+pub(crate) use littleos_kernel::phone::SCREEN;
+#[cfg(feature = "screen")]
+pub(crate) const RESERVED: [(u64, u64); 1] = [littleos_kernel::phone::PICTURE];
+#[cfg(not(feature = "screen"))]
+pub(crate) const RESERVED: [(u64, u64); 0] = [];
+
+/// There is no watchdog.
+pub(crate) fn find_watchdog() -> Option<u64> {
+    None
+}
+
+pub(crate) fn tend() -> Option<u64> {
+    None
+}
+
 pub(crate) fn stopped() -> ! {
     loop {
         timer::wait();

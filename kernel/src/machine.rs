@@ -5,6 +5,12 @@ use core::arch::asm;
 use littleos_kernel::frames::FRAME;
 use littleos_kernel::hardware::{Hardware, Physical};
 
+/// Lets every earlier load, store and cache operation finish.
+pub(super) fn barrier() {
+    // SAFETY: A barrier only orders accesses.
+    unsafe { asm!("dsb sy", options(nostack, preserves_flags)) };
+}
+
 pub(super) struct Machine(());
 
 impl Machine {

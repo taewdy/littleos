@@ -9,6 +9,11 @@ publish = false
 [workspace]
 
 [features]
+# Google Pixel 3a instead of QEMU virt. Never run on a phone. Use tools/build.py
+# --board pixel3a, which also makes the file a bootloader takes.
+pixel3a = ["screen"]
+# Text on the bootloader's picture. On virt only for tests/kernel_boot.py.
+screen = []
 # Debug text from the Log system call and user fault reports on serial.
 trace = []
 # Serial input 1 to 4 crashes data, phone, location or ui, and 5 to 8 makes them

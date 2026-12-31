@@ -32,7 +32,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 from build import beside, build  # noqa: E402
-from device_tree import phone  # noqa: E402
+from device_tree import phone, text  # noqa: E402
 
 # CPU seconds an idle guest may use in two. Measured at 0.00 to 0.01, even on a
 # heavily loaded machine, in steps of 0.01.
@@ -246,6 +246,96 @@ def check_layout(image):
         assert results == [f"test {name} ok" for name in expected_tests()], lines
         assert not guest_errors(machine.trace()), guest_errors(machine.trace())[:5]
     print(f"PASS the Pixel's memory layout: {len(results)} tests, {len(edges)} edges untouched")
+
+
+def letters():
+    """The kernel's font, as the pixels of one cell without colour."""
+    source = (ROOT / "kernel/src/screen/font.rs").read_text()
+    rows = re.findall(r"^    \[((?:0x\w\w, ){6}0x\w\w)\], //", source, re.M)
+    assert len(rows) == 95
+    found = {}
+    for index, text in enumerate(rows):
+        dots = [0, *(int(row, 16) for row in text.split(", ")), 0]
+        lines = []
+        for row in dots:
+            line = b"\0" * 2 + b"".join(bytes([row >> bit & 1]) * 4 for bit in (4, 3, 2, 1, 0))
+            lines += [line + b"\0" * 2] * 4
+        found[b"".join(lines)] = chr(0x20 + index)
+    return found
+
+
+def read_screen(picture):
+    """The text on the picture, by comparing every pixel with the font."""
+    known, stride, lines = letters(), 1080 * 4, []
+    assert set(picture[3::4]) == {0xFF}, "the unused byte of every pixel"
+    assert picture[0::4] == picture[1::4] == picture[2::4] and set(picture[0::4]) <= {0, 0xFF}
+    ink = picture[0::4].replace(b"\xff", b"\1")
+    for top in range(0, 61 * 36, 36):
+        rows = [ink[(top + y) * stride // 4 :][:1080] for y in range(36)]
+        cells = (b"".join(row[x : x + 24] for row in rows) for x in range(0, 45 * 24, 24))
+        lines.append("".join(known[cell] for cell in cells).rstrip())
+    assert not any(ink[61 * 36 * 1080 :]), "below the last line"
+    return lines
+
+
+def check_screen(image):
+    """What the kernel writes on a bootloader's picture, on the Pixel's memory."""
+    described = {
+        "compatible": text("simple-framebuffer"),
+        "width": struct.pack(">I", 1080),
+        "height": struct.pack(">I", 2220),
+        "stride": struct.pack(">I", 4320),
+        "format": text("a8r8g8b8"),
+    }
+    base, size = PICTURE
+    visible = 4320 * 2220
+    noise = random.Random(4).randbytes(size)
+
+    def boot(name, chosen, until, tree=None):
+        # Nothing but the kernel itself says that the picture is not free RAM.
+        tree = tree or phone(controller(), BANKS, HOLES, {"framebuffer@9c000000": (chosen, {})})
+        with tempfile.TemporaryDirectory(prefix="los") as scratch:
+            scratch = Path(scratch)
+            devices = loaded(scratch, image, 0x80080000, tree)
+            devices += place(scratch, "noise", noise, base)
+            devices += ["-qmp", f"unix:{scratch}/qmp,server=on,wait=off"]
+            with Machine(image, name, 3072, devices=devices, start="none") as machine:
+                machine.wait(until, 20)
+                assert machine.idle() < IDLE_LIMIT
+                kept = scratch / "kept"
+                Control(scratch / "qmp").send("pmemsave", val=base, size=size, filename=str(kept))
+                picture = kept.read_bytes()
+            (machine.logs / "picture.raw").write_bytes(picture[:visible])
+        assert not guest_errors(machine.trace()), guest_errors(machine.trace())[:5]
+        assert picture[visible:] == noise[visible:], "drawn below the picture"
+        shown = read_screen(picture[:visible])
+        serial = machine.serial().decode().splitlines()
+        # Long lines go on in the next one.
+        wrapped = [line[at : at + 45] for line in serial for at in range(0, len(line) or 1, 45)]
+        return shown, wrapped + [""] * (61 - len(wrapped)), serial
+
+    timer = b"timer interrupt 27 came\n"
+    shown, wanted, serial = boot("screen", described, lambda s: timer in s)
+    assert shown == wanted, shown
+    for line in [
+        "EL1, kernel at 0x80080000",
+        "no watchdog runs",
+        "RAM 0x80000000 to 0xb0000000",
+        "RAM 0xb8000000 to 0xc0000000",
+        "Hello, LittleOS kernel!",
+    ]:
+        assert line in serial, serial
+
+    shown, wanted, _ = boot("screen-refused", described, lambda s: s.endswith(b"\n") and b"panic" in s,
+                            tree=b"\0" * 64)  # fmt: skip
+    assert shown == wanted and "no device tree" in " ".join(shown), shown
+
+    other = {**described, "width": struct.pack(">I", 720)}
+    shown, _, serial = boot("screen-other", other, lambda s: timer in s)
+    # It says so there, and draws nothing more. The rest runs on.
+    assert [line for line in shown if line][-1] == "the device tree describes another picture", shown
+    assert "Hello, LittleOS kernel!" in serial and "Hello, LittleOS kernel!" not in shown
+    print("PASS text on the picture, pixel by pixel, also before a stop")
 
 
 def check_starts(image):
@@ -788,6 +878,7 @@ def check_probe(feature, image, pattern):
 IMAGES = {
     "phone": ("phone", []),
     "selftest": ("selftest", ["trace"]),
+    "screen": ("phone", ["screen"]),
     "devices": ("devices", ["trace"]),
     "crash": ("crash", []),
     "hang": ("crash", ["trace"]),
@@ -809,6 +900,7 @@ def check_all(images):
     check_selftest(images / "selftest")
     check_selftest(images / "selftest", "image")
     check_layout(images / "selftest")
+    check_screen(images / "screen")
     check_devices(images / "devices")
     check_crash(images / "crash")
     check_hang(images / "hang")
