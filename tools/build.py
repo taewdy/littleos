@@ -2,6 +2,7 @@
 
 Usage: python3 tools/build.py [--variant NAME] [--features a,b]
                               [--target-dir DIR] [--output FILE]
+                              [--board pixel3a [--device-tree FILE]]
 
 The normal image goes to kernel/target/aarch64-unknown-none-softfloat/release.
 Other variants share a second build directory, so they never replace it.
@@ -9,9 +10,16 @@ The crash variant is copied to littleos-kernel-crash beside it.
 Beside each ELF goes the same kernel as an arm64 `Image`, named `*.Image`.
 Give each concurrent build its own --target-dir. The last line printed is the
 image path.
+
+For the Pixel 3a the last line is the `Image`, or with a device tree the boot
+image for `fastboot boot`, which starts from RAM. This script never talks to a
+phone. The device tree is the owner's file and must not be published, so neither
+must the boot image.
 """
 
 import argparse
+import gzip
+import hashlib
 import os
 import shutil
 import struct
@@ -113,6 +121,49 @@ def arm64_image(elf):
     return bytes(raw)
 
 
+def device_trees(contents):
+    """Check a file with one device tree or several, one after another, as stock
+    software has them."""
+    at = 0
+    while at < len(contents):
+        magic, size = struct.unpack_from(">II", contents.ljust(at + 8, b"\0"), at)
+        if magic != 0xD00DFEED or not 40 <= size <= min(2 << 20, len(contents) - at):
+            raise SystemExit(f"no device tree at byte {at} of the file")
+        at += size
+    if not at:
+        raise SystemExit("the device tree file is empty")
+    return contents
+
+
+def boot_image(raw, trees):
+    """An Android boot image, header version 0 (AOSP, mkbootimg, bootimg.h). The
+    load addresses are those of postmarketOS for this phone. A bootloader finds
+    the device tree by the end of the compressed kernel, so it must be compressed."""
+    page = 4096
+    kernel = gzip.compress(raw, 9, mtime=0) + device_trees(trees)
+    # An empty cpio archive: some bootloaders insist on a RAM disk. Nobody reads it.
+    ramdisk = b"070701" + b"0" * 88 + b"0000000B" + b"0" * 8 + b"TRAILER!!!\0"
+    ramdisk += b"\0" * (-len(ramdisk) % 4)
+    digest = hashlib.sha1()
+    for part in (kernel, ramdisk, b""):
+        digest.update(part + struct.pack("<I", len(part)))
+    header = struct.pack(
+        "<8s10I16s512s32s1024s",
+        b"ANDROID!",
+        *(len(kernel), 0x8000),
+        *(len(ramdisk), 0x1000000),
+        *(0, 0),
+        0x100,
+        page,
+        *(0, 0),
+        b"LittleOS",
+        b"",
+        digest.digest(),
+        b"",
+    )
+    return b"".join(part + b"\0" * (-len(part) % page) for part in (header, kernel, ramdisk))
+
+
 def build(variant="phone", features=(), target_dir=None, output=None):
     """Return the path of the finished image."""
     binaries = VARIANTS[variant]
@@ -166,11 +217,25 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--variant", choices=VARIANTS, default="phone")
     parser.add_argument("--features", default="", help="kernel Cargo features")
+    parser.add_argument("--board", choices=("virt", "pixel3a"), default="virt")
+    parser.add_argument("--device-tree", type=Path, help="make a boot image with this file")
     parser.add_argument("--target-dir", help="private directory for all build output")
     parser.add_argument("--output", help="also copy the image to this file")
     options = parser.parse_args()
     features = [name for name in options.features.split(",") if name]
-    print(build(options.variant, features, options.target_dir, options.output))
+    if options.board == "virt":
+        if options.device_tree:
+            parser.error("only --board pixel3a takes a device tree")
+        print(build(options.variant, features, options.target_dir, options.output))
+        return
+    trees = options.device_tree and device_trees(options.device_tree.read_bytes())
+    features.append("pixel3a")
+    image = beside(build(options.variant, features, options.target_dir, options.output))
+    if trees:
+        packed = image.with_name("littleos-boot.img")
+        packed.write_bytes(boot_image(image.read_bytes(), trees))
+        image = packed
+    print(image)
 
 
 if __name__ == "__main__":

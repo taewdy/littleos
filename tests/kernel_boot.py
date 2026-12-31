@@ -27,6 +27,7 @@ import sys
 import tempfile
 import threading
 import time
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -336,6 +337,38 @@ def check_screen(image):
     assert [line for line in shown if line][-1] == "the device tree describes another picture", shown
     assert "Hello, LittleOS kernel!" in serial and "Hello, LittleOS kernel!" not in shown
     print("PASS text on the picture, pixel by pixel, also before a stop")
+
+
+def check_package():
+    """The files for a Pixel 3a, taken apart as its bootloader would. No phone and
+    no QEMU: only that they are what they should be."""
+    trees = [phone(("arm,gic-v3", 0x17A00000, 0x10000, 0x17A60000, 0x100000), BANKS, HOLES)] * 2
+    with tempfile.TemporaryDirectory(prefix="los") as scratch:
+        tree = Path(scratch) / "trees"
+        tree.write_bytes(b"".join(trees))
+        command = [sys.executable, ROOT / "tools/build.py", "--board", "pixel3a"]
+        output = ["--output", str(Path(scratch) / "kernel"), "--device-tree"]
+        made = subprocess.check_output([*command, *output, tree], text=True)
+        packed = Path(made.splitlines()[-1]).read_bytes()
+        raw = (Path(scratch) / "kernel.Image").read_bytes()
+        for bad in (b"", b"text", trees[0][:-1], trees[0] + b"more"):
+            tree.write_bytes(bad)
+            result = subprocess.run([*command, *output, tree], capture_output=True, text=True)
+            assert result.returncode and "device tree" in result.stderr, result
+    fields = struct.unpack_from("<8s10I", packed)
+    magic, kernel, _, ramdisk, _, second, _, _, page, version, _ = fields
+    assert (magic, second, page, version) == (b"ANDROID!", 0, 4096, 0), fields
+    assert not any(packed[64 : 64 + 512]), "command line"
+    inflate = zlib.decompressobj(wbits=31)
+    assert inflate.decompress(packed[page : page + kernel]) == raw
+    # What follows the compressed kernel is where the device trees are looked for.
+    assert inflate.unused_data == b"".join(trees)
+    start = page + -(-kernel // page) * page
+    assert packed[start : start + 6] == b"070701" and ramdisk
+    assert len(packed) == start + page
+    offset, size, flags = struct.unpack_from("<QQQ", raw, 8)
+    assert (offset, flags, raw[56:60]) == (0x80000, 0xA, b"ARMd") and size > len(raw)
+    print("PASS files for a Pixel 3a, which have never run on one")
 
 
 def check_starts(image):
@@ -925,6 +958,7 @@ def main():
         # Also where the tester looks for them.
         shipped = build()
         build("crash")
+        check_package()
     if options.gic:
         GIC = options.gic
         check_all(images)
