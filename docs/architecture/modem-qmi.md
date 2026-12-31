@@ -33,46 +33,41 @@ How far to trust a statement:
 
 ### Interface
 
-A sketch, not final code:
+It is `crates/telephony/src/modem.rs`. In short:
 
 ```rust
 enum Wish {
-    Dial { call: CallKey, number: Number, emergency: bool },
-    Answer(CallKey), End(CallKey), RejectSecond, Tone(Digit), ListCalls,
-    SendPart { id: MessageId, tpdu: Tpdu },
-    Acknowledge { text: TextKey, stored: bool },
-    Position,
-}
-enum Report {
-    Link(Down | Starting | Ready), Sim(SimState), Registration(..), Signal(..),
-    Time(..), HomeCountry(..),
-    Calls(CallList),            // the whole list, never a change to it
-    CallEnded(Cause), Ringing(..), Waiting(..),
-    Text { key: TextKey, tpdu: Tpdu },
-    Done(WishKey, Outcome), Late(WishKey, Outcome),
+    ListCalls(CallKey), Dial(CallKey, String), Answer(CallKey), HangUp(CallKey),
+    RejectSecond { waiting: bool }, Tone(u8),
+    Acknowledge { stored: bool }, SendPart(Id, Submit), Position,
 }
 trait Modem {
-    fn can_take(&self, wish: &Wish) -> bool;
-    fn start(&mut self, key: WishKey, wish: Wish, now: Time);
-    fn withdraw(&mut self, key: WishKey) -> Withdrawn;   // NotSent or MayHaveBeenSent
-    fn input(&mut self, bytes: &[u8], now: Time);
-    fn tick(&mut self, now: Time);
-    fn next_deadline(&self) -> Option<Time>;
-    fn next(&mut self) -> Option<Output>;                // bytes to send, or a Report
+    fn link(&mut self, connected: bool, now: u64);
+    fn input(&mut self, bytes: &[u8], now: u64) -> usize;
+    fn tick(&mut self, now: u64);
+    fn next_deadline(&self, unanswered: bool) -> Option<u64>;
+    fn next_ask(&mut self, declined: Option<Ask>, unanswered: bool, now: u64) -> Option<Ask>;
+    fn start(&mut self, wish: Wish, now: u64);
+    fn next_report(&mut self) -> Option<Report>;    // bytes to send, or what happened
+    fn state(&self) -> State;
+    fn withdraw_part(&mut self, limit: Option<u64>) -> bool;
+    fn hurry_call(&mut self, limit: u64);
 }
 ```
 
-- **Several wishes may be open.** AT's `can_take` allows one, plus today's exceptions. QMI allows one per kind: a call action and a text at once.
+- **The modem asks, the rules answer.** `next_ask` says which kind of wish could start now: one about a call, the call list, or any other. AT needs this because its start sequence and routine questions fit between the wishes in a fixed order. QMI can ask for a call wish while a text is still open.
 - **`Outcome` keeps its present meaning.** `TimedOut` means the modem may have acted. `Cancelled` means it cannot have.
-- **The rule "calls before texts" stays above the interface.** For AT it still ends a waiting text. For QMI `can_take(Dial)` is already true, so the rule does nothing.
+- **The rule "calls before texts" stays above the interface.** For AT it still ends a waiting text. QMI has no reason to withdraw one, so there `withdraw_part` can do nothing.
 - **Start and recovery live below the interface**, because they have nothing in common.
+- **Left out until QMI needs it:** a key for each text, the network's time, end reasons by call, and any mark for an emergency call.
 
 ### Keeping AT and the simulator unchanged
 
 - `Phone` becomes `Phone<M = At>`. `Phone::new` still builds the AT one, so existing callers and tests compile unedited.
 - **Proof:** every existing telephony and `sim/` test passes with no edit to a test, and the bytes written in recorded dialogues are identical before and after.
 - This is one commit with no change in behaviour, before any QMI code.
-- `feature/modem-channels` changes the same files. Decide what happens to it before this commit, or the two will conflict.
+- The dialogues were recorded on the commit before, in `crates/telephony/tests/recorded`.
+- `feature/modem-channels` changes the same files and stays parked. Its tests can be used again.
 
 ## 2. Messages
 

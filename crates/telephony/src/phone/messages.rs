@@ -1,11 +1,11 @@
 //! SMS, MSG-001. Nothing received is acknowledged before it is durable, and
 //! nothing is sent before it is stored as `Sending`.
-use super::{Phone, Purpose, Session};
-use crate::at::{Command, Outcome, SECOND, fields};
+use super::{Phone, Texts};
+use crate::at::SECOND;
 use crate::inbox::{Entry, Inbox, Record};
+use crate::modem::{Modem, Outcome, Wish};
 use crate::pdu::{self, Incoming, Submit};
 use alloc::collections::VecDeque;
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use littleos_abi::manifest::Program;
@@ -174,7 +174,7 @@ fn is_transient(fault: Fault) -> bool {
     matches!(fault, Fault::Storage | Fault::Unavailable | Fault::Full)
 }
 
-impl Phone {
+impl<M: Modem> Phone<M> {
     pub(super) fn recover_messages(&mut self) {
         self.messages.recover_at = None;
         self.messages.tasks.push_back(Task::ListInterrupted);
@@ -248,8 +248,9 @@ impl Phone {
                 kept.push_back(outgoing);
                 continue;
             }
-            let running = self.doing == Some(Purpose::SendPart(outgoing.id));
-            let submitted = self.is_running(outgoing.id) && !(running && self.engine.cancel());
+            let running = self.modem.state().sending == Some(outgoing.id);
+            let submitted =
+                self.is_running(outgoing.id) && !(running && self.modem.withdraw_part(None));
             in_flight += u32::from(submitted || outgoing.next > 0);
             if running || submitted {
                 outgoing.cancelled = true;
@@ -264,7 +265,7 @@ impl Phone {
 
     /// The modem has a part of it without a result.
     fn is_running(&self, id: Id) -> bool {
-        self.doing == Some(Purpose::SendPart(id))
+        self.modem.state().sending == Some(id)
             || self.messages.late.as_ref().is_some_and(|l| l.id == id)
     }
 
@@ -364,15 +365,11 @@ impl Phone {
         self.messages.tasks.push_back(task);
     }
 
-    pub(super) fn next_acknowledgement(&mut self) -> Option<(Purpose, Command)> {
+    pub(super) fn next_acknowledgement(&mut self) -> Option<Wish> {
         let owed = self.messages.owed.take()?;
-        let text = if owed.positive {
-            "AT+CNMA=1"
-        } else {
-            "AT+CNMA=2"
-        };
+        let stored = owed.positive;
         self.messages.acknowledging = Some(owed);
-        Some((Purpose::Acknowledge, Command::new(text)))
+        Some(Wish::Acknowledge { stored })
     }
 
     pub(super) fn acknowledged(&mut self, confirmed: bool) {
@@ -384,23 +381,18 @@ impl Phone {
         }
     }
 
-    pub(super) fn next_message_command(&mut self) -> Option<(Purpose, Command)> {
-        // The result of an earlier part could be taken for that of this one.
-        if self.is_sms_blocked() || self.in_call() || self.engine.overdue().is_some() {
+    pub(super) fn next_part(&mut self) -> Option<Wish> {
+        if self.modem.state().texts != Texts::Ready || self.in_call() {
             return None;
         }
         let outgoing = self.messages.outbox.front()?;
         let part = outgoing.parts.get(outgoing.next)?;
-        let command = Command {
-            payload: Some(part.hex.clone()),
-            ..Command::query(format!("AT+CMGS={}", part.length), "+CMGS")
-        };
-        Some((Purpose::SendPart(outgoing.id), command))
+        Some(Wish::SendPart(outgoing.id, part.clone()))
     }
 
     /// Without a result the part may or may not have gone out. It is never sent
     /// again without the person asking.
-    pub(super) fn part_done(&mut self, id: Id, outcome: Outcome, lines: &[String]) {
+    pub(super) fn part_done(&mut self, id: Id, outcome: Outcome, reference: Option<u8>) {
         let m = &mut self.messages;
         let Some(at) = m.outbox.iter().position(|o| o.id == id) else {
             return;
@@ -429,7 +421,6 @@ impl Phone {
                 parts: Vec::new(),
             });
         }
-        let reference = lines.first().and_then(|l| fields(l).first()?.parse().ok());
         if let Some(reference) = reference
             && let Some(tracked) = m.tracked.iter_mut().find(|t| t.id == id)
         {
@@ -457,7 +448,7 @@ impl Phone {
         });
     }
 
-    pub(super) fn late_result(&mut self, outcome: Outcome, lines: &[String]) {
+    pub(super) fn late_result(&mut self, outcome: Outcome, reference: Option<u8>) {
         let Some(late) = self.messages.late.take() else {
             return;
         };
@@ -483,21 +474,21 @@ impl Phone {
             }
             self.messages.outbox.push_front(failed);
         }
-        self.part_done(late.id, outcome, lines);
+        self.part_done(late.id, outcome, reference);
     }
 
     /// The connection is gone, and any late result with it.
     pub(super) fn late_result_lost(&mut self) {
         if let Some(late) = self.messages.late.take() {
             if late.fail_at.is_some() {
-                self.part_done(late.id, Outcome::TimedOut, &[]);
+                self.part_done(late.id, Outcome::TimedOut, None);
             } else {
                 self.set_outcome(late.id, None);
             }
         }
     }
 
-    pub(super) fn tick_overdue(&mut self) {
+    pub(super) fn tick_late(&mut self) {
         let time = self.now.monotonic;
         if let Some(late) = &mut self.messages.late
             && late.fail_at.take_if(|at| time >= *at).is_some()
@@ -509,9 +500,6 @@ impl Phone {
                 self.set_state(id, MessageState::Failed, None);
             }
         }
-        if self.engine.expire_overdue(time) {
-            self.late_result_lost();
-        }
     }
 
     fn is_delivered(&self, id: Id) -> bool {
@@ -520,7 +508,7 @@ impl Phone {
     }
 
     fn is_sms_blocked(&self) -> bool {
-        self.session != Session::Ready || !self.sms_ready || !self.is_registered()
+        self.modem.state().texts == Texts::Unavailable
     }
 
     fn outbox_limit(&self) -> Option<u64> {
@@ -569,7 +557,7 @@ impl Phone {
 
     /// `is_final` as in `Acknowledgement`.
     fn acknowledge(&mut self, positive: bool, delivery: u32, is_final: bool) {
-        if delivery == self.messages.delivery && self.session != Session::Down {
+        if delivery == self.messages.delivery && self.modem.state().is_connected {
             self.messages.owed = Some(Acknowledgement {
                 positive,
                 pdu: self.messages.latest.clone(),

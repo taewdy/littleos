@@ -11,6 +11,7 @@ mod country;
 mod date;
 pub mod gsm7;
 mod inbox;
+pub mod modem;
 pub mod pdu;
 pub mod phone;
 pub mod sharing;
