@@ -56,6 +56,9 @@ pub enum Problem {
     NoRedistributor,
     /// Whoever is above us keeps the system registers from us.
     NoSystemRegisters,
+    /// Whoever is above us lets only more urgent interrupts through than we can
+    /// make. This is the mask that stayed.
+    Masked(u64),
     /// This frame did not answer in time.
     Silent(Frame),
 }
@@ -65,6 +68,7 @@ impl fmt::Display for Problem {
         match self {
             Problem::NoRedistributor => f.write_str("no redistributor for this CPU"),
             Problem::NoSystemRegisters => f.write_str("no system registers"),
+            Problem::Masked(mask) => write!(f, "the priority mask stays at {mask:#x}"),
             Problem::Silent(frame) => write!(f, "{frame:?} does not answer"),
         }
     }
@@ -224,6 +228,12 @@ pub fn init(io: &mut impl Registers, affinity: u64, timer: u32) -> Result<(), Pr
     io.write_system(System::Control, control & !SPLIT_END);
     io.write_system(System::BinaryPoint, 0);
     io.write_system(System::PriorityMask, 0xff);
+    // If the secure side left it below 0x80, we read 0 and cannot change it
+    // (ICC_PMR_EL1). Only priorities below the mask are signalled.
+    let mask = io.read_system(System::PriorityMask);
+    if mask <= u64::from(NORMAL) {
+        return Err(Problem::Masked(mask));
+    }
     allow(io, affinity, timer, true)?;
     io.write(Frame::Distributor, CONTROL, ROUTING | GROUP1);
     io.write_system(System::Group1, 1);

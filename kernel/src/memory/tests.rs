@@ -113,6 +113,17 @@ fn the_kernel_needs_free_ram_and_the_tree_does_not() {
     assert_eq!(claim(&[(0x8100_0000, 0x8110_0000)], after.clone()), Ok(()));
     assert_eq!(claim(&[(0x8000_0000, 0x8008_0000)], after.clone()), Ok(()));
     assert_eq!(claim(&[], 0x100_0000..0x100_1000), Ok(()));
+    // Exactly the tree goes, in whole frames.
+    let mut exact = map(&banks, &[]);
+    exact
+        .claim(image.clone(), 0x8100_0010..0x8100_1010)
+        .unwrap();
+    let wanted = [
+        (0x8000_0000, 0x8008_0000),
+        (0x8060_0000, 0x8100_0000),
+        (0x8100_2000, 0x9000_0000),
+    ];
+    assert_eq!(usable(&exact), wanted);
     // Neighbours may touch: a region after the kernel, a tree on either side, and
     // the end of its bank.
     assert_eq!(claim(&[(0x8060_0000, 0x8070_0000)], after.clone()), Ok(()));

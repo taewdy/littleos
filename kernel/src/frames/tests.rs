@@ -31,6 +31,26 @@ fn reserve_covers_partial_frames_and_clips_to_the_bank() {
 }
 
 #[test]
+fn a_used_bitmap_is_cleared_first() {
+    let mut bitmap = [u64::MAX; 2];
+    let mut f = Frames::new(RAM, 70, &mut bitmap);
+    assert!((0..70).all(|i| f.alloc() == Some(RAM + i * FRAME)));
+}
+
+#[test]
+#[should_panic]
+fn a_bank_must_start_with_a_whole_frame() {
+    Frames::new(RAM + 1, 1, &mut [0; 1]);
+}
+
+/// In a bitmap for RAM with holes the bits past the end say "in use".
+#[test]
+#[should_panic(expected = "frame not allocated")]
+fn a_frame_past_the_end_cannot_be_freed() {
+    Frames::none(RAM, 70, &mut [0; 2]).free(RAM + 70 * FRAME);
+}
+
+#[test]
 fn contiguous_run_needs_adjacent_free_frames() {
     let mut f = frames(130);
     f.reserve(RAM + 63 * FRAME, RAM + 64 * FRAME);

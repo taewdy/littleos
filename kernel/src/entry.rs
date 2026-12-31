@@ -16,7 +16,8 @@ const LINKED_AT: u64 = 0x4020_0000;
 const _: () = assert!(LINKED_AT & 0xffff == 0 && LINKED_AT >> 32 == 0);
 
 // SAFETY: The single CPU enters at _start, and this stops at once if the MMU is
-// on or the file is not at a multiple of 4 KiB. `adr` and `adrp` find every
+// on or the file is not at a multiple of 4 KiB. Until Rust can run, a fault goes to
+// `early_vectors`, which need no stack and no corrected address. `adr` and `adrp` find every
 // address relative to the code. Memory after the file is ours up to
 // __image_end, which is in the header. It may be behind stale cache lines, so
 // they are dropped before the first store. BSS is then cleared, and each entry
@@ -33,19 +34,28 @@ core::arch::global_asm!(
     .global _start
 _start:
     msr daifset, #15
+    // The boot protocol does not say which stack pointer is selected.
+    msr spsel, #1
+    // Set once something was shown, see `early`.
+    mov x21, xzr
     // Kept from here on: the device tree and the exception level.
     mov x19, x0
     mrs x20, currentel
     ubfx x20, x20, #2, #2
-    adr x1, _start
-    sub x1, x1, #2048
-    tst x1, #4095
-    b.ne dead
     cmp x20, #1
     b.ne 1f
+    // Nothing is shown: where a store would go is up to the loader's tables.
     mrs x1, sctlr_el1
     tbnz x1, #0, dead
 1:
+    adr x1, _start
+    sub x1, x1, #2048
+    tst x1, #4095
+    b.ne early
+    adrp x1, early_vectors
+    add x1, x1, :lo12:early_vectors
+    msr vbar_el1, x1
+    isb
     mrs x3, ctr_el0
     ubfx x3, x3, #16, #4
     mov x4, #4
@@ -162,6 +172,11 @@ die:
     mrs x3, far_el1
     b {fatal}
 
+    // Something is wrong before Rust can run and say so. The MMU is off.
+early:
+    cbnz x21, dead
+    mov x21, #1
+    bl {early_sign}
     // Nothing here can be trusted to run, not even to say so.
 dead:
     wfi
@@ -171,6 +186,10 @@ dead:
     .balign 128
     mov x0, #\number
     b die
+    .endm
+    .macro early_vector
+    .balign 128
+    b early
     .endm
     .macro user_vector interrupt
     .balign 128
@@ -198,6 +217,11 @@ vectors:
     fatal_vector 13
     fatal_vector 14
     fatal_vector 15
+    .balign 2048
+early_vectors:
+    .rept 16
+    early_vector
+    .endr
     .balign 128
 
     .section .stack, "aw", %nobits
@@ -209,7 +233,48 @@ vectors:
     first = sym crate::first,
     trap = sym crate::user_trap,
     fatal = sym crate::fatal,
+    early_sign = sym early_sign,
 );
+
+/// Without a picture there is nowhere to show anything.
+#[cfg(not(feature = "screen"))]
+#[unsafe(naked)]
+extern "C" fn early_sign() {
+    core::arch::naked_asm!("ret")
+}
+
+/// A white band across the top of the picture. As in `picture::init`, lines the
+/// bootloader left in a cache go out first, or they could cover it later.
+///
+/// Only registers: there is no stack yet.
+#[cfg(feature = "screen")]
+#[unsafe(naked)]
+extern "C" fn early_sign() {
+    const START: u64 = board::SCREEN.address;
+    const SIZE: u64 = board::SCREEN.stride as u64 * 64;
+    const _: () = assert!(START & 0xffff == 0 && START >> 32 == 0 && SIZE >> 32 == 0);
+    core::arch::naked_asm!(
+        "movz x1, #{start}, lsl #16",
+        "movz x2, #{low}",
+        "movk x2, #{high}, lsl #16",
+        "add x2, x1, x2",
+        "mov x3, x1",
+        "2: dc civac, x3",
+        "add x3, x3, #16",
+        "cmp x3, x2",
+        "b.lo 2b",
+        "dsb sy",
+        "mov w4, #-1",
+        "3: str w4, [x1], #4",
+        "cmp x1, x2",
+        "b.lo 3b",
+        "dsb sy",
+        "ret",
+        start = const START >> 16,
+        low = const SIZE & 0xffff,
+        high = const SIZE >> 16,
+    )
+}
 
 unsafe extern "C" {
     static __text_start: u8;

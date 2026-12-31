@@ -14,6 +14,8 @@ struct Fake {
     control: u32,
     /// Reads until a write has settled, by GICD and GICR.
     unsettled: [Cell<u32>; 2],
+    /// The routing was changed, and nobody has waited for it.
+    switching: Cell<bool>,
     /// How many reads that takes. `u32::MAX` is for ever.
     slow: u32,
     waker: Cell<u32>,
@@ -27,6 +29,8 @@ struct Fake {
     system: BTreeMap<String, u64>,
     /// Whoever is above us refuses.
     refuses: bool,
+    /// What the priority mask reads, whatever is written.
+    mask: Option<u64>,
     time: Cell<u64>,
     log: RefCell<Vec<String>>,
 }
@@ -42,6 +46,7 @@ impl Fake {
             secure_side,
             control: if secure_side { ROUTING | 3 } else { 3 },
             unsettled: [Cell::new(0), Cell::new(0)],
+            switching: Cell::new(false),
             slow: 3,
             waker: Cell::new(if secure_side { 0 } else { 6 }),
             waking: Cell::new(0),
@@ -52,6 +57,7 @@ impl Fake {
             cleared: Vec::new(),
             system,
             refuses: false,
+            mask: None,
             time: Cell::new(0),
             log: RefCell::default(),
         }
@@ -76,7 +82,9 @@ impl Registers for Fake {
     fn read(&self, frame: Frame, offset: usize) -> u32 {
         match (frame, offset) {
             (Frame::Distributor, 0) => {
-                self.control | ((!count_down(&self.unsettled[0])) as u32) << 31
+                let settled = count_down(&self.unsettled[0]);
+                self.switching.set(self.switching.get() && !settled);
+                self.control | (!settled as u32) << 31
             }
             // Interrupts up to 95.
             (Frame::Distributor, 4) => 0xffff_ffe2,
@@ -101,6 +109,7 @@ impl Registers for Fake {
             assert_eq!(value & !(ROUTING | GROUP1), 0, "group 0 or reserved bits");
             if (value ^ self.control) & ROUTING != 0 {
                 assert!(value & ROUTING != 0, "routing may not be turned off");
+                self.switching.set(true);
                 assert_eq!(self.control & 3, 0, "routing changed with a group on");
             }
             if self.control & 3 & !value != 0 || (value ^ self.control) & ROUTING != 0 {
@@ -131,7 +140,7 @@ impl Registers for Fake {
         if frame == Frame::Private {
             assert_eq!(self.waker.get() & 6, 0, "redistributor asleep");
         }
-        assert!(self.control & ROUTING != 0);
+        assert!(self.control & ROUTING != 0 && !self.switching.get());
         for bit in (0..32).filter(|bit| value >> bit & 1 != 0) {
             let id = bank * 32 + bit;
             match offset & !0x7f {
@@ -186,7 +195,8 @@ impl Registers for Fake {
             assert!(self.is_on() && self.unsettled.iter().all(|left| left.get() == 0));
         }
         self.log.borrow_mut().push(name.clone());
-        self.system.insert(name, value);
+        let kept = self.mask.filter(|_| register == System::PriorityMask);
+        self.system.insert(name, kept.unwrap_or(value));
     }
     fn now(&self) -> u64 {
         self.time.set(self.time.get() + 1_000_000);
@@ -206,7 +216,7 @@ fn both_views_end_with_only_the_timer() {
         assert_eq!(init(&mut io, CPU, TIMER), Ok(()));
         let on: Vec<u32> = io.enabled.iter().filter(|e| *e.1).map(|e| *e.0).collect();
         assert_eq!(on, [TIMER]);
-        assert_eq!(io.control, ROUTING | GROUP1);
+        assert_eq!(io.control, 0x12);
         assert_eq!(io.group.len(), 96);
         assert_eq!(io.priority[&TIMER], NORMAL);
         let wanted = [
@@ -233,6 +243,10 @@ fn a_shared_interrupt_comes_to_this_cpu() {
     assert!(io.enabled[&48]);
     assert_eq!(io.route[&48], 0x12_0003_0201);
     assert_eq!(io.priority[&48], NORMAL);
+    // The first shared one, and the last that is not.
+    allow(&mut io, CPU, 32, true).unwrap();
+    allow(&mut io, CPU, 31, true).unwrap();
+    assert!(io.route.contains_key(&32) && !io.route.contains_key(&31));
     allow(&mut io, CPU, 48, false).unwrap();
     assert!(!io.enabled[&48] && io.enabled[&TIMER]);
     assert_eq!(io.unsettled[0].get(), 0, "off means off when it returns");
@@ -274,6 +288,21 @@ fn a_hypervisor_that_keeps_the_registers_is_noticed() {
 }
 
 #[test]
+fn a_priority_mask_that_hides_the_timer_is_noticed() {
+    for (mask, seen) in [(0, false), (0x80, false), (0x88, true), (0xf0, true)] {
+        let mut io = Fake::new(true);
+        io.mask = Some(mask);
+        let wanted = if seen {
+            Ok(())
+        } else {
+            Err(Problem::Masked(mask))
+        };
+        assert_eq!(init(&mut io, CPU, TIMER), wanted, "{mask:#x}");
+        assert_eq!(io.is_on(), seen);
+    }
+}
+
+#[test]
 fn a_late_answer_still_counts_if_we_were_held_up() {
     struct Late(Cell<u64>);
     impl Registers for Late {
@@ -285,7 +314,7 @@ fn a_late_answer_still_counts_if_we_were_held_up() {
         fn write_byte(&mut self, _: Frame, _: usize, _: u8) {}
         fn write_wide(&mut self, _: Frame, _: usize, _: u64) {}
         fn read_system(&self, _: System) -> u64 {
-            7
+            0xff
         }
         fn write_system(&mut self, _: System, _: u64) {}
         fn now(&self) -> u64 {

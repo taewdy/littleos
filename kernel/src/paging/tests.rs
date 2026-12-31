@@ -251,6 +251,30 @@ fn the_reserved_tables_are_enough_for_every_map() {
 }
 
 #[test]
+fn a_range_of_one_block_is_one_block() {
+    let (mut m, mut f, _, _) = setup();
+    let root = create(&mut m, &mut f).unwrap();
+    let before = f.free_count();
+    let bits = attributes(Kind::KernelMemory, Access::ReadWrite);
+    map_range(&mut m, &mut f, root, RAM..RAM + BLOCK, bits).unwrap();
+    assert_eq!(before - f.free_count(), 1, "the table of blocks alone");
+}
+
+#[test]
+#[should_panic(expected = "is_multiple_of(FRAME)")]
+fn a_page_must_be_aligned() {
+    let (mut m, mut f, _, root) = setup();
+    let _ = map(&mut m, &mut f, root, PAGE, RAM + 8, 0);
+}
+
+#[test]
+#[should_panic(expected = "is_multiple_of(BLOCK)")]
+fn a_block_must_be_aligned() {
+    let (mut m, mut f, _, root) = setup();
+    let _ = map_block(&mut m, &mut f, root, RAM + BLOCK, RAM + FRAME, 0);
+}
+
+#[test]
 fn uncached_memory_is_the_kernels_alone() {
     for access in [Access::ReadOnly, Access::ReadWrite, Access::Execute] {
         let d = attributes(Kind::KernelUncached, access);
