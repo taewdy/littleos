@@ -1,0 +1,194 @@
+# Kernel support for the Pixel 3a, without a phone (proposed)
+
+- Status: Proposed. No code yet. **Nothing here has run on a phone.**
+- Covers step 0 of the [Pixel plan](pixel.md).
+- Requirements: [REL-001, SEC-001, UI-001, TEL-001](../requirements/README.md).
+
+"Read" means read in a pinned source, listed at the end. "Assumed" means nobody has checked it. "Tried" means built here as an experiment and thrown away.
+
+## Result
+
+Two boards from one kernel:
+
+| | `virt` | `pixel3a` |
+| --- | --- | --- |
+| Files | ELF and arm64 `Image`, from the same link | arm64 `Image` |
+| Interrupts | GICv2 or GICv3, whichever the device tree names | GICv3 |
+| Text output | PL011, unchanged | The bootloader's frame buffer |
+| Devices | virtio, unchanged | None. Every device call returns `Unavailable` |
+| Evidence | QEMU | Host tests, and QEMU for the parts it shares with `virt` |
+
+The normal `virt` image still prints exactly `Hello, LittleOS kernel!`.
+
+## 1. Board split
+
+From `feature/pi4` I take the split in `dcaadde`, the frame buffer in `a2e9d74` with its later fixes, and three fixes from `cc351f1` and `efcb755`: the time limit on serial output, the guard for a fault while a fault is being reported, and the unmasking of system errors. I leave out the Pi's start-up code, mailbox, GPIO, keypad and lights.
+
+A board supplies constants (registers, timer interrupt, frame buffer) and small traits. Shared code names no address.
+
+## 2. Start
+
+### One relocatable kernel
+
+The kernel is linked as a position-independent executable. A few instructions at the start add the load offset to the addresses stored in the image. Then everything runs where it was loaded.
+
+- **Why not a fixed address?** QEMU loads the ELF at `0x40200000` and an `Image` at `0x40080000` [8]. The phone should use `0x80080000`, but Qualcomm's bootloader asks its firmware for the base [4], so it can differ. A fixed address would need three links and could fail before anything is visible.
+- **Tried:** today's kernel links this way with Rust 1.94. It needs 96 fixups, all of type `R_AARCH64_RELATIVE`. The prebuilt `core` library keeps addresses in read-only data, so the linker needs `-z notext`. That is safe because the fixups run before memory protection is turned on.
+- The build fails if any other fixup type appears.
+
+### Header
+
+| Field | Value |
+| --- | --- |
+| `text_offset` | `0x80000`. Some Pixel bootloaders refuse any other value [5] |
+| `image_size` | Everything up to the end of the stacks, including memory that is not in the file |
+| `flags` | Little endian, 4 KiB pages, placement anywhere (bit 3) |
+| Magic | `ARM\x64` at byte 56 |
+
+`tools/build.py` writes the `Image` from the ELF with the Python standard library.
+
+### What we accept
+
+| At entry | Handling |
+| --- | --- |
+| EL1 | Required. At EL2 the kernel prints one line, if it can, and stops. It uses no EL2 or EL3 register and makes no hypervisor or firmware call |
+| MMU and data cache off | Required by the protocol [6]. If the MMU is on, stop |
+| Instruction cache on or off | Both work. It is invalidated before use |
+| Stale lines in the data cache | The file part is clean, by the protocol. The rest is not. Memory that is not in the file is invalidated before the first write, and everything written with the MMU off is invalidated again before the MMU goes on |
+| `x0` | Device tree, 8-byte aligned, at most 2 MiB. If `x0` is 0, `virt` looks at the start of RAM, because the ELF start sets no `x0`. `pixel3a` stops |
+| Load address | Must be a multiple of 4 KiB, or stop |
+
+## 3. Memory
+
+The device tree is untrusted. All of it is read into a fixed-size plan before any page is allocated, and it is not read again.
+
+1. **Banks:** every `reg` entry of every `memory` node. Up to 16. Rounded inward to 4 KiB. Empty entries are skipped.
+2. **Reserved:** the header's reserve list and every `reg` under `/reserved-memory`. Up to 64. Rounded outward.
+3. **Always reserved, whatever the tree says:** the kernel, the device tree and the board's own list.
+4. **Usable** is what is left. Pages come only from there.
+
+| Kind | Allocated | Mapped |
+| --- | --- | --- |
+| Usable RAM | Yes | Yes |
+| Kernel image | No | By section, never writable and executable |
+| Device tree, `no-map` | No | **Never**, also not inside a 2 MiB block |
+| Reserved without `no-map` | No | Not mapped either. Nothing needs it, and one rule is simpler |
+| Frame buffer | No | Only the visible rows, only for a board that draws on it |
+
+The frame buffer is the one exception to "`no-map` is never mapped", because upstream marks it `no-map` and its purpose is to be drawn on. The address is a board constant, so a device tree cannot use this exception to open another region.
+
+**Stop with a message** when: a size or address overflows, a limit above is exceeded, cell sizes are not 1 or 2, `ranges` under `/reserved-memory` is not empty, a bank ends above the kernel's half of the address space, no bank holds the kernel, or the kernel or device tree overlaps a reserved region. Ignoring extra banks would be safe, but ignoring extra reservations would not, so both stop.
+
+A reservation without a fixed address (`size` only) is ignored. It asks the kernel to pick memory for a driver we do not have.
+
+### Regions on the Pixel 3a that must be known
+
+The two trees disagree, so the board lists the firmware's own regions itself:
+
+| Region | Upstream Linux [1] | Google's 4.9 kernel [2] | Board list |
+| --- | --- | --- | --- |
+| Hypervisor, boot, secure firmware | `0x85700000` to `0x85f00000`, `0x85fc0000` to `0x88f00000` | The same | Yes |
+| Secure applications | `0x9e400000` to `0x9f800000` | The same | Yes |
+| Modem | `0x8b000000`, `0x9800000` long | `0x8b000000`, `0x7e00000` long | No, from the tree |
+| Audio processor | `0x95800000` | `0x93e00000` | No, from the tree |
+| Frame buffer | `0x9c000000`, `0x2400000` long, `no-map` | The same address, not `no-map` | Yes |
+
+## 4. GICv3
+
+- **Which one:** the device tree's `compatible` chooses between two sets of constants in the board. Addresses in the tree must match them, or the kernel stops. The tree cannot send register writes anywhere else.
+- **Our redistributor** is found by comparing this CPU's affinity with `GICR_TYPER`. The search ends at the last frame or at the end of the window. Only that frame is mapped.
+- **Set-up at EL1:** turn on the system registers with `ICC_SRE_EL1` and read it back. Turn group 1 off, set affinity routing, then turn group 1 on, because changing the routing while the group is on is not allowed [3]. Put our interrupts in group 1, route shared ones to this CPU, and disable and clear everything the bootloader left enabled, pending or active.
+- **Waking the redistributor:** cleared and waited for on QEMU. On a phone with secure firmware that register reads as zero and ignores writes [3], so the same code works.
+- Every wait has a 100 ms limit. After that the kernel stops with a message.
+- Interrupt numbers 1020 to 1023 are ignored and not acknowledged.
+- **Timer:** the virtual timer is interrupt 27 on `virt` and **19 on the Pixel** (read: the third timer entry is PPI 3, in both trees).
+
+## 5. Text on the frame buffer
+
+- **Read:** `0x9c000000`, 1080 x 2220, 32-bit `a8r8g8b8`, 4320 bytes a row. If the tree has a `simple-framebuffer` node that differs, the kernel stops drawing and uses no other address.
+- **Mapping:** normal memory, not cached, not executable, kernel only. The display reads it directly, so no cache cleaning is needed.
+- **Font:** our own 8 x 16 glyphs for printable ASCII, drawn three times larger: 45 columns, 46 rows. At the bottom it starts again at the top and clears the line below. It never reads the screen back.
+- **When:** also before the MMU is on, so an early stop is visible. Drawing goes through one bounds-checked type.
+- The panel must still be on after the bootloader leaves. This is **assumed**. If it is off, we see nothing.
+- The 480 x 800 interface is not drawn here. That is step 4.
+
+## 6. Watchdog
+
+- **Read:** Google's kernel for this phone has a watchdog at `0x17980000`, with an 11 s warning time and a reset every 9.36 s [2]. Upstream has no node for the SDM670, only for the SDM845 at the same address [1]. The register layout is in the Linux driver [1].
+- **Unknown:** whether the bootloader leaves it running.
+
+Proposed:
+
+1. Read whether it is on. If it is off, leave it off.
+2. If it is on, keep it on, and reset it from the timer at the shorter of 2 s and a quarter of its own limit. A hung kernel then restarts into the phone's installed system by itself.
+3. After a fatal error, keep resetting it for 60 s so the message can be read, then let it restart the phone.
+
+It wakes the processor every 2 s, which costs battery. That is acceptable until step 8. If the watchdog is off, a hang needs a long press on the power key (assumed).
+
+## 7. Packaging for `fastboot boot`
+
+`tools/build.py --board pixel3a --device-tree FILE` writes one boot image. It never runs `fastboot`, and it has no option to write to a phone. Without `--device-tree` it writes only the `Image`.
+
+- Header version 0 with 4096-byte pages, as postmarketOS uses for this phone [7], then the kernel compressed with gzip and the device tree directly after it.
+- **Gzip is needed, not just smaller.** In Qualcomm's public source, the position of the device tree comes from the decompressor. For an uncompressed 64-bit kernel it is never set [4].
+- The device tree is given by the owner and stays outside the repository. A tree from Linux is GPL-2.0, and one from the phone must not be published.
+
+### Finding: the usual device tree may need a write to the phone
+
+In Qualcomm's public source [4], if the phone has a valid `dtbo` partition, the bootloader only accepts a device tree with a matching `qcom,msm-id`. The upstream tree for the Pixel 3a has none. The usual answer is to erase `dtbo`, which is a **write**, and steps 2 to 4 are meant to write nothing.
+
+Proposed: use the device tree from the phone's own stock boot image, which the owner extracts in step 1. The bootloader already accepts it. For this reason the kernel does not need a `simple-framebuffer` node, which that tree does not have.
+
+Google's own bootloader may differ from the public source. Step 1 should record what it accepts.
+
+## 8. Not in this step
+
+- **Wall clock:** the ABI has no way to say "no clock", so `pixel3a` returns 0, which is 1970. This must be solved before step 5 stores anything.
+- Serial, touch, keys, storage, modem, more than one CPU, and restarting through the firmware.
+
+## 9. Tests
+
+Each is written to fail first.
+
+**Host:** header fields. Banks and holes: adjoining, overlapping, unordered, at a block edge, over every limit, truncated or random trees. No page is ever given out or mapped from a hole. Affinity search, with no match and no last frame. GICv3 register order, stuck waits, false interrupts. Screen text at each edge. Watchdog off, on, with a very short or zero limit, and after a fatal error. Boot image layout. `pixel3a` constants against the facts above.
+
+**QEMU, `tests/kernel_boot.py`:**
+
+| Start | GICv2 | GICv3 |
+| --- | --- | --- |
+| ELF | Every existing test | Every existing test |
+| `Image` through `-kernel` | Greeting, self-tests | Greeting, self-tests |
+
+And, once each:
+
+- **The Pixel's memory layout.** 3 GiB of QEMU RAM covers the Pixel's addresses. The `Image` is placed at `0x80080000` with a device tree written by the test: two separate banks, the regions above, and the frame buffer at `0x9c000000`. A five-instruction loader made by the test sets `x0`. The test puts a pattern in the holes first, runs the self-tests, then checks that the holes are unchanged and the greeting is on the screen.
+- An `Image` at an unusual address, to show that relocation works.
+- Damaged device trees: the kernel stops with its message and no guest error.
+- A start at EL2: the kernel stops.
+
+The two GIC versions run side by side, so there are at most two QEMUs. The full phone run comes last, by the tester.
+
+**QEMU cannot show:** cache faults, because it does not model caches. The hypervisor above us, secure firmware's hold on the GIC, the watchdog, the bootloader, or the panel.
+
+## 10. Order of work
+
+One commit or more for each: board split, relocation and `Image`, RAM banks, GICv3, screen text, `pixel3a` with watchdog and packaging, documents.
+
+## Decisions needed
+
+1. **Device tree:** may step 1 include taking it from the phone's stock boot image? The alternative is to erase `dtbo`. Step 0 does not wait for this.
+2. **Watchdog:** keep it running if we find it running, as in section 6? The alternative is to turn it off, and a hang then stays until someone holds the power key.
+3. **A start at EL2:** is stopping enough? Moving down to EL1 is possible, but it needs EL2 registers, which this step must not rely on.
+
+## Sources
+
+Linux and Google's kernel are GPL-2.0: facts only, no copied code. SHA-256 of what I read is given where a source has no commit.
+
+1. Linux `f69035c81d74`: `sdm670.dtsi`, `sdm670-google-common.dtsi`, `sdm845.dtsi`, `drivers/watchdog/qcom-wdt.c`.
+2. Google's kernel for the Pixel 3a, `kernel/msm` at `ab4493f31457`: `arch/arm64/boot/dts/qcom/sdm670.dtsi`.
+3. Arm IHI 0069G, GICv3 and GICv4. Sections 12.9.4 (`GICD_CTLR`), 12.11 (`GICR_TYPER`, `GICR_WAKER`). SHA-256 `f5461ced0b908141c87f655e602ff6340a90f14028ea009239c388ed69b78ac6`.
+4. Qualcomm's bootloader, `abl/tianocore/edk2` at `07555f476b29`: `BootLinux.c`, `LocateDeviceTree.c`, `ShutdownServices.c`. It is a public branch for the same family of chips, not shown to be the one in this phone.
+5. [Linux patch discussion](https://lkml.iu.edu/2510.0/05893.html), 6 October 2025: "Kernel TextOffset does not match". Reported for the Pixel 3 and 3 XL. Assumed for the 3a.
+6. Linux `f69035c81d74`: `Documentation/arch/arm64/booting.rst`, `arch/arm64/include/asm/image.h`.
+7. postmarketOS `pmaports` at `67bc6ac0d3db`: `device/community/device-google-sargo/deviceinfo`. Read on 31 December 2026 from `gitlab.nura.eco`, where the project's old address now redirects.
+8. QEMU `v11.1.0`: `hw/arm/virt.c`, `hw/arm/boot.c`.

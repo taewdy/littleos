@@ -45,7 +45,7 @@ Consequences:
 
 ## Steps
 
-Each step ends with evidence from the place it names. A step does not start on the phone until its host tests pass.
+The design for step 0 is in [pixel-kernel.md](pixel-kernel.md). Each step ends with evidence from the place it names. A step does not start on the phone until its host tests pass.
 
 | | Step | Where | Done when |
 | --- | --- | --- | --- |
@@ -89,6 +89,7 @@ Addresses are from Linux at `f69035c81d74`: `sdm670.dtsi`, `sdm670-google-common
 
 ## Open questions
 
+- **Can `fastboot boot` work without a write?** Qualcomm's public bootloader source refuses the upstream device tree unless `dtbo` is erased, which is a write. The proposed way round it is the phone's own device tree. See [the finding](pixel-kernel.md#finding-the-usual-device-tree-may-need-a-write-to-the-phone).
 - Which network's SIM? The only report we have favours Optus.
 - Does Optus still accept a Pixel 3a, and with changed software? Ask before relying on it.
 - Can 000 be reached? Only an authorised test procedure can answer that.
