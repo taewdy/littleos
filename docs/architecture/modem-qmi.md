@@ -468,8 +468,8 @@ Its value is as evidence. It is the only non-Linux system we know that ran this 
 
 | | Who | Decision | Proposed |
 | --- | --- | --- | --- |
-| 1 | Owner | Which carrier, and ask it about a Pixel 3a with changed software | Optus first |
-| 2 | Owner | Test Linux with 81voltd on the phone before we build the QMI helpers | Yes |
+| 1 | Owner | Which carrier, and ask it about a Pixel 3a with changed software | **Decided 1 January 2027: Optus** |
+| 2 | Owner | Test Linux with 81voltd on the phone before we build the QMI helpers | **Decided 1 January 2027: yes.** See the [test plan](pixel-4g-test.md) |
 | 3 | Owner | Development builds block 000 and say so | Yes |
 | 4 | Owner | If the emergency mark is refused, try once as a normal call | Yes, only on a clear refusal |
 | 5 | Coordinator | A separate `modem` program, amending ADR-0005 | Yes |
