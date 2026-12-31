@@ -26,8 +26,8 @@ KERNEL = WORK / "tree/kernel"
 MODULES = ["memory", "fdt", "gicv3", "screen", "watchdog", "frames", "paging"]
 # The unchanged tests need far less of both, which is checked first.
 TEST_LIMITS = {"seconds": 30, "megabytes": 2048}
-# The compiler is not what may run away, so its limits are only a last resort.
-BUILD_LIMITS = {"seconds": 300, "megabytes": 8192}
+# With three compilers at once. If this is ever too little, use fewer.
+BUILD_LIMITS = {"seconds": 300, "megabytes": 2048}
 SWAPS = [
     (r" < ", " <= "),
     (r" <= ", " < "),
@@ -69,7 +69,7 @@ def checked(result):
     return result
 
 
-def attempt():
+def attempt(first=False):
     """Build, then run the test program itself. Returns what happened."""
     log = WORK / "log"
     command = ["cargo", "test", "--locked", "--lib", "--no-run", "--message-format=json", "-j3"]
@@ -78,6 +78,8 @@ def attempt():
         raise SystemExit(f"stopped: the build reached its limit: {built}")
     if built.code:
         return "no build", built
+    if first:
+        print(f"build from nothing: {built}", flush=True)
     programs = []
     for line in log.read_text(errors="replace").splitlines():
         if line.startswith("{"):
@@ -104,7 +106,7 @@ def main():
         with tarfile.open(fileobj=io.BytesIO(packed)) as archive:
             archive.extractall(WORK / "tree", filter="data")
         if not options.list:
-            outcome, result = attempt()
+            outcome, result = attempt(first=True)
             print(f"unchanged: {result}", flush=True)
             if outcome != "SURVIVED":
                 raise SystemExit("the unchanged tests fail")

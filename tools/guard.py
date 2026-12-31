@@ -9,8 +9,9 @@ also when the runner ends in any way: a pipe from the runner then closes. The
 runner kills the group if the watcher ends. So one of the two may even be killed or,
 in the runner's case, stopped with Ctrl-Z.
 
-Not covered: a program that leaves the process group on purpose. Memory can only be
-read on macOS. Elsewhere nothing is started.
+A program that leaves the process group, as a daemon does, ESCAPES all of this. Do
+not run one here. The memory limit is for the whole group together. Memory can only
+be read on macOS. Elsewhere nothing is started.
 """
 
 import argparse
