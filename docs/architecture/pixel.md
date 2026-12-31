@@ -1,14 +1,14 @@
 # LittleOS on a Pixel phone (proposed)
 
 - Status: Proposed. No phone has been bought, and nothing here has run on one.
-- Origin: the project owner chose real phones over the Raspberry Pi 4B on 31 December 2026, naming the Pixel 3 and a Galaxy.
+- Origin: the project owner chose real phones over the Raspberry Pi 4B on 31 December 2026, naming the Pixel 3 and a Galaxy. The same day the owner agreed to the Pixel 3a instead and to starting step 0.
 - Requirements: [TEL-001, MSG-001, UI-001, REL-001, SEC-001](../requirements/README.md). Refines step 5 of the [roadmap](../ROADMAP.md).
 
 "Read" below means read in a pinned source, listed at the end. "Assumed" means nobody has checked it.
 
 ## Which phone
 
-**Recommendation: the Pixel 3a, not the Pixel 3.** The owner has to decide this. The start-up, processor and modem steps are nearly the same for both.
+**The Pixel 3a, not the Pixel 3** (owner, 31 December 2026). The start-up, processor and modem steps are nearly the same for both.
 
 | | Pixel 3a (`sargo`, SDM670) | Pixel 3 (`blueline`, SDM845) |
 | --- | --- | --- |
@@ -89,7 +89,7 @@ Addresses are from Linux at `f69035c81d74`: `sdm670.dtsi`, `sdm670-google-common
 
 ## Open questions
 
-- Which phone, and which network's SIM? The only report we have favours Optus.
+- Which network's SIM? The only report we have favours Optus.
 - Does Optus still accept a Pixel 3a, and with changed software? Ask before relying on it.
 - Can 000 be reached? Only an authorised test procedure can answer that.
 - Which partition may hold LittleOS data, and is stock Android kept beside it?
