@@ -1,6 +1,6 @@
 # LittleOS kernel
 
-An original Rust kernel for one emulated ARM64 board, QEMU `virt-11.1` with one CPU. It runs the services of the [virtual phone](../docs/architecture/virtual-phone.md) as isolated EL0 processes. Related: [RFC-0001](../docs/rfcs/0001-ground-up-kernel.md), [ADR-0005](../docs/adr/0005-process-and-driver-model.md) and proposed SEC-001, REL-001 and BAT-001. QEMU loads the ELF directly: there is no firmware, Linux, C library or external crate.
+An original Rust kernel for ARM64 with one CPU. It runs on one emulated board, QEMU `virt-11.1`. It also builds for the Google Pixel 3a, **where it has never run** ([design](../docs/architecture/pixel-kernel.md)). It runs the services of the [virtual phone](../docs/architecture/virtual-phone.md) as isolated EL0 processes. Related: [RFC-0001](../docs/rfcs/0001-ground-up-kernel.md), [ADR-0005](../docs/adr/0005-process-and-driver-model.md) and proposed SEC-001, REL-001 and BAT-001. QEMU loads the ELF or an arm64 `Image` directly: there is no firmware, Linux, C library or external crate.
 
 Everything here was tested in emulation only. It is not evidence about any handset, its power use or its hardware protection.
 
@@ -22,7 +22,9 @@ python3 tests/kernel_boot.py
 Hello, LittleOS kernel!
 ```
 
-`tests/kernel_boot.py` builds and checks these images, then runs the [black-box tester](../e2e/README.md).
+Beside each ELF, `tools/build.py` writes the same kernel as an arm64 `Image` (`littleos-kernel.Image`).
+
+`tests/kernel_boot.py` builds these images and checks each of them with a GICv2 and with a GICv3, side by side. Then it runs the [black-box tester](../e2e/README.md). `--gic 2` or `--gic 3` checks one version only.
 
 | Image | `tools/build.py` options | Checks |
 | --- | --- | --- |
@@ -31,13 +33,26 @@ Hello, LittleOS kernel!
 | Devices | `--variant devices --features trace` | Disk contents seen from the host, modem echo and hang-ups, exact screen pixels, key and touch events, an input flood |
 | Crash test | `--variant crash` | Serial bytes `1` to `4` crash data, phone, location or ui, and `5` to `8` make them loop for ever until the kernel ends them. The build fails if the shipped image contains this |
 | Device faults | `--variant faults --features trace`, also with `fault-small-disk` | Disk and display disturbed underneath their real drivers: a reset request, no answer at all, an interrupt that never ends, a disk the kernel refuses. The rest of the phone must keep running. With `crash-test` as well, data loops while a disk request is under way. The build fails if the shipped image contains this |
-| Fault probes | `--features probe-stack` or `probe-text` | A kernel fault prints one line and stops |
+| Fault probes | `--features probe-stack`, `probe-text` or `probe-halt` | A kernel fault prints one line and stops, also if a second fault follows |
+| Pixel's memory | shipped, self-test and `--features screen` | Starts as an `Image` at the Pixel 3a's address, among its reserved regions, with text on its picture. Starts at other addresses. Damaged device trees, a start at EL2 and a kernel outside free RAM are refused with one line |
+
+### Files for a Pixel 3a
+
+```sh
+python3 tools/build.py --board pixel3a
+python3 tools/build.py --board pixel3a --device-tree FILE
+```
+
+The first makes an `Image`. The second makes `littleos-boot.img` for `fastboot boot`, which starts from RAM. The script never talks to a phone. The device tree is the owner's own file and may not be published, so the boot image may not be either. Read the [plan and its safety rules](../docs/architecture/pixel.md) before anything touches a phone. No bootloader has accepted this file yet.
 
 ## How it works
 
 - **Layout.** [entry.rs](src/entry.rs) holds the vectors and turns on the MMU. The kernel is identity mapped in the lower half of a 39-bit address space and closed to EL0. Programs live in the upper half. No page is both writable and executable. Unmapped pages lie below the kernel stack and every user stack.
-- **Memory.** RAM size comes from the device tree QEMU puts at the start of RAM, parsed as untrusted input. Pages are zeroed before a program gets them. The kernel panics if a dead process does not return exactly the frames it was given. Cached translations of a dead process are dropped before its pages are reused; host tests check the order of these steps, but QEMU does not show whether a stale translation would have been used.
+- **Start.** The kernel runs wherever it is loaded, at any multiple of 4 KiB: the start code corrects its own addresses. It must be entered at EL1 with the MMU off, as in Linux's boot protocol, with the device tree's address in `x0`. If `x0` is 0, `virt` looks at the start of RAM, where QEMU leaves the tree for an ELF.
+- **Caches at the start.** Before the MMU is on, stores go past the caches. Memory that a loader may have left in a cache is dropped from it before the first store, and once more before the MMU is turned on. QEMU does not model caches, so this is untested.
+- **Memory.** The banks of RAM and the reserved regions come from the device tree, parsed once as untrusted input ([memory.rs](src/memory.rs)). Pages come only from RAM that no reservation touches, and nothing else is mapped. Doubtful numbers stop the kernel. The device tree may lie in a reserved region itself, because it is never allocated or mapped. Pages are zeroed before a program gets them. The kernel panics if a dead process does not return exactly the frames it was given. Cached translations of a dead process are dropped before its pages are reused; host tests check the order of these steps, but QEMU does not show whether a stale translation would have been used.
 - **Control flow.** The kernel runs with interrupts masked and never blocks, so there is one kernel stack and no locking. [kernel.rs](src/kernel.rs) is a state machine that saves a trap, changes states and picks the next program. Turns are 10 ms and round robin. There is no periodic tick: when nothing can run, the CPU sleeps until the next deadline or interrupt. Nothing sleeps while an interrupt is being served, because no other one arrives until it ends.
+- **Interrupts.** The device tree names a GICv2 or a GICv3, and the board knows the addresses of both. [gicv3.rs](src/gicv3.rs) holds the order of the GICv3 set-up, from EL1 and with a limit on every wait.
 - **Programs that stop answering.** [watch.rs](src/watch.rs) decides when a program is ended because it no longer comes back to `Receive` or never answers. The rules, limits and measurements are in the [architecture](../docs/architecture/virtual-phone.md#programs-that-stop-answering). Such a program is ended only while no device works on its memory. The clock is looked at every 100 ms while a program runs on, and not at all while everything sleeps.
 - **User pointers.** The kernel never dereferences one. It walks the caller's tables and copies through its own mapping.
 - **Devices.** [devices.rs](src/devices.rs) connects the [virtio library](../crates/virtio/README.md) to the system calls. An interrupt handler only marks a broken device. The reset follows once the interrupt has ended, and does not wait for the device beyond a short, bounded check that the reset took effect. The owner's request fails with `Io`, and after a display reset the kernel shows the picture again.
@@ -62,7 +77,8 @@ All logic apart from registers and raw memory is safe code in the library half o
 
 ## Limits
 
-- The board's addresses are fixed in [virt.rs](src/board/virt.rs), and [board.rs](src/board.rs) lists what a board must supply. Only RAM size is discovered.
+- Addresses are fixed for each board, in [virt.rs](src/board/virt.rs) and [pixel3a.rs](src/board/pixel3a.rs). [board.rs](src/board.rs) lists what a board must supply. Only memory and the version of the interrupt controller are discovered.
+- The Pixel 3a build has no devices, no clock (the time is 1970) and no serial port. It draws the kernel's text on the picture the bootloader left.
 - Virtio drivers run in the kernel and the board has no IOMMU, so a malicious device could write anywhere.
 - A device that keeps finishing work without pause can still take most of the CPU. Only interrupts without finished work are limited.
 - A program that loops forever uses its share of the CPU until its limit of 2 to 5 seconds. One that keeps coming back to `Receive` without doing its work is not noticed.
@@ -74,12 +90,14 @@ All logic apart from registers and raw memory is safe code in the library half o
 
 ## Reference sources
 
-No upstream code is linked or copied. The Arm and Devicetree documents are named for the reader: the register layouts were written from prior knowledge and checked only by running on QEMU, not against a pinned issue of each document.
+No upstream code is linked or copied. The Arm and Devicetree documents are named for the reader: apart from the GICv3, the register layouts were written from prior knowledge and checked only by running on QEMU, not against a pinned issue of each document.
 
 | Source | Used for |
 | --- | --- |
 | [QEMU v11.1.4](https://github.com/qemu/qemu/tree/v11.1.4), `hw/arm/virt.c`, `hw/char/pl011.c`, `hw/core/generic-loader.c`, `hw/char/virtio-console.c`, `hw/char/virtio-serial-bus.c` | Board addresses and interrupts, serial, image loading, modem port behaviour |
 | Arm Architecture Reference Manual, DDI 0487 | Exceptions, translation tables, timer, system registers |
+| Arm GICv3 (IHI 0069G), read in the copy named in the [Pixel design](../docs/architecture/pixel-kernel.md#sources) | GICv3 registers and the order of its set-up |
+| Linux `f69035c81d74`, `Documentation/arch/arm64/booting.rst` | `Image` header and state at the start |
 | Arm GICv2 (IHI 0048B) and PL031 (DDI 0224) | Interrupt controller and clock registers |
 | Devicetree Specification v0.4 | RAM discovery |
 | [Linux v6.18 serial definitions](https://github.com/torvalds/linux/blob/v6.18/include/linux/amba/serial.h) | Cross-check of PL011 registers |

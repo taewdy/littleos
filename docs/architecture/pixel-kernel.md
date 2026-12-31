@@ -55,7 +55,7 @@ The kernel is linked as a position-independent executable. A few instructions at
 | MMU and data cache off | Required by the protocol [6]. If the MMU is on, stop |
 | Instruction cache on or off | Both work. It is invalidated before use |
 | Stale lines in the data cache | The file part is clean, by the protocol. The rest is not. Memory that is not in the file is invalidated before the first write, and everything written with the MMU off is invalidated again before the MMU goes on |
-| `x0` | Device tree, 8-byte aligned, at most 2 MiB. If `x0` is 0, `virt` looks at the start of RAM, because the ELF start sets no `x0`. `pixel3a` stops |
+| `x0` | Device tree, 8-byte aligned, at most 2 MiB. The protocol does not promise that it is in memory and not only in a cache, so it is written back before it is read. If `x0` is 0, `virt` looks at the start of RAM, because the ELF start sets no `x0`. `pixel3a` stops |
 | Load address | Must be a multiple of 4 KiB, or stop |
 
 ## 3. Memory
@@ -63,7 +63,7 @@ The kernel is linked as a position-independent executable. A few instructions at
 The device tree is untrusted. All of it is read into a fixed-size plan before any page is allocated, and it is not read again.
 
 1. **Banks:** every `reg` entry of every `memory` node. Up to 16. Rounded inward to 4 KiB. Empty entries are skipped.
-2. **Reserved:** the header's reserve list and every `reg` under `/reserved-memory`. Up to 64. Rounded outward.
+2. **Reserved:** the header's reserve list and every `reg` under `/reserved-memory`. Up to 64 with our own. Rounded outward.
 3. **Always reserved, whatever the tree says:** the kernel, the device tree and the board's own list.
 4. **Usable** is what is left. Pages come only from there.
 
@@ -110,7 +110,8 @@ The two trees disagree, so the board lists the firmware's own regions itself:
 - **Read:** `0x9c000000`, 1080 x 2220, 32-bit `a8r8g8b8`, 4320 bytes a row. If the tree has a `simple-framebuffer` node that differs, the kernel stops drawing and uses no other address.
 - **Mapping:** normal memory, not cached, not executable, kernel only. The display reads it directly, so our own writes need no cache cleaning.
 - **Lines the bootloader left:** dirty lines for this memory could be written back over our text later. The visible rows are cleaned and invalidated once, before the first drawing. The same is done for any other memory we map uncached.
-- **Font:** our own 8 x 16 glyphs for printable ASCII, drawn three times larger: 45 columns, 46 rows. At the bottom it starts again at the top and clears the line below. It never reads the screen back.
+- **Font:** our own 5 x 7 dots for printable ASCII, each dot 4 x 4 pixels: 45 columns, 61 rows. At the bottom it starts again at the top and clears the line below. It never reads the screen back.
+- **Corners:** the panel's round corners may hide a few characters of the first and last lines.
 - **When:** also before the MMU is on, so an early stop is visible. Drawing goes through one bounds-checked type.
 - The panel must still be on after the bootloader leaves. This is **assumed**. If it is off, we see nothing.
 - The 480 x 800 interface is not drawn here. That is step 4.
@@ -151,6 +152,7 @@ Google's own bootloader may differ from the public source. Step 1 should record 
 
 ## 8. Not in this step
 
+- **A picture for programs.** Only the kernel's text is drawn, so the part of the Pi work that let a program own the frame buffer was not brought over.
 - **Wall clock:** the ABI has no way to say "no clock", so `pixel3a` returns 0, which is 1970. This must be solved before step 5 stores anything.
 - Serial, touch, keys, storage, modem, more than one CPU, and restarting through the firmware.
 
@@ -169,7 +171,7 @@ Each is written to fail first.
 
 And, once each:
 
-- **The Pixel's memory layout.** 3 GiB of QEMU RAM covers the Pixel's addresses. The `Image` is placed at `0x80080000` with a device tree written by the test: two separate banks, the regions above, and the frame buffer at `0x9c000000`. A five-instruction loader made by the test sets `x0`. The test puts a pattern in the holes first, runs the self-tests, then checks that the holes are unchanged and the greeting is on the screen.
+- **The Pixel's memory layout.** 3 GiB of QEMU RAM covers the Pixel's addresses. The `Image` is placed at `0x80080000` with a device tree written by the test: two separate banks, the regions above, and the frame buffer at `0x9c000000`. A few instructions made by the test set `x0`. The test puts a pattern in the holes first, runs the self-tests, then checks that the holes are unchanged and the greeting is on the screen.
 - An `Image` at an unusual address, to show that relocation works.
 - Damaged device trees: the kernel stops with its message and no guest error.
 - A start at EL2: the kernel stops.
@@ -177,6 +179,17 @@ And, once each:
 The two GIC versions run side by side, so there are at most two QEMUs. The full phone run comes last, by the tester.
 
 **QEMU cannot show:** cache faults, because it does not model caches. The hypervisor above us, secure firmware's hold on the GIC, the watchdog, the bootloader, or the panel.
+
+### For the reviewer
+
+These parts run in QEMU, but QEMU cannot show whether they are right:
+
+1. **Stale cache lines at the start** (`entry.rs`): `DC IVAC` on memory after the file, before the first store. Then again on the image, the allocator's bitmap and the tables, before the MMU goes on. A hypervisor may turn it into clean and invalidate. That is why the first pass matters.
+2. **The device tree** (`main.rs`): `DC CIVAC` before it is read with the MMU off.
+3. **The picture** (`picture.rs`): `DC CIVAC` on the visible rows before the first drawing. After that it is only mapped uncached. It is the only memory we map uncached. On `virt`, memory shared with devices is mapped cached, and the Pixel has none yet.
+4. **GICv3 order** (`gicv3.rs`, `gic.rs`): routing changed only with the groups off, waits for `RWP`, `ISB` before `DSB` after system register writes, and what the non-secure view ignores.
+5. **Fixups with the MMU off**: 101 addresses, all outside the code. The instruction cache is invalidated when the MMU goes on.
+6. **The watchdog** (`watchdog.rs`): only `RST` is ever written. Its layout is Linux's for the same family.
 
 ## 10. Order of work
 
