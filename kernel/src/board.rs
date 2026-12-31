@@ -19,8 +19,8 @@ pub(crate) use virt::{CPU_INTERFACE, DISTRIBUTOR};
 /// Everything the kernel maps as device memory, in whole pages.
 pub(crate) use virt::REGISTERS;
 
-/// End of the RAM that starts below the kernel image. Called with the MMU off.
-pub(crate) use virt::ram_end;
+/// Where the device tree is, given what the loader passed.
+pub(crate) use virt::device_tree;
 
 /// What to do for ever after the kernel has stopped, with every interrupt
 /// source off.

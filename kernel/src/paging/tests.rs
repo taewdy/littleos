@@ -1,5 +1,7 @@
 use super::*;
 use crate::fake::{Machine, RAM, frames};
+use crate::memory::{Map, TABLES};
+use std::vec::Vec;
 
 const PAGE: u64 = USER_START + 5 * FRAME;
 
@@ -162,4 +164,100 @@ fn kernel_half_is_shared_and_survives() {
     // The 2 MiB block at the start of RAM: valid, not a table.
     assert_eq!(word(&m, table) & 3, 1);
     assert_eq!(word(&m, table) & 0xffff_ffe0_0000, RAM);
+}
+
+/// Everything mapped below a table, lowest first, with its attributes.
+fn mapped(m: &Machine, table: u64, level: u32, base: u64, out: &mut Vec<(u64, u64, u64)>) {
+    for index in 0..ENTRIES {
+        let found = load(m, table + index * 8);
+        let size = FRAME << (9 * (3 - level));
+        let at = base + index * size;
+        match (found & TABLE, level) {
+            (0, _) => {}
+            (TABLE, 1 | 2) => mapped(m, found & ADDRESS, level + 1, at, out),
+            (TABLE, 3) | (VALID, 2) => {
+                assert_eq!(found & ADDRESS, at, "identity");
+                out.push((at, at + size, found & !ADDRESS & !TABLE));
+            }
+            _ => panic!("bad descriptor {found:#x}"),
+        }
+    }
+}
+
+/// The regions of the Pixel 3a that both of its device trees agree on, and some
+/// ends that lie inside a block. Not one byte of a hole may be mapped.
+#[test]
+fn holes_are_never_mapped_not_even_inside_a_block() {
+    let mut map = Map::default();
+    map.add_bank(0x8000_0000, 0x4000_0000).unwrap();
+    map.add_bank(0x1_0000_0000, 0x7fff_f000).unwrap();
+    for (start, end) in [
+        (0x8570_0000, 0x85f0_0000),
+        (0x85fc_0000, 0x88f0_0000),
+        (0x9c00_0000, 0x9e40_0000),
+        (0x9e40_0000, 0x9f80_0000),
+        (0xa000_1000, 0xa000_2000),
+        (0xa01f_f000, 0xa040_1000),
+    ] {
+        map.reserve(start, end - start).unwrap();
+    }
+    let mut m = Machine::new(300);
+    let mut f = frames(300);
+    let root = create(&mut m, &mut f).unwrap();
+    let bits = attributes(Kind::KernelMemory, Access::ReadWrite);
+    for range in map.usable() {
+        map_range(&mut m, &mut f, root, range, bits).unwrap();
+    }
+    let mut found = Vec::new();
+    mapped(&m, root, 1, 0, &mut found);
+    assert!(found.iter().all(|&(_, _, attributes)| attributes == bits));
+    // Join neighbours, then compare with what may be used.
+    let mut joined: Vec<(u64, u64)> = Vec::new();
+    for (start, end, _) in found {
+        match joined.last_mut() {
+            Some(last) if last.1 == start => last.1 = end,
+            _ => joined.push((start, end)),
+        }
+    }
+    let wanted: Vec<_> = map.usable().map(|r| (r.start, r.end)).collect();
+    assert_eq!(joined, wanted);
+    assert!((300 - f.free_count()) as u64 * FRAME < TABLES);
+}
+
+/// The most holes there can be, each with both ends in a block of its own.
+#[test]
+fn the_reserved_tables_are_enough_for_every_map() {
+    let mut map = Map::default();
+    for bank in 0..16 {
+        // 16 GiB each, as far as addresses go, with odd ends.
+        map.add_bank((bank << 34) + FRAME, (1 << 34) - 2 * FRAME)
+            .unwrap();
+    }
+    for hole in 0..64 {
+        map.reserve((hole << 32) + 5 * BLOCK + FRAME, BLOCK)
+            .unwrap();
+    }
+    let mut m = Machine::new(600);
+    let mut f = frames(600);
+    let root = create(&mut m, &mut f).unwrap();
+    let bits = attributes(Kind::KernelMemory, Access::ReadWrite);
+    for range in map.usable() {
+        map_range(&mut m, &mut f, root, range, bits).unwrap();
+    }
+    // The image and the registers need a few more.
+    let used = 600 - f.free_count();
+    assert!(used > 400, "{used} is not the worst case");
+    assert!(used + 32 <= (TABLES / FRAME) as usize, "{used}");
+}
+
+#[test]
+fn uncached_memory_is_the_kernels_alone() {
+    for access in [Access::ReadOnly, Access::ReadWrite, Access::Execute] {
+        let d = attributes(Kind::KernelUncached, access);
+        let (ap, pxn, uxn) = bits(d);
+        assert_eq!((ap & 1, pxn, uxn), (0, true, true));
+        // Attribute 2 of MAIR_EL1 is normal memory, inner and outer uncached.
+        assert_eq!(d >> 2 & 7, 2);
+        assert_eq!(MEMORY_TYPES >> 16 & 0xff, 0x44);
+    }
 }

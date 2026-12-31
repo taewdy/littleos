@@ -15,9 +15,11 @@ use core::fmt::Write;
 use core::mem::MaybeUninit;
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, Ordering};
-use littleos_kernel::frames::{self, Frames, words};
-use littleos_kernel::kernel;
-use littleos_kernel::kernel::{Frame, Kernel, Next, PROGRAMS, Trap};
+use littleos_kernel::fdt;
+use littleos_kernel::frames::{FRAME, Frames, words};
+use littleos_kernel::kernel::{self, Frame, Kernel, Next, PROGRAMS, Trap};
+use littleos_kernel::memory::{self, Problem};
+use littleos_kernel::paging::USER_START;
 use machine::Machine;
 
 macro_rules! program {
@@ -45,26 +47,60 @@ unsafe impl Sync for Global {}
 
 static SYSTEM: Global = Global(UnsafeCell::new(MaybeUninit::uninit()));
 
-/// First Rust code, on the kernel stack with the MMU off.
-extern "C" fn kernel_main() {
+const TABLE_FRAMES: usize = (memory::TABLES / FRAME) as usize;
+
+/// The blob at this address, if it can be one.
+fn device_tree(address: Option<u64>) -> Result<&'static [u8], Problem> {
+    let address = address
+        .filter(|at| at.is_multiple_of(8) && *at < USER_START)
+        .ok_or(Problem::NotATree)?;
+    // SAFETY: The loader says a device tree is here, or the board does. Nothing
+    // writes it: it stays out of use for good. If there is no memory, the read
+    // faults, which is reported. The header is checked before more is read.
+    let header = unsafe { core::slice::from_raw_parts(address as *const u8, 8) };
+    let size = fdt::total_size(header).ok_or(Problem::NotATree)?;
+    // SAFETY: As above. The size is at most 2 MiB.
+    Ok(unsafe { core::slice::from_raw_parts(address as *const u8, size) })
+}
+
+/// The memory cannot be used safely.
+fn stop(problem: Problem) -> ! {
+    panic!("cannot start: {problem}")
+}
+
+/// First Rust code, on the kernel stack with the MMU off. `passed` is what the
+/// loader says about the device tree.
+extern "C" fn kernel_main(passed: u64) {
     console::init();
     // From here on a fault left by the loader, or by us, is reported where it
     // happens and not only when the first program runs.
     entry::allow_system_errors();
-    let ram_end = board::ram_end();
-    let start = entry::image_end();
-    let layout = frames::layout(start, ram_end).expect("not enough memory");
-    // SAFETY: This range follows the kernel image and lies inside the RAM bank.
-    // Nothing else uses it: it is reserved in the allocator below. It is
-    // page aligned, and zero is a valid value for every element, which
-    // `Frames::new` writes before reading.
-    let bitmap =
-        unsafe { core::slice::from_raw_parts_mut(start as *mut u64, words(layout.frames)) };
-    let mut frames = Frames::new(start, layout.frames, bitmap);
-    frames.reserve(start, start + layout.bitmap);
+    let blob = device_tree(board::device_tree(passed)).unwrap_or_else(|problem| stop(problem));
+    let tree = fdt::read(blob).unwrap_or_else(|problem| stop(problem));
+    let mut map = tree.memory;
+    let at = blob.as_ptr() as u64;
+    let start = map
+        .claim(entry::image(), at..at + blob.len() as u64)
+        .and_then(|()| map.start())
+        .unwrap_or_else(|problem| stop(problem));
+
+    // SAFETY: This range lies inside usable RAM, away from the kernel and the
+    // device tree, and is reserved in the allocator below. It is page aligned,
+    // and zero is a valid value for every element, which `Frames::none` writes
+    // before reading.
+    let bitmap = unsafe {
+        core::slice::from_raw_parts_mut(start.bitmap.start as *mut u64, words(start.frames))
+    };
+    let mut frames = Frames::none(start.base, start.frames, bitmap);
+    map.usable()
+        .for_each(|range| frames.add(range.start, range.end));
+    frames.reserve(start.bitmap.start, start.tables.end);
 
     let mut machine = Machine::new();
-    let root = entry::map_kernel(&mut machine, &mut frames, ram_end).expect("kernel mappings");
+    // The kernel's own tables live for ever, so they need no place in `frames`.
+    let mut used = [0; words(TABLE_FRAMES)];
+    let mut tables = Frames::new(start.tables.start, TABLE_FRAMES, &mut used);
+    let root = entry::map_kernel(&mut machine, &mut tables, &map).expect("kernel mappings");
     entry::enable_mmu(root);
     gic::init();
     let devices = board::discover(&mut machine, &mut frames);

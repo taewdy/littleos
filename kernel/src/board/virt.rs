@@ -10,9 +10,7 @@ use crate::timer;
 use core::ops::Range;
 use core::ptr::read_volatile;
 use littleos_kernel::devices::{Hub, SLOTS};
-use littleos_kernel::fdt;
-use littleos_kernel::frames::{FRAME, Frames};
-use littleos_kernel::paging::USER_START;
+use littleos_kernel::frames::Frames;
 use slots::{Shared, Slots};
 
 pub(crate) const UART: usize = 0x0900_0000;
@@ -26,7 +24,6 @@ const VIRTIO: usize = 0x0a00_0000;
 const VIRTIO_STRIDE: usize = 0x200;
 /// Interrupt of the first slot. Shared peripheral 16 is interrupt ID 48.
 const VIRTIO_INTERRUPT: u32 = 48;
-/// The first 2 MiB hold QEMU's device tree, then comes the kernel.
 const RAM: u64 = 0x4000_0000;
 
 pub(crate) const REGISTERS: [Range<u64>; 5] = [
@@ -41,15 +38,10 @@ pub(crate) fn uart_clock() -> u32 {
     24_000_000
 }
 
-/// From the device tree QEMU leaves at the start of RAM.
-pub(crate) fn ram_end() -> u64 {
-    // SAFETY: The board has at least the 2 MiB below the kernel image, or the
-    // loader could not have placed the kernel. Nothing writes there after reset.
-    let area = unsafe { core::slice::from_raw_parts(RAM as *const u8, fdt::MAX_SIZE) };
-    let bank = fdt::bank_containing(area, RAM).expect("no memory bank in the device tree");
-    // The identity map must stay below the user half.
-    let end = (bank.base + bank.size).min(USER_START);
-    end - end % FRAME
+/// The ELF start passes nothing, and QEMU leaves its device tree at the start of
+/// RAM.
+pub(crate) fn device_tree(passed: u64) -> Option<u64> {
+    Some(if passed == 0 { RAM } else { passed })
 }
 
 pub(crate) fn stopped() -> ! {

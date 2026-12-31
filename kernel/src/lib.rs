@@ -12,6 +12,7 @@ pub mod frames;
 pub mod hardware;
 pub mod input;
 pub mod kernel;
+pub mod memory;
 pub mod paging;
 pub mod uart;
 pub mod watch;

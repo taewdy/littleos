@@ -4,10 +4,12 @@
 use crate::board;
 use crate::machine::Machine;
 use core::arch::asm;
+use core::ops::Range;
 use littleos_abi::Error;
 use littleos_kernel::frames::{FRAME, Frames};
 use littleos_kernel::kernel::Trap;
-use littleos_kernel::paging::{self, Access, BLOCK, Kind, attributes};
+use littleos_kernel::memory::Map;
+use littleos_kernel::paging::{self, Access, Kind, attributes};
 
 // SAFETY: The board has the single CPU enter at _start at EL1 with interrupts
 // masked, the MMU off and zero-filled BSS. The linker reserves 16-byte aligned
@@ -21,12 +23,12 @@ core::arch::global_asm!(
     .section .text.boot, "ax"
     .global _start
 _start:
-    adrp x0, __stack_top
-    add x0, x0, :lo12:__stack_top
-    mov sp, x0
-    adrp x0, vectors
-    add x0, x0, :lo12:vectors
-    msr vbar_el1, x0
+    adrp x1, __stack_top
+    add x1, x1, :lo12:__stack_top
+    mov sp, x1
+    adrp x1, vectors
+    add x1, x1, :lo12:vectors
+    msr vbar_el1, x1
     isb
     bl {main}
     sub sp, sp, #288
@@ -146,45 +148,42 @@ unsafe extern "C" {
     static __image_end: u8;
 }
 
-pub(super) fn image_end() -> u64 {
-    &raw const __image_end as u64
+/// The kernel from its first instruction to the end of its stacks.
+pub(super) fn image() -> Range<u64> {
+    &raw const __text_start as u64..&raw const __image_end as u64
 }
 
-/// Identity mappings for the kernel image, RAM behind it and device registers.
+/// Identity mappings for the kernel image, usable RAM and device registers.
+/// Nothing else is mapped, so the holes in RAM cannot even be read ahead of time.
 pub(super) fn map_kernel(
     memory: &mut Machine,
-    frames: &mut Frames,
-    ram_end: u64,
+    tables: &mut Frames,
+    map: &Map,
 ) -> Result<u64, Error> {
-    let root = paging::create(memory, frames).ok_or(Error::NoMemory)?;
+    let root = paging::create(memory, tables).ok_or(Error::NoMemory)?;
     let text = &raw const __text_start as u64..&raw const __text_end as u64;
     let data = &raw const __data_start as u64;
     let guard = &raw const __stack_guard as u64;
-    let mut at = text.start;
-    while at < ram_end {
-        let access = if text.contains(&at) {
+    for page in image().step_by(FRAME as usize) {
+        let access = if text.contains(&page) {
             Access::Execute
-        } else if at < data {
+        } else if page < data {
             Access::ReadOnly
         } else {
             Access::ReadWrite
         };
-        let bits = attributes(Kind::KernelMemory, access);
-        if at >= image_end() && at.is_multiple_of(BLOCK) && ram_end - at >= BLOCK {
-            paging::map_block(memory, frames, root, at, at, bits)?;
-            at += BLOCK;
-            continue;
+        if page != guard {
+            let bits = attributes(Kind::KernelMemory, access);
+            paging::map(memory, tables, root, page, page, bits)?;
         }
-        if at != guard {
-            paging::map(memory, frames, root, at, at, bits)?;
-        }
-        at += FRAME;
+    }
+    let bits = attributes(Kind::KernelMemory, Access::ReadWrite);
+    for range in map.usable() {
+        paging::map_range(memory, tables, root, range, bits)?;
     }
     let bits = attributes(Kind::Device, Access::ReadWrite);
     for range in board::REGISTERS {
-        for page in range.step_by(FRAME as usize) {
-            paging::map(memory, frames, root, page, page, bits)?;
-        }
+        paging::map_range(memory, tables, root, range, bits)?;
     }
     Ok(root)
 }

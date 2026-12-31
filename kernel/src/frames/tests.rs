@@ -96,3 +96,32 @@ fn ram_that_ends_before_the_image_or_right_after_it_is_refused() {
         assert_eq!(made.bitmap, count.div_ceil(64) * 8);
     }
 }
+
+#[test]
+fn only_what_is_added_is_free() {
+    let mut rng = Random(3);
+    for _ in 0..3_000 {
+        let count = 1 + rng.below(200);
+        let mut f = Frames::none(RAM, count as usize, std::vec![0; 4].leak());
+        assert_eq!((f.free_count(), f.alloc()), (0, None));
+        let mut model = std::vec![false; count as usize];
+        for _ in 0..rng.below(5) {
+            // From before the first frame to beyond the last, also inside one.
+            let start = RAM - 8 * FRAME + rng.below(216 * 16) * 256;
+            let end = start + rng.below(100 * 16) * 256;
+            f.add(start, end);
+            for (index, free) in model.iter_mut().enumerate() {
+                let frame = RAM + index as u64 * FRAME;
+                *free |= start <= frame && frame + FRAME <= end;
+            }
+        }
+        let wanted: Vec<u64> = (0..count).filter(|&i| model[i as usize]).collect();
+        assert_eq!(f.free_count(), wanted.len());
+        let mut got: Vec<u64> = core::iter::from_fn(|| f.alloc()).collect();
+        got.sort();
+        assert_eq!(
+            got,
+            wanted.iter().map(|i| RAM + i * FRAME).collect::<Vec<_>>()
+        );
+    }
+}
