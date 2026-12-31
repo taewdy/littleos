@@ -21,6 +21,8 @@ fault-small-disk = ["fault-devices"]
 # Deliberate kernel faults after boot, for tests/kernel_boot.py only.
 probe-stack = []
 probe-text = []
+# As probe-stack, then a second fault while the kernel stops.
+probe-halt = ["probe-stack"]
 
 [dependencies]
 littleos-abi = { path = "../crates/abi" }

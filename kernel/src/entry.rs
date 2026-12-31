@@ -1,17 +1,17 @@
 //! Entry points, exception vectors and address translation setup.
 //! System register fields are from Arm ARM DDI 0487, section D24.2.
 
-use crate::machine::Virt;
-use crate::virt;
+use crate::board;
+use crate::machine::Machine;
 use core::arch::asm;
 use littleos_abi::Error;
 use littleos_kernel::frames::{FRAME, Frames};
 use littleos_kernel::kernel::Trap;
 use littleos_kernel::paging::{self, Access, BLOCK, Kind, attributes};
 
-// SAFETY: The single CPU enters at _start at EL1 with interrupts masked and the
-// MMU off. The ELF loader provides zero-filled BSS and the linker reserves
-// 16-byte aligned stacks. The vector table has 16 entries of 128 bytes and is
+// SAFETY: The board has the single CPU enter at _start at EL1 with interrupts
+// masked, the MMU off and zero-filled BSS. The linker reserves 16-byte aligned
+// stacks. The vector table has 16 entries of 128 bytes and is
 // 2 KiB aligned. Traps from EL0 always find SP_EL1 at __stack_top, because
 // kernel code returns to EL0 only through `restore`. The frame layout matches
 // `kernel::Frame`. Fatal vectors discard the interrupted context, switch to
@@ -152,7 +152,7 @@ pub(super) fn image_end() -> u64 {
 
 /// Identity mappings for the kernel image, RAM behind it and device registers.
 pub(super) fn map_kernel(
-    memory: &mut Virt,
+    memory: &mut Machine,
     frames: &mut Frames,
     ram_end: u64,
 ) -> Result<u64, Error> {
@@ -181,12 +181,19 @@ pub(super) fn map_kernel(
         at += FRAME;
     }
     let bits = attributes(Kind::Device, Access::ReadWrite);
-    for range in virt::REGISTERS {
+    for range in board::REGISTERS {
         for page in range.step_by(FRAME as usize) {
             paging::map(memory, frames, root, page, page, bits)?;
         }
     }
     Ok(root)
+}
+
+/// Take system errors, which are masked from the start, in kernel code too.
+/// Every entry from EL0 masks them again until the return.
+pub(super) fn allow_system_errors() {
+    // SAFETY: The vectors, their stack and the console are ready for one.
+    unsafe { asm!("dsb sy", "msr daifclr, #4", "isb", options(nostack)) };
 }
 
 /// Turn on translation, caches and the restrictions on EL0.
@@ -280,4 +287,11 @@ pub(super) fn probe() {
 pub(super) fn probe() {
     // SAFETY: Not safe at all. The write must fault, which is the test.
     unsafe { core::ptr::write_volatile((&raw const __text_start).cast_mut(), 0) };
+}
+
+/// Fault once more while stopping. Nothing is mapped at address 0.
+#[cfg(feature = "probe-halt")]
+pub(super) fn fault() {
+    // SAFETY: Not safe at all. The read must fault, which is the test.
+    unsafe { asm!("ldr xzr, [{}]", in(reg) 0_u64) };
 }

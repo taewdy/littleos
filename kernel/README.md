@@ -62,7 +62,7 @@ All logic apart from registers and raw memory is safe code in the library half o
 
 ## Limits
 
-- The board's addresses are fixed in [virt.rs](src/virt.rs). Only RAM size is discovered.
+- The board's addresses are fixed in [virt.rs](src/board/virt.rs), and [board.rs](src/board.rs) lists what a board must supply. Only RAM size is discovered.
 - Virtio drivers run in the kernel and the board has no IOMMU, so a malicious device could write anywhere.
 - A device that keeps finishing work without pause can still take most of the CPU. Only interrupts without finished work are limited.
 - A program that loops forever uses its share of the CPU until its limit of 2 to 5 seconds. One that keeps coming back to `Receive` without doing its work is not noticed.

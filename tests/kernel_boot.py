@@ -634,10 +634,14 @@ def check_small_disk(image):
 
 
 def check_probe(feature, image, pattern):
-    serial, _, _ = run(image, feature, lambda s: s.count(b"\n") >= 2, 15)
+    serial, trace, busy = run(image, feature, lambda s: s.count(b"\n") >= 2, 15)
     lines = serial.decode().splitlines()
     assert len(lines) == 2 and lines[0] + "\n" == GREETING.decode(), lines
     assert re.fullmatch(pattern, lines[1]), lines[1]
+    # The kernel sleeps for good, also after a second fault while it stops.
+    assert busy < IDLE_LIMIT, busy
+    if feature == "probe-halt":
+        assert trace.count("[Data Abort]") == 2, trace[-900:]
     print(f"PASS {feature}: {lines[1]}")
 
 
@@ -656,6 +660,7 @@ def main():
     fault = r"Kernel fault: synchronous from EL1 esr={} elr=0x\w+ far=0x\w+"
     check_probe("probe-stack", build(features=["probe-stack"]), fault.format("0x960000\\w\\w"))
     check_probe("probe-text", build(features=["probe-text"]), fault.format("0x9600004f"))
+    check_probe("probe-halt", build(features=["probe-halt"]), fault.format("0x960000\\w\\w"))
     return subprocess.call([sys.executable, ROOT / "e2e/run.py", "--image", image])
 
 

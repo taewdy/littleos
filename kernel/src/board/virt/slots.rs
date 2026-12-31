@@ -1,6 +1,7 @@
 //! Hardware access for the virtio library: registers, shared memory, barriers.
 
-use crate::virt;
+use super::{VIRTIO, VIRTIO_INTERRUPT, VIRTIO_STRIDE};
+use crate::{gic, timer};
 use core::arch::asm;
 use core::ptr::{read_volatile, write_volatile};
 use littleos_kernel::devices::{Board, SLOTS};
@@ -9,22 +10,22 @@ use littleos_kernel::hardware::Physical;
 use littleos_virtio::{Barrier, Dma, Mmio, OutOfBounds};
 
 /// The registers of one virtio-mmio slot.
-pub(super) struct Slot(usize);
+pub(crate) struct Slot(usize);
 
 impl Slot {
     /// Each slot must have at most one owner that writes to it.
     pub(super) fn new(index: usize) -> Self {
         assert!(index < SLOTS);
-        Slot(virt::VIRTIO + index * virt::VIRTIO_STRIDE)
+        Slot(VIRTIO + index * VIRTIO_STRIDE)
     }
     fn at<T>(&self, offset: usize) -> *mut T {
-        assert!(offset + size_of::<T>() <= virt::VIRTIO_STRIDE);
+        assert!(offset + size_of::<T>() <= VIRTIO_STRIDE);
         assert!(offset.is_multiple_of(size_of::<T>()));
         (self.0 + offset) as *mut T
     }
     #[cfg(feature = "fault-devices")]
     fn index(&self) -> usize {
-        (self.0 - virt::VIRTIO) / virt::VIRTIO_STRIDE
+        (self.0 - VIRTIO) / VIRTIO_STRIDE
     }
     #[cfg(feature = "fault-devices")]
     fn device_type(&self) -> u32 {
@@ -40,12 +41,12 @@ impl Mmio for Slot {
         // SAFETY: See above.
         let value = u32::from_le(unsafe { read_volatile(self.at(offset)) });
         #[cfg(feature = "fault-devices")]
-        let value = crate::faults::read(self.device_type(), offset, value);
+        let value = super::faults::read(self.device_type(), offset, value);
         value
     }
     fn write32(&mut self, offset: usize, value: u32) {
         #[cfg(feature = "fault-devices")]
-        if !crate::faults::write(self.index(), self.device_type(), offset, value) {
+        if !super::faults::write(self.index(), self.device_type(), offset, value) {
             return;
         }
         // SAFETY: See above.
@@ -66,7 +67,7 @@ impl Mmio for Slot {
 }
 
 /// Memory a device may read and write at any time. Never freed.
-pub(super) struct Shared {
+pub(crate) struct Shared {
     address: u64,
     size: usize,
 }
@@ -167,7 +168,7 @@ impl Dma for Shared {
     }
 }
 
-pub(super) struct Fence;
+pub(crate) struct Fence;
 
 // SAFETY for each: barriers only order accesses.
 impl Barrier for Fence {
@@ -186,7 +187,7 @@ impl Barrier for Fence {
 }
 
 /// The phone's device slots, for the driver logic.
-pub(super) struct Slots;
+pub(crate) struct Slots;
 
 impl Board for Slots {
     type Registers = Slot;
@@ -199,9 +200,9 @@ impl Board for Slots {
         Fence
     }
     fn allow(&mut self, slot: usize, allow: bool) {
-        virt::allow_interrupt(virt::VIRTIO_INTERRUPT + slot as u32, allow);
+        gic::allow(VIRTIO_INTERRUPT + slot as u32, allow);
     }
     fn now(&self) -> u64 {
-        virt::now()
+        timer::now()
     }
 }
