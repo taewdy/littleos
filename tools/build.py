@@ -6,6 +6,7 @@ Usage: python3 tools/build.py [--variant NAME] [--features a,b]
 The normal image goes to kernel/target/aarch64-unknown-none-softfloat/release.
 Other variants share a second build directory, so they never replace it.
 The crash variant is copied to littleos-kernel-crash beside it.
+Beside each ELF goes the same kernel as an arm64 `Image`, named `*.Image`.
 Give each concurrent build its own --target-dir. The last line printed is the
 image path.
 """
@@ -13,6 +14,7 @@ image path.
 import argparse
 import os
 import shutil
+import struct
 import subprocess
 from pathlib import Path
 
@@ -64,6 +66,53 @@ def cargo(directory, target_dir, *arguments, **environment):
     return target_dir / TARGET / "release"
 
 
+def beside(image):
+    """Where the arm64 `Image` of this ELF is."""
+    return image.with_name(image.name + ".Image")
+
+
+def arm64_image(elf):
+    """The same kernel as a raw file with the header of an arm64 `Image`, for
+    loaders that follow Linux's boot protocol. Memory after the file is cleared
+    by the kernel itself."""
+    kind, machine = struct.unpack_from("<HH", elf, 16)
+    if (elf[:6], kind, machine) != (b"\x7fELF\x02\x01", 3, 183):
+        raise SystemExit("the kernel is not a position-independent arm64 ELF")
+    segments, sections = struct.unpack_from("<QQ", elf, 32)
+    size, count, section_size, section_count = struct.unpack_from("<4H", elf, 54)
+    loaded = []
+    for index in range(count):
+        kind, flags, offset, address, physical, length, memory = struct.unpack_from(
+            "<IIQQQQQ", elf, segments + index * size
+        )
+        if kind == 1:
+            if address != physical:
+                raise SystemExit("a segment is not where it is linked")
+            loaded.append((address, offset, length, address + memory, flags & 1))
+    base = min(address for address, *_ in loaded)
+    raw = bytearray(max(address + length for address, _, length, *_ in loaded) - base)
+    for address, offset, length, *_ in loaded:
+        raw[address - base : address - base + length] = elf[offset : offset + length]
+    # The start code can only correct plain addresses. In code there are none.
+    code = [range(address, address + length) for address, _, length, _, run in loaded if run]
+    for index in range(section_count):
+        _, kind, _, _, offset, length = struct.unpack_from(
+            "<IIQQQQ", elf, sections + index * section_size
+        )
+        if kind != 4:
+            continue
+        for entry in range(offset, offset + length, 24):
+            place, relocation, _ = struct.unpack_from("<QQq", elf, entry)
+            inside = base <= place <= base + len(raw) - 8
+            if relocation != 1027 or not inside or any(place in part for part in code):
+                raise SystemExit(f"cannot relocate type {relocation} at {place:#x}")
+    header = (*struct.unpack_from("<QQQ", raw, 8), raw[56:60])
+    end = max(end for *_, end, _ in loaded)
+    if header != (0x80000, end - base, 0xA, b"ARMd"):
+        raise SystemExit("wrong Image header")
+    return bytes(raw)
+
+
 def build(variant="phone", features=(), target_dir=None, output=None):
     """Return the path of the finished image."""
     binaries = VARIANTS[variant]
@@ -93,6 +142,7 @@ def build(variant="phone", features=(), target_dir=None, output=None):
     )
     image = release / "littleos-kernel"
     contents = image.read_bytes()
+    raw = arm64_image(contents)
     for feature, marker in MARKERS.items():
         if (marker in contents) != (feature in features):
             raise SystemExit(f"{image}: wrong {feature} setting in the image")
@@ -108,6 +158,7 @@ def build(variant="phone", features=(), target_dir=None, output=None):
         shutil.copyfile(image, partial)
         partial.replace(output)
         image = output
+    beside(image).write_bytes(raw)
     return image
 
 

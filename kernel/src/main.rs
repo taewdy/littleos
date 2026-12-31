@@ -69,12 +69,13 @@ fn stop(problem: Problem) -> ! {
 }
 
 /// First Rust code, on the kernel stack with the MMU off. `passed` is what the
-/// loader says about the device tree.
-extern "C" fn kernel_main(passed: u64) {
+/// loader says about the device tree, `level` the exception level it left us at.
+extern "C" fn kernel_main(passed: u64, level: u64) {
     console::init();
     // From here on a fault left by the loader, or by us, is reported where it
     // happens and not only when the first program runs.
     entry::allow_system_errors();
+    assert!(level == 1, "started at EL{level}, not EL1");
     let blob = device_tree(board::device_tree(passed)).unwrap_or_else(|problem| stop(problem));
     let tree = fdt::read(blob).unwrap_or_else(|problem| stop(problem));
     let mut map = tree.memory;
@@ -83,6 +84,8 @@ extern "C" fn kernel_main(passed: u64) {
         .claim(entry::image(), at..at + blob.len() as u64)
         .and_then(|()| map.start())
         .unwrap_or_else(|problem| stop(problem));
+    let early = start.bitmap.start..start.tables.end;
+    entry::discard(early.clone());
 
     // SAFETY: This range lies inside usable RAM, away from the kernel and the
     // device tree, and is reserved in the allocator below. It is page aligned,
@@ -94,13 +97,15 @@ extern "C" fn kernel_main(passed: u64) {
     let mut frames = Frames::none(start.base, start.frames, bitmap);
     map.usable()
         .for_each(|range| frames.add(range.start, range.end));
-    frames.reserve(start.bitmap.start, start.tables.end);
+    frames.reserve(early.start, early.end);
 
     let mut machine = Machine::new();
     // The kernel's own tables live for ever, so they need no place in `frames`.
     let mut used = [0; words(TABLE_FRAMES)];
     let mut tables = Frames::new(start.tables.start, TABLE_FRAMES, &mut used);
     let root = entry::map_kernel(&mut machine, &mut tables, &map).expect("kernel mappings");
+    entry::discard(early);
+    entry::discard(entry::image());
     entry::enable_mmu(root);
     gic::init();
     let devices = board::discover(&mut machine, &mut frames);

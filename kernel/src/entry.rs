@@ -11,11 +11,20 @@ use littleos_kernel::kernel::Trap;
 use littleos_kernel::memory::Map;
 use littleos_kernel::paging::{self, Access, Kind, attributes};
 
-// SAFETY: The board has the single CPU enter at _start at EL1 with interrupts
-// masked, the MMU off and zero-filled BSS. The linker reserves 16-byte aligned
-// stacks. The vector table has 16 entries of 128 bytes and is
-// 2 KiB aligned. Traps from EL0 always find SP_EL1 at __stack_top, because
-// kernel code returns to EL0 only through `restore`. The frame layout matches
+/// Where `kernel.ld` links the kernel.
+const LINKED_AT: u64 = 0x4020_0000;
+const _: () = assert!(LINKED_AT & 0xffff == 0 && LINKED_AT >> 32 == 0);
+
+// SAFETY: The single CPU enters at _start, and this stops at once if the MMU is
+// on or the file is not at a multiple of 4 KiB. `adr` and `adrp` find every
+// address relative to the code. Memory after the file is ours up to
+// __image_end, which is in the header. It may be behind stale cache lines, so
+// they are dropped before the first store. BSS is then cleared, and each entry
+// of the relocation table, all of type R_AARCH64_RELATIVE (tools/build.py
+// checks), is applied before any Rust code runs. The linker reserves 16-byte
+// aligned stacks. The vector table has 16 entries of 128 bytes and is 2 KiB
+// aligned. Traps from EL0 always find SP_EL1 at __stack_top, because kernel code
+// returns to EL0 only through `restore`. The frame layout matches
 // `kernel::Frame`. Fatal vectors discard the interrupted context, switch to
 // their own stack and never return.
 core::arch::global_asm!(
@@ -23,6 +32,60 @@ core::arch::global_asm!(
     .section .text.boot, "ax"
     .global _start
 _start:
+    msr daifset, #15
+    // Kept from here on: the device tree and the exception level.
+    mov x19, x0
+    mrs x20, currentel
+    ubfx x20, x20, #2, #2
+    adr x1, _start
+    sub x1, x1, #2048
+    tst x1, #4095
+    b.ne dead
+    cmp x20, #1
+    b.ne 1f
+    mrs x1, sctlr_el1
+    tbnz x1, #0, dead
+1:
+    mrs x3, ctr_el0
+    ubfx x3, x3, #16, #4
+    mov x4, #4
+    lsl x4, x4, x3
+    adrp x1, __file_end
+    adrp x2, __image_end
+2:
+    dc ivac, x1
+    add x1, x1, x4
+    cmp x1, x2
+    b.lo 2b
+    dsb sy
+
+    adrp x1, __file_end
+    adrp x2, __bss_end
+    add x2, x2, :lo12:__bss_end
+    b 4f
+3:
+    stp xzr, xzr, [x1], #16
+4:
+    cmp x1, x2
+    b.lo 3b
+
+    adrp x1, __rela_start
+    add x1, x1, :lo12:__rela_start
+    adrp x2, __rela_end
+    add x2, x2, :lo12:__rela_end
+    adrp x3, __text_start
+    movz x4, #{linked_high}, lsl #16
+    sub x3, x3, x4
+    b 6f
+5:
+    ldp x5, x6, [x1], #16
+    ldr x7, [x1], #8
+    add x7, x7, x3
+    str x7, [x5, x3]
+6:
+    cmp x1, x2
+    b.lo 5b
+
     adrp x1, __stack_top
     add x1, x1, :lo12:__stack_top
     mov sp, x1
@@ -30,6 +93,8 @@ _start:
     add x1, x1, :lo12:vectors
     msr vbar_el1, x1
     isb
+    mov x0, x19
+    mov x1, x20
     bl {main}
     sub sp, sp, #288
     mov x0, sp
@@ -97,6 +162,11 @@ die:
     mrs x3, far_el1
     b {fatal}
 
+    // Nothing here can be trusted to run, not even to say so.
+dead:
+    wfi
+    b dead
+
     .macro fatal_vector number
     .balign 128
     mov x0, #\number
@@ -134,6 +204,7 @@ vectors:
     .balign 16
     .space 65536
     "#,
+    linked_high = const LINKED_AT >> 16,
     main = sym crate::kernel_main,
     first = sym crate::first,
     trap = sym crate::user_trap,
@@ -195,7 +266,26 @@ pub(super) fn allow_system_errors() {
     unsafe { asm!("dsb sy", "msr daifclr, #4", "isb", options(nostack)) };
 }
 
-/// Turn on translation, caches and the restrictions on EL0.
+/// Forget what the caches hold of this range. Only while the MMU is off: then
+/// everything this kernel stored went to memory, past the caches. A copy in a
+/// cache is from the loader, and could hide or even overwrite it.
+pub(super) fn discard(range: Range<u64>) {
+    let sizes: u64;
+    // SAFETY: Reads a constant register.
+    unsafe { asm!("mrs {}, ctr_el0", out(reg) sizes, options(nomem, nostack)) };
+    let line = 4_u64 << (sizes >> 16 & 0xf);
+    // SAFETY: The callers pass whole frames that only this kernel uses.
+    unsafe {
+        asm!("dsb sy", options(nostack));
+        for at in range.step_by(line as usize) {
+            asm!("dc ivac, {}", in(reg) at, options(nostack));
+        }
+        asm!("dsb sy", options(nostack));
+    }
+}
+
+/// Turn on translation, caches and the restrictions on EL0. Everything stored so
+/// far must have been given to [`discard`].
 pub(super) fn enable_mmu(root: u64) {
     // 39-bit lower range with 4 KiB pages, write-back inner shareable walks.
     // The upper range is disabled.

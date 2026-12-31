@@ -10,12 +10,18 @@
 5. The fault image disturbs the disk and display underneath their drivers. The
    rest of the phone must keep running, and the devices must come back.
 6. Images with a deliberate kernel fault must print one diagnostic and stop.
+7. The kernel also starts as an arm64 `Image`, at several addresses, with the
+   Pixel 3a's memory layout, and refuses starts it cannot trust.
+
+All of it runs on GICv2 and on GICv3, side by side, so two QEMUs at a time.
 """
 
+import argparse
 import json
 import random
 import re
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -25,31 +31,42 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
-from build import build  # noqa: E402
+from build import beside, build  # noqa: E402
+from device_tree import phone  # noqa: E402
 
 # CPU seconds an idle guest may use in two. Measured at 0.00 to 0.01, even on a
 # heavily loaded machine, in steps of 0.01.
 IDLE_LIMIT = 0.05
 GREETING = b"Hello, LittleOS kernel!\n"
 RESULTS = ROOT / "target/kernel/qemu"
+# Set by the command line.
+GIC = 2
 
 
 class Machine:
     """One QEMU process, killed on exit."""
 
-    def __init__(self, image, name, memory=128, cpu="cortex-a57", devices=()):
+    def __init__(
+        self, image, name, memory=128, cpu="cortex-a57", devices=(), start="elf", options=""
+    ):
+        """`start` is "elf", "image" as QEMU starts Linux, or "none" if `devices`
+        load everything themselves."""
         self.name = name
-        self.logs = RESULTS / name
+        self.logs = RESULTS / f"gicv{GIC}" / name
         self.logs.mkdir(parents=True, exist_ok=True)
         (self.logs / "exceptions.log").write_bytes(b"")
         command = (
-            f"qemu-system-aarch64 -machine virt-11.1 -accel tcg -smp 1 -cpu {cpu} "
+            f"qemu-system-aarch64 -machine virt-11.1,gic-version={GIC}{options} -accel tcg -smp 1 -cpu {cpu} "
             f"-m {memory}M -nodefaults -display none -monitor none -serial stdio "
             "-nic none -no-reboot -global virtio-mmio.force-legacy=false "
-            "-d int,guest_errors -D exceptions.log -device"
+            "-d int,guest_errors -D exceptions.log"
         ).split()
         escaped = str(image).replace(",", ",,")
-        command += [f"loader,file={escaped},cpu-num=0", *devices]
+        if start == "elf":
+            command += ["-device", f"loader,file={escaped},cpu-num=0"]
+        elif start == "image":
+            command += ["-kernel", str(beside(image))]
+        command += devices
         with (
             (self.logs / "serial.log").open("wb") as out,
             (self.logs / "qemu.log").open("wb") as errors,
@@ -98,9 +115,9 @@ class Machine:
         return cpu_seconds(self.vm.pid) - before
 
 
-def run(image, name, until, seconds, memory=128, cpu="cortex-a57"):
+def run(image, name, until, seconds, memory=128, cpu="cortex-a57", **more):
     """Boot until `until(serial)` holds. Return serial, the trace and CPU seconds."""
-    with Machine(image, name, memory, cpu) as machine:
+    with Machine(image, name, memory, cpu, **more) as machine:
         machine.wait(until, seconds)
         busy = machine.idle()
     return machine.serial(), machine.trace(), busy
@@ -123,10 +140,10 @@ def guest_errors(trace):
     return [line for line in trace.splitlines() if not report.match(line)]
 
 
-def check_normal(image):
+def check_normal(image, start="elf"):
     for memory in (128, 256, 1024):
         serial, trace, busy = run(
-            image, f"normal-{memory}", lambda s: s == GREETING, 15, memory
+            image, f"normal-{start}-{memory}", lambda s: s == GREETING, 15, memory, start=start
         )
         assert serial == GREETING, serial
         taken = set(re.findall(r"Taking exception \d+ \[([^\]]+)\]", trace))
@@ -134,7 +151,7 @@ def check_normal(image):
         assert not guest_errors(trace), guest_errors(trace)[:5]
         # Every service is asleep, so the emulated CPU must be too.
         assert busy < IDLE_LIMIT, f"idle guest used {busy:.2f} s of CPU in 2 s"
-        print(f"PASS normal image, {memory} MiB, idle CPU {busy / 2:.1%}")
+        print(f"PASS normal image as {start}, {memory} MiB, idle CPU {busy / 2:.1%}")
 
 
 def expected_tests():
@@ -146,10 +163,10 @@ def expected_tests():
             "runaway-1-ended", "runaway-2-ended", "init-restarted"]  # fmt: skip
 
 
-def check_selftest(image):
+def check_selftest(image, start="elf"):
     for cpu in ("cortex-a53", "cortex-a57"):
         serial, trace, _ = run(
-            image, f"selftest-{cpu}", lambda s: b"tests done" in s, 120, cpu=cpu
+            image, f"selftest-{start}-{cpu}", lambda s: b"tests done" in s, 120, cpu=cpu, start=start
         )
         lines = serial.decode(errors="replace").splitlines()
         results = [line for line in lines if line.startswith("test ")]
@@ -157,7 +174,128 @@ def check_selftest(image):
         details = "\n".join(line for line in lines if not line.startswith("user"))
         assert results == wanted, details
         assert not guest_errors(trace), guest_errors(trace)[:5]
-        print(f"PASS self-test image, {cpu}, {len(results)} tests")
+        print(f"PASS self-test image as {start}, {cpu}, {len(results)} tests")
+
+
+# The Pixel 3a's memory: the holes both of its device trees agree on, see
+# docs/architecture/pixel-kernel.md. The sizes of the banks are made up.
+BANKS = [(0x80000000, 0x30000000), (0xB8000000, 0x8000000)]
+HOLES = [
+    (0x85700000, 0x600000),
+    (0x85E00000, 0x100000),
+    (0x85FC0000, 0x2F40000),
+    (0x8B000000, 0x9800000),
+    (0x9E400000, 0x1400000),
+]
+PICTURE = (0x9C000000, 0x2400000)
+TREE_AT = 0x8A000000
+
+
+def controller():
+    if GIC == 2:
+        return "arm,cortex-a15-gic", 0x8000000, 0x10000, 0x8010000, 0x10000
+    return "arm,gic-v3", 0x8000000, 0x10000, 0x80A0000, 0xF60000
+
+
+def place(scratch, name, contents, address, more=""):
+    """Options that put these bytes into memory before the start."""
+    path = scratch / name
+    path.write_bytes(contents)
+    escaped = str(path).replace(",", ",,")
+    return ["-device", f"loader,file={escaped},addr={address:#x},force-raw=on{more}"]
+
+
+def loaded(scratch, image, address, tree, tree_at=TREE_AT):
+    """Start the `Image` at this address as a bootloader does: `x0` points to the
+    device tree and the other registers are zero."""
+    # ldr x0, tree; ldr x1, entry; br x1; nop; tree: .quad; entry: .quad
+    jump = struct.pack("<4I2Q", 0x58000080, 0x580000A1, 0xD61F0020, 0xD503201F, tree_at, address)
+    return [
+        *place(scratch, "kernel", beside(image).read_bytes(), address),
+        *place(scratch, "tree", tree, tree_at),
+        *place(scratch, "jump", jump, 0x7F000000, ",cpu-num=0"),
+    ]
+
+
+def check_layout(image):
+    """The self-tests with the Pixel's memory layout at its real addresses. The
+    edges of the holes must stay as they were. That no page of a hole is ever
+    allocated or mapped is shown by the host tests."""
+    pattern = random.Random(3).randbytes(4096)
+    holes = [*HOLES, PICTURE]
+    # The tree itself is on both lists, as a bootloader may do.
+    tree = phone(controller(), BANKS, [*holes, (TREE_AT, 0x1000)], reserve=[(TREE_AT, 0x1000)])
+    with tempfile.TemporaryDirectory(prefix="los") as scratch:
+        scratch = Path(scratch)
+        devices = loaded(scratch, image, 0x80080000, tree)
+        # Between the banks is a hole that only the banks tell of.
+        edges = [at for base, size in holes for at in (base, base + size - 4096)]
+        edges += [0xB0000000, 0xB7FFF000, 0x7FFFF000]
+        for index, at in enumerate(edges):
+            devices += place(scratch, f"hole{index}", pattern, at)
+        devices += ["-qmp", f"unix:{scratch}/qmp,server=on,wait=off"]
+        with Machine(image, "layout", 3072, devices=devices, start="none") as machine:
+            machine.wait(lambda s: b"tests done" in s, 180)
+            control = Control(scratch / "qmp")
+            for at in edges:
+                kept = scratch / "kept"
+                control.send("pmemsave", val=at, size=4096, filename=str(kept))
+                assert kept.read_bytes() == pattern, f"changed at {at:#x}"
+        lines = machine.serial().decode(errors="replace").splitlines()
+        results = [line for line in lines if line.startswith("test ")]
+        assert results == [f"test {name} ok" for name in expected_tests()], lines
+        assert not guest_errors(machine.trace()), guest_errors(machine.trace())[:5]
+    print(f"PASS the Pixel's memory layout: {len(results)} tests, {len(edges)} edges untouched")
+
+
+def check_starts(image):
+    """Starts that are unusual, and starts that must be refused with one line."""
+
+    def boot(name, tree, wanted, address=0x80080000, tree_at=TREE_AT, options="", start="none"):
+        with tempfile.TemporaryDirectory(prefix="los") as scratch:
+            devices = [] if start != "none" else loaded(Path(scratch), image, address, tree, tree_at)
+            serial, trace, busy = run(
+                image, name, lambda s: s.endswith(b"\n"), 15, 3072,
+                devices=devices, start=start, options=options,
+            )  # fmt: skip
+        assert re.fullmatch(wanted, serial.decode()), (name, serial)
+        assert busy < IDLE_LIMIT and not guest_errors(trace), (name, busy, guest_errors(trace)[:5])
+
+    def tree(banks=BANKS, holes=HOLES, **more):
+        return phone(controller(), banks, holes, **more)
+
+    healthy = GREETING.decode()
+    boot("start-odd-address", tree(), healthy, address=0xA0123000)
+    boot("start-second-bank", tree(), healthy, address=0xB8000000)
+    # Reached only through its tables: far more holes than blocks to go round.
+    many = [(0x8C000000 + 0x301000 * n, 0x1000) for n in range(58)]
+    boot("start-many-holes", tree(holes=many), healthy)
+    print("PASS starts at 3 addresses, with 58 holes")
+
+    good = tree()
+    refused = {
+        "no-tree": (b"\0" * 64, "no device tree"),
+        "cut-tree": (good[:4] + struct.pack(">I", len(good) // 2) + good[8:], "damaged device tree"),
+        "too-many-holes": (
+            tree(holes=[(0x8C000000 + 0x2000 * n, 0x1000) for n in range(70)]),
+            "too many reserved regions",
+        ),
+        "too-many-banks": (tree([(0x80000000 + n * 0x2000000, 0x1000000) for n in range(17)]),
+                           "too many RAM banks"),
+        "endless-hole": (tree(holes=[(0x90000000, 2**64 - 1)]), "region at 0x90000000 is too large"),
+        "endless-bank": (tree([(0x80000000, 2**64 - 1)]), "region at 0x80000000 is too large"),
+        "high-bank": (tree([(0x80000000, 1 << 39)]), "RAM bank at 0x80000000 ends too high"),
+        "kernel-in-hole": (tree(holes=[(0x80100000, 0x1000)]), "the kernel is not in free RAM"),
+        "kernel-outside": (tree([(0xA0000000, 0x10000000)]), "the kernel is not in free RAM"),
+        "little-memory": (tree([(0x80000000, 0x700000)]), "not enough memory"),
+    }  # fmt: skip
+    for name, (blob, reason) in refused.items():
+        boot(name, blob, rf"Kernel panic: cannot start: {re.escape(reason)} at src/main\.rs:\d+\n")
+    boot("odd-tree", good, r"Kernel panic: cannot start: no device tree at .*\n", tree_at=TREE_AT + 4)
+    boot("level-2", good, r"Kernel panic: started at EL2, not EL1 at .*\n", options=",virtualization=on")
+    boot("elf-level-2", good, r"Kernel panic: started at EL2, not EL1 at .*\n",
+         options=",virtualization=on", start="elf")  # fmt: skip
+    print(f"PASS {len(refused) + 3} starts refused, each with one line")
 
 
 def connect(path):
@@ -645,23 +783,75 @@ def check_probe(feature, image, pattern):
     print(f"PASS {feature}: {lines[1]}")
 
 
+IMAGES = {
+    "phone": ("phone", []),
+    "selftest": ("selftest", ["trace"]),
+    "devices": ("devices", ["trace"]),
+    "crash": ("crash", []),
+    "hang": ("crash", ["trace"]),
+    "hang-in-flight": ("faults", ["trace", "crash-test"]),
+    "faults": ("faults", ["trace"]),
+    "small-disk": ("faults", ["trace", "fault-small-disk"]),
+    "probe-stack": ("phone", ["probe-stack"]),
+    "probe-text": ("phone", ["probe-text"]),
+    "probe-halt": ("phone", ["probe-halt"]),
+}
+FAULT = r"Kernel fault: synchronous from EL1 esr={} elr=0x\w+ far=0x\w+"
+
+
+def check_all(images):
+    """Everything here, on one version of the interrupt controller."""
+    check_normal(images / "phone")
+    check_normal(images / "phone", "image")
+    check_starts(images / "phone")
+    check_selftest(images / "selftest")
+    check_selftest(images / "selftest", "image")
+    check_layout(images / "selftest")
+    check_devices(images / "devices")
+    check_crash(images / "crash")
+    check_hang(images / "hang")
+    check_hang_in_flight(images / "hang-in-flight")
+    check_faults(images / "faults")
+    check_small_disk(images / "small-disk")
+    check_probe("probe-stack", images / "probe-stack", FAULT.format("0x960000\\w\\w"))
+    check_probe("probe-text", images / "probe-text", FAULT.format("0x9600004f"))
+    check_probe("probe-halt", images / "probe-halt", FAULT.format("0x960000\\w\\w"))
+
+
 def main():
-    image = build()
-    check_normal(image)
-    check_selftest(build("selftest", ["trace"]))
-    check_devices(build("devices", ["trace"]))
-    check_crash(build("crash"))
-    # Not where the tester expects the image without trace.
-    traced = ROOT / "programs/target/embedded/crash-trace-image"
-    check_hang(build("crash", ["trace"], output=traced))
-    check_hang_in_flight(build("faults", ["trace", "crash-test"]))
-    check_faults(build("faults", ["trace"]))
-    check_small_disk(build("faults", ["trace", "fault-small-disk"]))
-    fault = r"Kernel fault: synchronous from EL1 esr={} elr=0x\w+ far=0x\w+"
-    check_probe("probe-stack", build(features=["probe-stack"]), fault.format("0x960000\\w\\w"))
-    check_probe("probe-text", build(features=["probe-text"]), fault.format("0x9600004f"))
-    check_probe("probe-halt", build(features=["probe-halt"]), fault.format("0x960000\\w\\w"))
-    return subprocess.call([sys.executable, ROOT / "e2e/run.py", "--image", image])
+    global GIC
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--gic", type=int, choices=(2, 3), help="only this version, no black-box test")
+    parser.add_argument("--images", type=Path, help="use the images built here by an earlier run")
+    options = parser.parse_args()
+    images = options.images or RESULTS / "images"
+    if not options.images:
+        for name, (variant, features) in IMAGES.items():
+            build(variant, features, output=images / name)
+        # Also where the tester looks for them.
+        shipped = build()
+        build("crash")
+    if options.gic:
+        GIC = options.gic
+        check_all(images)
+        return 0
+    # Each run is one QEMU at a time.
+    command = [sys.executable, "-u", __file__, "--images", str(images), "--gic"]
+    logs = {version: RESULTS / f"gicv{version}.log" for version in (2, 3)}
+    runs = {}
+    for version, log in logs.items():
+        with log.open("wb") as out:
+            runs[version] = subprocess.Popen(
+                [*command, str(version)], stdout=out, stderr=subprocess.STDOUT
+            )
+    failed = [version for version, child in runs.items() if child.wait()]
+    for version, log in logs.items():
+        print(f"GICv{version}:\n{log.read_text(errors='replace')}", flush=True)
+    if failed:
+        raise SystemExit(f"FAILED with GIC version {failed}")
+    if options.images:
+        return 0
+    return subprocess.call([sys.executable, ROOT / "e2e/run.py", "--image", shipped])
 
 
 if __name__ == "__main__":
