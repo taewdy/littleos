@@ -20,6 +20,7 @@ must the boot image.
 import argparse
 import gzip
 import hashlib
+import json
 import os
 import shutil
 import struct
@@ -63,8 +64,20 @@ MARKERS = {
 }
 
 
+def check_private(name, contents):
+    """Nobody who gets an image learns whose computer made it, or where."""
+    for place in (Path.home(), ROOT):
+        if str(place).encode() in contents:
+            raise SystemExit(f"{name}: contains a path of this computer")
+
+
 def cargo(directory, target_dir, *arguments, **environment):
+    # Panic messages name source files. The last match counts, so those of this
+    # repository become relative to it. Cargo adds this to the flags in
+    # .cargo/config.toml.
+    flags = [f"--remap-path-prefix={Path.home()}=~", f"--remap-path-prefix={ROOT}/="]
     command = ["cargo", "build", "--locked", "--release", "--target", TARGET]
+    command += ["--config", f"target.{TARGET}.rustflags={json.dumps(flags)}"]
     subprocess.run(
         [*command, "--target-dir", target_dir, *arguments],
         cwd=directory,
@@ -194,6 +207,7 @@ def build(variant="phone", features=(), target_dir=None, output=None):
     image = release / "littleos-kernel"
     contents = image.read_bytes()
     raw = arm64_image(contents)
+    check_private(image, contents)
     for feature, marker in MARKERS.items():
         if (marker in contents) != (feature in features):
             raise SystemExit(f"{image}: wrong {feature} setting in the image")

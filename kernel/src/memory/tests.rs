@@ -113,6 +113,13 @@ fn the_kernel_needs_free_ram_and_the_tree_does_not() {
     assert_eq!(claim(&[(0x8100_0000, 0x8110_0000)], after.clone()), Ok(()));
     assert_eq!(claim(&[(0x8000_0000, 0x8008_0000)], after.clone()), Ok(()));
     assert_eq!(claim(&[], 0x100_0000..0x100_1000), Ok(()));
+    // Neighbours may touch: a region after the kernel, a tree on either side, and
+    // the end of its bank.
+    assert_eq!(claim(&[(0x8060_0000, 0x8070_0000)], after.clone()), Ok(()));
+    assert_eq!(claim(&[], 0x8060_0000..0x8060_1000), Ok(()));
+    assert_eq!(claim(&[], 0x8007_f000..0x8008_0000), Ok(()));
+    let mut full = map(&[(0x8008_0000, 0x8060_0000)], &[]);
+    assert_eq!(full.claim(image.clone(), after.clone()), Ok(()));
     for bad in [
         (0x805f_f000, 0x8070_0000),
         (0x8020_0000, 0x8020_0001),

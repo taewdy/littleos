@@ -32,7 +32,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
-from build import beside, build  # noqa: E402
+from build import beside, build, check_private  # noqa: E402
 from device_tree import phone, text  # noqa: E402
 
 # CPU seconds an idle guest may use in two. Measured at 0.00 to 0.01, even on a
@@ -366,6 +366,8 @@ def check_package():
     start = page + -(-kernel // page) * page
     assert packed[start : start + 6] == b"070701" and ramdisk
     assert len(packed) == start + page
+    check_private("the boot image", packed)
+    check_private("the Pixel 3a's Image", raw)
     offset, size, flags = struct.unpack_from("<QQQ", raw, 8)
     assert (offset, flags, raw[56:60]) == (0x80000, 0xA, b"ARMd") and size > len(raw)
     print("PASS files for a Pixel 3a, which have never run on one")
@@ -957,8 +959,12 @@ def main():
             build(variant, features, output=images / name)
         # Also where the tester looks for them.
         shipped = build()
-        build("crash")
+        crash = build("crash")
         check_package()
+        made = [*(images / name for name in IMAGES), shipped, crash]
+        for image in (file for elf in made for file in (elf, beside(elf))):
+            check_private(image, image.read_bytes())
+        print(f"PASS no path of this computer in {len(made)} images, each as ELF and Image")
     if options.gic:
         GIC = options.gic
         check_all(images)
