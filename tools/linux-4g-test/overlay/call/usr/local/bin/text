@@ -1,0 +1,22 @@
+#!/bin/sh
+# text, or text long: sends a fixed text to the number from set-number.
+# text received: counts the texts that came in, without showing them.
+. /etc/test/modem.sh
+if [ "${1:-}" = received ]; then
+	count=0
+	for path in $(mmcli -m any --messaging-list-sms | sed -n 's/.*\(\/org\/freedesktop\/ModemManager1\/SMS\/[0-9]*\).*/\1/p'); do
+		[ "$(mmcli -s "$path" -K | value sms.properties.pdu-type)" = deliver ] && count=$((count + 1))
+	done
+	echo "$count received"
+	exit
+fi
+allowed_number
+words="LittleOS test text."
+if [ "${1:-}" = long ]; then
+	for part in $(seq 40); do words="$words Part $part of a long test."; done
+fi
+path=$(as_caller "mmcli -m any --messaging-create-sms=\"text='$words',number=$number\"" | sed -n 's/.*\(\/org\/freedesktop\/ModemManager1\/SMS\/[0-9]*\).*/\1/p')
+[ -n "$path" ] || fail "the text was not created"
+echo "$(seconds) text started"
+as_caller "mmcli -s $path --send" > /dev/null || fail "the text was not sent"
+echo "$(seconds) text sent"

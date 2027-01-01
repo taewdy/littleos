@@ -1,0 +1,27 @@
+#!/bin/sh
+# Starts the modem, with its settings in memory, and registers on the network.
+. /etc/test/modem.sh
+for file in modem_fs1 modem_fs2 modem_fsg modem_fsc; do
+	[ -s /var/lib/rmtfs/$file ] || fail "this image has no radio settings, so the modem stays off"
+done
+[ -e /usr/lib/firmware/qcom/sdm670/sargo ] || fail "this image has no modem firmware"
+[ ! -e /run/test/started ] || fail "already started. Restart the phone to start again."
+touch /run/test/started
+mkdir -p /run/dbus /var/lib/tqftpserv
+tqftpserv > /run/log/tqftpserv.log 2>&1 &
+# -r: what the modem writes stays in memory. -s: starts the modem.
+rmtfs -r -o /var/lib/rmtfs -s -v > /run/log/rmtfs.log 2>&1 &
+dbus-daemon --system --nofork --nopidfile > /run/log/dbus.log 2>&1 &
+sleep 1
+/usr/lib/polkit-1/polkitd --no-debug > /run/log/polkit.log 2>&1 &
+sleep 1
+ModemManager --log-level=INFO --log-timestamps --log-file=/run/log/ModemManager.log 2> /run/log/ModemManager.err &
+echo "Waiting for the modem, up to two minutes"
+for _ in $(seq 60); do
+	sleep 2
+	mmcli -m any > /dev/null 2>&1 && break
+done
+mmcli -m any > /dev/null 2>&1 || fail "no modem. Run status, then collect the log."
+mmcli -m any -e
+sleep 20
+status

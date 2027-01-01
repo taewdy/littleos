@@ -1,0 +1,11 @@
+#!/bin/sh
+# Offers five partitions for reading. Nothing of the modem is in this image.
+. /etc/test/common.sh
+. /etc/test/storage.sh
+start_system
+lock_all_storage
+keep_storage_locked &
+say "BACKUP IMAGE. Storage is read-only."
+start_usb
+say "Ready. Run backup.sh on the Mac."
+while true; do sleep 3600; done
