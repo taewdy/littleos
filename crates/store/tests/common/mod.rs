@@ -288,6 +288,15 @@ pub fn with_record(record: &[u8]) -> Sim {
     Sim::from(image)
 }
 
+/// Where an item belongs in a list, which shows the highest first. Without a time
+/// it counts as being as late as the latest item with a smaller ID. `all` is every
+/// item of its kind, as IDs and times.
+pub fn place(all: &[(Id, Time)], id: Id, time: Time) -> (Time, Id) {
+    let earlier = all.iter().filter(|(other, _)| *other < id);
+    let latest = earlier.map(|(_, time)| *time).max();
+    (if time == 0 { latest.unwrap_or(0) } else { time }, id)
+}
+
 /// The intended behaviour with no storage, limits or cleverness.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Model {
@@ -373,7 +382,9 @@ impl Model {
         let mut contacts = self.contacts.clone();
         contacts.sort_by_key(|c| (c.name.to_lowercase(), c.id));
         let mut calls = self.calls.clone();
-        calls.sort_by_key(|c| std::cmp::Reverse((c.time, c.id)));
+        let times: Vec<_> = calls.iter().map(|c| (c.id, c.time)).collect();
+        calls.sort_by_key(|c| std::cmp::Reverse(place(&times, c.id, c.time)));
+        let times: Vec<_> = self.messages.iter().map(|m| (m.id, m.time)).collect();
         let unread = |all: &[Message]| {
             all.iter()
                 .filter(|m| m.state == MessageState::ReceivedUnread)
@@ -386,7 +397,7 @@ impl Model {
         }
         let mut threads = vec![];
         for (key, mut all) in grouped {
-            all.sort_by_key(|m| std::cmp::Reverse((m.time, m.id)));
+            all.sort_by_key(|m| std::cmp::Reverse(place(&times, m.id, m.time)));
             // The international form if it was ever used, or else the latest.
             let known = all.iter().any(|m| m.number == key);
             let number = if known { key } else { all[0].number.clone() };
@@ -400,7 +411,7 @@ impl Model {
                 all,
             ));
         }
-        threads.sort_by_key(|(t, _)| std::cmp::Reverse((t.last.time, t.last.id)));
+        threads.sort_by_key(|(t, _)| std::cmp::Reverse(place(&times, t.last.id, t.last.time)));
         let sending = self
             .messages
             .iter()
@@ -588,7 +599,8 @@ fn id(rng: &mut Rng, known: Vec<Id>) -> Id {
 pub fn change(rng: &mut Rng, model: &Model, long: usize) -> DataRequest {
     use MessageState::*;
     let number = rng.pick(&NUMBERS).to_string();
-    let time = rng.below(50) as Time;
+    // Often unknown, and rarely in the order of saving.
+    let time = rng.below(50).saturating_sub(10) as Time;
     let contact_ids = || model.contacts.iter().map(|c| c.id).collect::<Vec<_>>();
     match rng.below(100) {
         0..=11 => {
