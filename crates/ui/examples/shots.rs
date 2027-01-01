@@ -71,6 +71,18 @@ const SCENES: &[Scene] = &[
         open(p, 0);
         p.forget_time(true);
     }),
+    ("old-calls", |p| {
+        // From an earlier year. Nobody saved the first two.
+        let numbers = ["01055500000", "888888888888888", MINA];
+        for (call, number) in p.services.calls.iter_mut().zip(numbers) {
+            call.number = number.into();
+            call.time -= 370 * 86_400;
+        }
+        p.services.calls.truncate(numbers.len());
+        p.app.notified(notify::CALLS_CHANGED);
+        p.wait(SECOND);
+        open(p, 0);
+    }),
     ("no-time-messages", |p| {
         open(p, 1);
         p.forget_time(true);

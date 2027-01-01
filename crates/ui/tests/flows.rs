@@ -3399,6 +3399,75 @@ fn an_unknown_time_never_cuts_a_number_in_the_call_list() {
     }
 }
 
+/// The same with a known time, however long it is. Whatever else may be cut.
+#[test]
+fn a_known_time_never_cuts_an_unsaved_number_in_the_call_list() {
+    const DAY: u64 = 86_400;
+    let long_name = "Grandma Rose from the swimming club";
+    let mut moved = 0;
+    for language in [Language::English, Language::Korean] {
+        for large_text in [true, false] {
+            for theme in [Theme::Dark, Theme::Light, Theme::Terminal] {
+                for clock_24h in [true, false] {
+                    for ago in [60, DAY, 5 * DAY, 200 * DAY, 370 * DAY] {
+                        let mut services = Services::lived_in();
+                        services.settings = Settings {
+                            language,
+                            large_text,
+                            theme,
+                            clock_24h,
+                            utc_offset_minutes: 0,
+                        };
+                        services.contacts[0].name = long_name.into();
+                        let numbers = [
+                            DAD,
+                            "01088888888",
+                            "+61488888888",
+                            "888888888888888",
+                            "+888888888888888",
+                        ];
+                        let first = services.calls[0].clone();
+                        services.calls = numbers
+                            .iter()
+                            .enumerate()
+                            .map(|(i, number)| CallRecord {
+                                id: i as Id + 1,
+                                number: (*number).into(),
+                                kind: CallKind::Incoming,
+                                time: NOW - ago - i as u64,
+                                seconds: 36_000,
+                                ..first.clone()
+                            })
+                            .collect();
+                        let settings = services.settings;
+                        let mut p = Phone::new(services);
+                        p.key(SELECT);
+                        p.on("phone");
+                        let what = format!("{settings:?} {ago}");
+                        let d = p.see();
+                        for number in ["010-8888-8888", numbers[2], numbers[3], numbers[4]] {
+                            assert!(d.texts.iter().any(|t| t == number), "{what}: {number}");
+                            assert!(
+                                !d.shortened.iter().any(|t| t == number),
+                                "{what}: {number} is cut"
+                            );
+                        }
+                        // The saved name keeps its time beside it: no more than the
+                        // four numbers may have it below.
+                        let below = d.texts.iter().filter(|t| t.matches(" · ").count() == 2);
+                        let below = below.count();
+                        assert!(below <= 4, "{what}: {:?}", d.texts);
+                        assert!(d.shortened.iter().any(|t| t == long_name), "{what}");
+                        moved += below;
+                        check(&mut p, &what);
+                    }
+                }
+            }
+        }
+    }
+    assert!(moved > 0);
+}
+
 /// The failed round is one second later than the last good one, whatever that is.
 #[test]
 fn a_failed_round_without_a_time_is_told_without_one() {

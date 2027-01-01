@@ -618,6 +618,25 @@ impl<'a> Ui<'a> {
         }
     }
 
+    /// Where the words of an entry start, after its sign.
+    fn row_start(&self, icon: Option<Icon>) -> i32 {
+        let size = self.m.body;
+        let sign = if self.t.terminal {
+            let letters = icon.and_then(sign).map_or(0, |s| s.chars().count());
+            letters.max(2) as i32 * size / 2 + size / 2
+        } else {
+            icon.map_or(0, |_| size + 3 + 18)
+        };
+        self.m.margin + sign
+    }
+
+    /// Widths of what stands at the right of an entry, and of its first line.
+    fn row_widths(&self, icon: Option<Icon>, right: &str) -> (i32, i32) {
+        let all = self.app.width - self.m.margin - self.row_start(icon);
+        let used = width(self.t.regular, self.m.small, right).min(all / 2);
+        (used, all - if used > 0 { used + 14 } else { 0 })
+    }
+
     fn row_with(
         &mut self,
         act: Act,
@@ -657,7 +676,7 @@ impl<'a> Ui<'a> {
         {
             self.op(rect.inset(1), self.t.card, self.t.round(RADIUS));
         }
-        let mut x = self.m.margin;
+        let left = self.m.margin;
         if self.t.terminal {
             let (face, size) = (self.t.bold, self.m.body);
             let mark = icon.and_then(|(icon, alarm)| Some((sign(icon)?, alarm)));
@@ -669,8 +688,7 @@ impl<'a> Ui<'a> {
                 (false, _) => self.t.soft,
             };
             let y = rect.y + (height - face.line_height(size)) / 2;
-            self.raw_text(x, y, face, size, color, mark.into());
-            x += mark.chars().count().max(2) as i32 * size / 2 + size / 2;
+            self.raw_text(left, y, face, size, color, mark.into());
         } else if let Some((icon, alarm)) = icon {
             let size = self.m.body + 3;
             let color = match (alarm, on) {
@@ -678,12 +696,11 @@ impl<'a> Ui<'a> {
                 (true, false) => self.t.alarm,
                 (true, true) => self.t.alarm_on_focus,
             };
-            self.icon(icon, x, rect.y + (height - size) / 2, size, color);
-            x += size + 18;
+            self.icon(icon, left, rect.y + (height - size) / 2, size, color);
         }
+        let icon = icon.map(|(icon, _)| icon);
+        let (x, (used, room)) = (self.row_start(icon), self.row_widths(icon, right));
         let end = self.app.width - self.m.margin;
-        let used = width(self.t.regular, self.m.small, right).min((end - x) / 2);
-        let room = end - x - if used > 0 { used + 14 } else { 0 };
         let block = if two {
             tall + self.t.regular.line_height(self.m.small)
         } else {
@@ -1762,14 +1779,17 @@ impl<'a> Ui<'a> {
             kind.into()
         };
         let when = time::brief(call.time, self.app.wall, &self.app.settings());
-        // An unknown time is long and says little. It must not take room from the
-        // number, which may be all that tells who called.
-        let (under, when) = if is_known(call.time) {
-            (under, when)
-        } else {
-            (format!("{under} · {when}"), String::new())
-        };
         let name = self.app.name_of(&call.number);
+        // The number may be all that tells who called, so a time never takes room
+        // from it. An unknown time is always in the second line.
+        let unsaved = !call.number.is_empty() && self.app.contact_for(&call.number).is_none();
+        let (_, room) = self.row_widths(Some(icon.0), &when);
+        let cut = unsaved && width(self.t.bold, self.m.body, &name) > room;
+        let (under, when) = if cut || !is_known(call.time) {
+            (format!("{under} · {when}"), String::new())
+        } else {
+            (under, when)
+        };
         self.row(Act::CallRow(call.id), Some(icon), &name, &under, &when);
     }
 
