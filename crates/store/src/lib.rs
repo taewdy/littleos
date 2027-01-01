@@ -20,6 +20,7 @@
 extern crate alloc;
 
 mod journal;
+mod order;
 mod pace;
 mod record;
 mod service;
@@ -131,11 +132,15 @@ impl<D: Disk> Store<D> {
             }
             DataRequest::ListThreads { offset } => self.list_threads(offset),
             DataRequest::ListMessages { number, offset } => {
-                let mut all = self.thread(&number);
-                all.sort_unstable_by_key(|m| Reverse((m.time, m.id)));
+                let mut all: Vec<_> = order::places(self.thread(&number)).collect();
+                all.sort_unstable_by_key(|(place, _)| Reverse(*place));
                 DataReply::Messages {
                     total: all.len() as u32,
-                    items: page(all.into_iter().skip(offset as usize).cloned()),
+                    items: page(
+                        all.into_iter()
+                            .skip(offset as usize)
+                            .map(|(_, m)| m.clone()),
+                    ),
                 }
             }
             DataRequest::ListSending => {
@@ -149,11 +154,15 @@ impl<D: Disk> Store<D> {
                 }
             }
             DataRequest::ListCalls { offset } => {
-                let mut all: Vec<&CallRecord> = state.calls.iter().collect();
-                all.sort_unstable_by_key(|c| Reverse((c.time, c.id)));
+                let mut all: Vec<_> = order::places(&state.calls).collect();
+                all.sort_unstable_by_key(|(place, _)| Reverse(*place));
                 DataReply::Calls {
                     total: all.len() as u32,
-                    items: page(all.into_iter().skip(offset as usize).cloned()),
+                    items: page(
+                        all.into_iter()
+                            .skip(offset as usize)
+                            .map(|(_, c)| c.clone()),
+                    ),
                 }
             }
             DataRequest::Counts => DataReply::Counts {
@@ -316,7 +325,7 @@ impl<D: Disk> Store<D> {
 
     fn list_threads(&self, offset: u32) -> DataReply {
         let mut threads = threads::threads(&self.state.messages, self.state.home_country);
-        threads.sort_unstable_by_key(|t| Reverse((t.last.time, t.last.id)));
+        threads.sort_unstable_by_key(|t| Reverse(t.place));
         DataReply::Threads {
             total: threads.len() as u32,
             items: page(threads.iter().skip(offset as usize).map(|t| Thread {

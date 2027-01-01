@@ -1,0 +1,13 @@
+#!/bin/sh
+# Linux with the phone's radio settings in memory. It has no storage device.
+# The modem stays off until start-modem is run.
+. /etc/test/common.sh
+start_system
+udevd --daemon
+udevadm trigger --action=add
+udevadm settle -t 30
+[ -z "$(storage)" ] || stop "a storage device is there"
+say "CALL IMAGE. No storage device. The modem is off."
+start_usb
+say "Ready."
+while true; do sleep 3600; done

@@ -19,11 +19,13 @@ from scenarios import (
     home_settings,
     incoming_sms,
     location,
+    location_interval,
     outgoing_sms,
     power_cuts,
     revoking,
     themes,
     threads,
+    unknown_time,
 )
 from screen import References
 
@@ -37,11 +39,13 @@ SCENARIOS = {
     "early_sms": early_sms,
     "home_settings": home_settings,
     "location": location,
+    "location_interval": location_interval,
     "busy_modem": busy_modem,
     "revoking": revoking,
     "damage": damage,
     "power_cuts": power_cuts,
     "threads": threads,
+    "unknown_time": unknown_time,
     "themes": themes,
     "crash": crash,
     "hang": hang,

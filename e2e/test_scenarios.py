@@ -16,9 +16,20 @@ from disk import FLUSH
 from person import WAYS
 from record import Record
 from run_phone import SCENARIOS
-from scenarios import busy_modem, damage, dialling, early_sms, hang, incoming_sms, revoking
+from scenarios import (
+    busy_modem,
+    damage,
+    dialling,
+    early_sms,
+    hang,
+    incoming_sms,
+    location_interval,
+    revoking,
+    unknown_time,
+)
 from screen import References, Screen
 from server import Simulator
+from words import Line
 
 HERE = Path(__file__).parent
 
@@ -178,11 +189,38 @@ class Scenarios(unittest.TestCase):
             ("early_sms", {"refused": [], "disks": ["lost"], "read_speeds": [None], "sent": []}),
             ("busy_modem", {"silent_modem": [True], "actions": ["wait"]}),
             ("damage", [{"spot": "everything", "bit": 0}]),
+            ("location_interval", {"interval_minutes": 20}),
+            ("unknown_time", {"stamped": "2020-01-01T00:00:00+00:00"}),
         ):
             path = self.root / "data.json"
             path.write_text(json.dumps(content))
             with self.subTest(group=group), self.assertRaises(ValueError):
                 SCENARIOS[group].cases(path)
+
+    def test_a_round_off_its_interval_fails(self):
+        phone = SimpleNamespace(measurements={})
+        for good in (898, 900, 910):
+            location_interval.judge(phone, good, 15)
+        # At once, a little early, and a wait that the change a minute later began again.
+        for bad in (0, 897, 911, 960):
+            with self.subTest(bad), self.assertRaisesRegex(AssertionError, "15 minutes"):
+                location_interval.judge(phone, bad, 15)
+
+    def test_a_text_in_the_wrong_place_fails(self):
+        lines = [Line("New message", 162, 79, (0, 0)), Line("Nobody knows when", 276, 79, (0, 0)),
+                 Line("After all others", 368, 79, (0, 0))]  # fmt: skip
+        unknown_time.judge_order(lines, ["Nobody knows when", "After all others"])
+        for wrong in (["After all others", "Nobody knows when"], ["Missing"]):
+            with self.subTest(wrong), self.assertRaises(AssertionError):
+                unknown_time.judge_order(lines, wrong)
+        with self.assertRaisesRegex(AssertionError, "2 times"):
+            unknown_time.judge_order([*lines, lines[1]], ["Nobody knows when"])
+
+    def test_a_position_text_with_a_made_up_time_fails(self):
+        phone = SimpleNamespace(record=Record())
+        phone.record.add("sms_sent", number="1", text="Here\nAt 1970-01-01 00:00 UTC+00:00")
+        with self.assertRaisesRegex(AssertionError, "1970"):
+            unknown_time.given_text(phone, "1", "Here", 0)
 
     def test_a_late_command_fails_and_is_measured(self):
         phone = SimpleNamespace(record=Record(), measurements={})

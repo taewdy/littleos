@@ -148,3 +148,28 @@ fn calls() {
         assert_eq!(check::call(&make(kind, "a\n", false)), BAD);
     }
 }
+
+#[test]
+fn a_failed_try_has_a_time_only_if_somebody_knew_it() {
+    const T: Time = 1_800_000_000;
+    for (last_tried, last_sent, at) in [
+        (None, None, None),
+        (Some(UNKNOWN_TIME), None, None),
+        (Some(1), Some(UNKNOWN_TIME), None),
+        (Some(T), None, Some(T)),
+        (Some(T), Some(UNKNOWN_TIME), Some(T)),
+        (Some(T), Some(T), Some(T)),
+        (Some(T + 1), Some(T), None),
+        (Some(T + 2), Some(T), Some(T + 2)),
+        (Some(Time::MAX), Some(Time::MAX), Some(Time::MAX)),
+    ] {
+        let sharing = Sharing {
+            enabled: true,
+            recipients: vec![1],
+            interval_minutes: 60,
+            last_tried,
+            last_sent,
+        };
+        assert_eq!(sharing.tried_at(), at, "{last_tried:?} {last_sent:?}");
+    }
+}

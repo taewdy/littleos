@@ -1,0 +1,13 @@
+#!/bin/sh
+# Watches for thirty minutes whether the modem stays up and on 4G.
+. /etc/test/modem.sh
+bad=0
+for _ in $(seq 180); do
+	now=$(mmcli -m any -K | awk '$1 == "modem.3gpp.registration-state" || $1 == "modem.generic.access-technologies.value[1]" { printf "%s ", $3 }')
+	crashes=$(dmesg | grep -cE 'remoteproc.*(crash|fatal)')
+	case "$now" in *lte*) ;; *) bad=$((bad + 1)) ;; esac
+	[ "$now$crashes" = "${before:-}" ] || echo "$(seconds) $now- modem crashes: $crashes"
+	before=$now$crashes
+	sleep 10
+done
+echo "Finished. Checks without 4G: $bad of 180. Modem crashes: $crashes"

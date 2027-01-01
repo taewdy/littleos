@@ -1,0 +1,96 @@
+[start]
+"\u{1b}AT+CSQ\r"
+"ATE0\r"
+"AT+CMEE=1\r"
+"AT+CPIN?\r"
+"AT+CIMI\r"
+"AT+CMGF=0\r"
+"AT+CSMS=1\r"
+"AT+CNMI=2,2,0,1,0\r"
+"AT+CLIP=1\r"
+"AT+CCWA=1\r"
+"AT+CREG=1\r"
+"AT+CREG?\r"
+"AT+CLCC\r"
+"AT+CSQ\r"
+
+[outgoing call]
+"ATD+61491570156;\r"
+"AT+CLCC\r"
+"AT+CLCC\r"
+"AT+VTS=#\r"
+"AT+CHUP\r"
+"AT+CLCC\r"
+
+[incoming call, then a second caller]
+"ATA\r"
+"AT+CHLD=0\r"
+
+[incoming call rejected]
+"AT+CHUP\r"
+"AT+CLCC\r"
+
+[000 while a text waits for its prompt]
+"AT+CMGS=19\r"
+"\u{1b}"
+"ATD000;\r"
+"AT+CHUP\r"
+"AT+CLCC\r"
+"AT+CMGS=19\r"
+"0031000B911694510751F60000A705C8329BFD06\u{1a}"
+
+[000 while a text has no answer]
+"AT+CMGS=19\r"
+"0031000B911694510751F60000A705C8329BFD06\u{1a}"
+"ATD000;\r"
+
+[a text in two parts and its reports]
+"AT+CMGS=154\r"
+"0071000B911694510751F60008A78C050003010201C548B155D558C138C6940020C548B155D558C138C6940020C548B155D558C138C6940020C548B155D558C138C6940020C548B155D558C138C6940020C548B155D558C138C6940020C548B155D558C138C6940020C548B155D558C138C6940020C548B155D558C138C6940020C548B155D558C138C6940020C548B155D558C138C6940020C548\u{1a}"
+"AT+CMGS=54\r"
+"0071000B911694510751F60008A728050003010202B155D558C138C6940020C548B155D558C138C6940020C548B155D558C138C6940020\u{1a}"
+"AT+CNMA=1\r"
+"AT+CNMA=1\r"
+
+[a text arrives twice, and one that is damaged]
+"AT+CNMA=1\r"
+"AT+CNMA=1\r"
+"AT+CNMA=2\r"
+
+[End pressed, then the modem goes and returns]
+"ATD+61491570156;\r"
+"AT+CHUP\r"
+"\u{1b}AT+CSQ\r"
+"ATE0\r"
+"AT+CMEE=1\r"
+"AT+CPIN?\r"
+"AT+CIMI\r"
+"AT+CMGF=0\r"
+"AT+CSMS=1\r"
+"AT+CNMI=2,2,0,1,0\r"
+"AT+CLIP=1\r"
+"AT+CCWA=1\r"
+"AT+CREG=1\r"
+"AT+CREG?\r"
+"AT+CLCC\r"
+"AT+CSQ\r"
+
+[a modem that says nothing]
+"AT+LGNSS?\r"
+"\u{1b}AT+CSQ\r"
+"\u{1b}AT+CSQ\r"
+"\u{1b}AT+CSQ\r"
+"\u{1b}AT+CSQ\r"
+"\u{1b}AT+CSQ\r"
+"\u{1b}AT+CSQ\r"
+"\u{1b}AT+CSQ\r"
+"\u{1b}AT+CSQ\r"
+"\u{1b}AT+CSQ\r"
+"\u{1b}AT+CSQ\r"
+"\u{1b}AT+CSQ\r"
+"\u{1b}AT+CSQ\r"
+"\u{1b}AT+CSQ\r"
+"\u{1b}AT+CSQ\r"
+"\u{1b}AT+CSQ\r"
+"\u{1b}AT+CSQ\r"
+

@@ -26,6 +26,15 @@ fn main() -> i64 {
                 };
                 let _ = rt::reply(token, &verdict.to_le_bytes());
             }
+            Some(&SET_CLOCK) => {
+                let time = body[1..].try_into().map_or(0, u64::from_le_bytes);
+                let got = refused(Syscall::SetWallClock, &[time]);
+                let _ = rt::reply(token, &got.to_le_bytes());
+            }
+            Some(&TELL_CLOCK) => {
+                let time = rt::wall_clock().unwrap_or(0);
+                let _ = rt::reply(token, &time.to_le_bytes());
+            }
             Some(&DEAF) => loop {
                 let _ = rt::receive(&mut [], FOREVER);
             },

@@ -1,0 +1,15 @@
+#!/bin/sh
+# call: calls the number from set-number, for two minutes at most.
+# call during-text: the same, while a long text is being sent.
+. /etc/test/modem.sh
+allowed_number
+if [ "${1:-}" = during-text ]; then
+	text long &
+	sleep 1
+fi
+began=$(seconds)
+path=$(as_caller "mmcli -m any --voice-create-call=number=$number" | sed -n 's/^Success.*: \(\/org\/freedesktop\/ModemManager1\/Call\/[0-9]*\)$/\1/p')
+[ -n "$path" ] || fail "the call was not created"
+echo "$began dialling"
+as_caller "mmcli -o $path --start" > /dev/null || fail "the call did not start"
+follow "$path"

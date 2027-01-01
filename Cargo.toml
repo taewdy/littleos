@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/init", "crates/abi", "crates/proto", "crates/virtio", "crates/store", "crates/telephony", "crates/ui"]
+members = ["crates/init", "crates/abi", "crates/proto", "crates/virtio", "crates/store", "crates/telephony", "crates/qmi", "crates/ui"]
 resolver = "3"
 
 # Exhaustive tests need optimised code. Keep the checks that catch mistakes.

@@ -269,7 +269,7 @@ fn an_abandoned_compaction_leaves_nothing_behind() {
             id,
             number: number.into(),
             text,
-            time: 1,
+            time: KNOWN + 1,
             state: MessageState::Sent,
         },
     };

@@ -18,12 +18,13 @@ fn contact(id: Id, name: &str) -> DataRequest {
     };
     DataRequest::SaveContact { contact }
 }
+/// `time` is in seconds after the first one that counts as known, as in `call`.
 fn message(id: Id, number: &str, time: Time, state: MessageState) -> DataRequest {
     let message = Message {
         id,
         number: number.into(),
         text: "Hi".into(),
-        time,
+        time: KNOWN + time,
         state,
     };
     DataRequest::SaveMessage { message }
@@ -36,7 +37,7 @@ fn call(time: Time) -> DataRequest {
             id: 0,
             number,
             kind,
-            time,
+            time: KNOWN + time,
             seconds: 0,
             unseen: true,
         },
@@ -287,7 +288,7 @@ fn replacing_a_message() {
         id,
         number: "000".into(),
         text: "Hi, and the rest".into(),
-        time: 2,
+        time: KNOWN + 2,
         state: ReceivedUnread,
     };
     let save = DataRequest::SaveMessage {
@@ -454,7 +455,7 @@ fn health_says_when_messages_no_longer_fit() {
             id,
             number: "😀".repeat(20),
             text: "😀".repeat(600),
-            time: 1,
+            time: KNOWN + 1,
             state: ReceivedUnread,
         },
     };
@@ -474,7 +475,7 @@ fn health_says_when_messages_no_longer_fit() {
                     id: 0,
                     number: "000".into(),
                     text: ["a", "글"][round % 2].repeat(300 + round % 2 * 300),
-                    time: 1,
+                    time: KNOWN + 1,
                     state: ReceivedUnread,
                 },
             },
@@ -499,7 +500,7 @@ fn an_outgoing_call_may_have_no_number() {
         id: 0,
         number: "".into(),
         kind: CallKind::Outgoing,
-        time: 1,
+        time: KNOWN + 1,
         seconds: 60,
         unseen: false,
     };
@@ -594,7 +595,7 @@ fn a_full_disk_refuses_messages_and_loses_none() {
                 id,
                 number: "+61491570006".into(),
                 text: "글".repeat(chars),
-                time: 1,
+                time: KNOWN + 1,
                 state: ReceivedUnread,
             },
         };
@@ -648,7 +649,7 @@ fn a_full_disk_refuses_messages_and_loses_none() {
         assert!(log.len() >= 50, "{}", log.len());
         assert!(
             log.iter()
-                .map(|c| c.time)
+                .map(|c| c.time - KNOWN)
                 .eq((0..600).rev().take(log.len()))
         );
         assert_eq!(

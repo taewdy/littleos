@@ -24,7 +24,8 @@ pub enum Syscall {
     Yield = 1,
     /// () -> monotonic nanoseconds since boot.
     Monotonic = 2,
-    /// () -> Unix seconds, UTC. `Unavailable` while the time is not known.
+    /// () -> Unix seconds, UTC. `Unavailable` while the time is not known. It can
+    /// jump either way, so never measure or wait with it: use `Monotonic`.
     WallClock = 3,
     /// (ptr, len) Debug text to serial. No output unless the kernel is built
     /// with the `trace` feature.
@@ -67,7 +68,15 @@ pub enum Syscall {
     Spawn = 18,
     /// (ptr) -> 1 and writes an [`ExitInfo`] if a child has ended, else 0.
     ReapChild = 19,
+    /// (seconds) Sets what `WallClock` returns, as Unix seconds, UTC, until the
+    /// machine restarts. `BadArgument` outside [`CLOCK_RANGE`]. Each success sends
+    /// `CLOCK_CHANGED` to phone, location and ui.
+    SetWallClock = 20,
 }
+
+/// Times `SetWallClock` takes: from 1 January 2020, 00:00:00 UTC, up to and
+/// including 31 December 2099, 23:59:59 UTC. Anything else is no real answer.
+pub const CLOCK_RANGE: core::ops::RangeInclusive<u64> = 1_577_836_800..=4_102_444_799;
 
 /// Returned negated in x0. Values are stable.
 #[repr(i64)]
@@ -98,6 +107,9 @@ pub mod notify {
     pub const PORT_WRITABLE: u64 = 1 << 3;
     /// The modem link came up or went away.
     pub const PORT_CHANGED: u64 = 1 << 4;
+    /// The time was set, perhaps to the same value. Read `WallClock`. A program
+    /// that starts later is not told, because it reads the clock anyway.
+    pub const CLOCK_CHANGED: u64 = 1 << 5;
 
     pub const CALLS_CHANGED: u64 = 1 << 16;
     pub const MESSAGES_CHANGED: u64 = 1 << 17;
@@ -154,4 +166,52 @@ pub mod ended {
     pub const TURN: i64 = 1;
     /// It held a call for its `hold_limit` without answering any.
     pub const HOLD: i64 = 2;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CLOCK_RANGE, notify::*};
+
+    /// Days since 1970, counted year by year.
+    fn start_of(year: u64) -> u64 {
+        let leap =
+            |y: &u64| y.is_multiple_of(4) && (!y.is_multiple_of(100) || y.is_multiple_of(400));
+        let days: u64 = (1970..year).map(|y| 365 + u64::from(leap(&y))).sum();
+        days * 86_400
+    }
+
+    #[test]
+    fn the_clock_takes_2020_to_2099() {
+        assert_eq!(*CLOCK_RANGE.start(), start_of(2020));
+        assert_eq!(*CLOCK_RANGE.end(), start_of(2100) - 1);
+    }
+
+    #[test]
+    fn no_two_notifications_share_a_bit() {
+        let kernel = [
+            CHILD_EXITED,
+            INPUT,
+            PORT_READABLE,
+            PORT_WRITABLE,
+            PORT_CHANGED,
+            CLOCK_CHANGED,
+        ];
+        let services = [
+            CALLS_CHANGED,
+            MESSAGES_CHANGED,
+            NETWORK_CHANGED,
+            CONTACTS_CHANGED,
+            SETTINGS_CHANGED,
+            SHARING_CHANGED,
+            HEALTH_CHANGED,
+        ];
+        let mut seen = 0;
+        for bit in kernel.into_iter().chain(services) {
+            assert!(bit.is_power_of_two() && seen & bit == 0, "{bit:#x}");
+            seen |= bit;
+        }
+        // Programs cannot send the kernel's.
+        assert!(kernel.iter().all(|bit| bit & 0xffff != 0));
+        assert!(services.iter().all(|bit| bit & 0xffff == 0));
+    }
 }

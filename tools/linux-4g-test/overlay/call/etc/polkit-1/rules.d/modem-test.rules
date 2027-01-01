@@ -1,0 +1,6 @@
+// The D-Bus rules decide who may do what. There is nobody to ask for a password.
+polkit.addRule(function (action, subject) {
+	if (action.id.indexOf("org.freedesktop.ModemManager1.") == 0 &&
+	    (subject.user == "root" || subject.user == "caller"))
+		return polkit.Result.YES;
+});

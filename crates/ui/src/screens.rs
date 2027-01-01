@@ -2412,7 +2412,7 @@ impl<'a> Ui<'a> {
                     let known = fault != Fault::Unavailable;
                     let text = match (s.last_tried, s.last_sent) {
                         (Some(tried), sent) if sent.is_none_or(|sent| tried > sent) => {
-                            let when = is_known(tried).then(|| brief(tried));
+                            let when = s.tried_at().map(brief);
                             strings::last_try_failed(when.as_deref(), known, lang)
                         }
                         (_, Some(_)) if known => self.s(S::NotToAll).into(),

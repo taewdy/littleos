@@ -1,10 +1,10 @@
 //! Calls, TEL-001. At most one is offered to the person; a second incoming call
 //! is rejected and logged as missed.
-use super::{Phone, Purpose};
-use crate::at::{Command, Outcome, SECOND, fields};
+use super::Phone;
+use crate::at::SECOND;
+use crate::modem::{Call, CallKey, Modem, Outcome, Stage, Wish};
 use crate::pdu::clean_sender;
 use alloc::collections::VecDeque;
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use littleos_abi::manifest::Program;
@@ -13,7 +13,7 @@ use littleos_proto::{CallKind, CallRecord, CallState, EndReason, Fault, Time, ch
 
 /// Between attempts to end a call that the modem still lists.
 const HANG_UP_AGAIN: u64 = SECOND;
-/// A loss of registration this soon after `NO CARRIER` explains it.
+/// A loss of registration this soon after a call ended explains it.
 const LOSS_WINDOW: u64 = 2 * SECOND;
 /// Repeated signs of a second call that could not be rejected are ignored.
 const SAME_CALL: u64 = 10 * SECOND;
@@ -23,8 +23,8 @@ const MAX_TONES: usize = 32;
 pub(super) struct Calls {
     phase: Phase,
     /// Changes whenever `phase` starts to describe another call or none.
-    current: u32,
-    /// Next `AT+CLCC`.
+    current: CallKey,
+    /// Next list.
     pub(super) poll_at: Option<u64>,
     /// Consecutive lists without the call.
     absences: u32,
@@ -32,7 +32,7 @@ pub(super) struct Calls {
     check: bool,
     second: Option<Second>,
     ignore_second_until: u64,
-    /// An incoming call seen while `ATD` had no answer yet.
+    /// An incoming call seen while dialling had no answer yet.
     collision: Option<String>,
     tones: VecDeque<u8>,
     loss_explains_end_until: u64,
@@ -212,12 +212,12 @@ fn check_dial(number: &str) -> Result<(), Fault> {
     Ok(())
 }
 
-impl Phone {
+impl<M: Modem> Phone<M> {
     /// Registration and SIM state are deliberately not considered: the modem
     /// decides, so no list of emergency numbers here can be incomplete.
     pub(super) fn dial(&mut self, number: String) -> Result<(), Fault> {
         check_dial(&number)?;
-        if self.session == super::Session::Down {
+        if !self.modem.state().is_connected {
             return Err(Fault::Unavailable);
         }
         if !self.calls.is_over() {
@@ -290,10 +290,8 @@ impl Phone {
             reason,
             release: Release::Owed,
         });
-        if matches!(self.doing, Some(Purpose::Dial(_) | Purpose::Answer(_))) {
-            let limit = self.now.monotonic.saturating_add(super::GRACE);
-            self.engine.hurry(limit);
-        }
+        let limit = self.now.monotonic.saturating_add(super::GRACE);
+        self.modem.hurry_call(limit);
         Ok(())
     }
 
@@ -415,7 +413,7 @@ impl Phone {
         });
     }
 
-    /// `RING`, or `+CLIP` with a number that is empty if withheld.
+    /// The number is None if not told yet, and empty if withheld.
     pub(super) fn ringing(&mut self, caller: Option<&str>) {
         // These still concern a call that is being released.
         let rejecting = self.calls.second.is_some() && self.calls.is_over();
@@ -453,7 +451,7 @@ impl Phone {
         });
     }
 
-    /// `caller` is None if only a `RING` has been seen.
+    /// `caller` as in `ringing`.
     pub(super) fn second_call(&mut self, caller: Option<&str>) {
         if !matches!(
             self.calls.phase,
@@ -487,7 +485,7 @@ impl Phone {
         });
     }
 
-    /// `NO CARRIER`, `BUSY` or `NO ANSWER` outside a call command.
+    /// A call ended that nobody here had just dialled or answered.
     pub(super) fn call_ended(&mut self, outcome: Outcome) {
         if self.calls.second.is_some() {
             // Either call may be meant. The list will tell.
@@ -513,7 +511,7 @@ impl Phone {
     fn end_by_network(&mut self, reason: EndReason) {
         let explained = matches!(reason, EndReason::Busy | EndReason::NoAnswer);
         let reason = match reason {
-            _ if explained || self.is_registered() => reason,
+            _ if explained || self.modem.state().is_registered => reason,
             _ => EndReason::NetworkLost,
         };
         self.end(reason);
@@ -585,30 +583,26 @@ impl Phone {
         }
     }
 
-    pub(super) fn next_call_command(&mut self) -> Option<(Purpose, Command)> {
-        let slow = |text: String, seconds: u64| Command {
-            limit: seconds * SECOND,
-            ..Command::new(text)
-        };
+    pub(super) fn next_call_wish(&mut self) -> Option<Wish> {
         let step = self.calls.next_step()?;
         let calls = &mut self.calls;
         match (step, &mut calls.phase) {
             (Step::List, _) => Some(self.list_calls()),
             (Step::HangUp, Phase::Ending { release, .. }) => {
                 *release = Release::Sent;
-                Some((Purpose::HangUp(calls.current), slow("AT+CHUP".into(), 10)))
+                Some(Wish::HangUp(calls.current))
             }
             (Step::RejectSecond, phase) => {
                 calls.second.as_mut()?.sent = true;
                 // Before our call exists the other one is not a waiting call.
-                let text = match phase {
+                let alone = matches!(
+                    phase,
                     Phase::Outgoing {
                         progress: Progress::Waiting,
                         ..
-                    } => "AT+CHUP",
-                    _ => "AT+CHLD=0",
-                };
-                Some((Purpose::RejectSecond, slow(text.into(), 10)))
+                    }
+                );
+                Some(Wish::RejectSecond { waiting: !alone })
             }
             (
                 Step::Dial,
@@ -617,76 +611,52 @@ impl Phone {
                 },
             ) => {
                 *progress = Progress::Sent;
-                let command = Command {
-                    is_call: true,
-                    ..slow(format!("ATD{number};"), 30)
-                };
-                Some((Purpose::Dial(calls.current), command))
+                Some(Wish::Dial(calls.current, number.clone()))
             }
             (Step::Answer, Phase::Incoming { answer, .. }) => {
                 *answer = Request::Sent;
-                let command = Command {
-                    is_call: true,
-                    ..slow("ATA".into(), 20)
-                };
-                Some((Purpose::Answer(calls.current), command))
+                Some(Wish::Answer(calls.current))
             }
-            _ => {
-                let digit = char::from(calls.tones.pop_front()?);
-                Some((Purpose::Tone, Command::new(format!("AT+VTS={digit}"))))
-            }
+            _ => calls.tones.pop_front().map(Wish::Tone),
         }
     }
 
-    pub(super) fn list_calls(&mut self) -> (Purpose, Command) {
+    pub(super) fn list_calls(&mut self) -> Wish {
         self.calls.poll_at = None;
-        let command = Command {
-            prefix: "+CLCC",
-            ..Command::new("AT+CLCC")
-        };
-        (Purpose::ListCalls(self.calls.current), command)
+        Wish::ListCalls(self.calls.current)
     }
 
-    pub(super) fn call_command_done(
-        &mut self,
-        purpose: Purpose,
-        outcome: Outcome,
-        lines: &[String],
-    ) {
-        match purpose {
-            Purpose::ListCalls(call) => {
-                self.calls_listed();
-                if call == self.calls.current && outcome == Outcome::Ok {
-                    self.calls.check = false;
-                    self.compare(lines);
-                } else if call == self.calls.current && matches!(outcome, Outcome::Refused(_)) {
-                    self.calls.check = false;
-                    self.no_list();
-                }
-                self.schedule_poll();
-            }
-            Purpose::Dial(call) if call == self.calls.current => self.dialled(outcome),
-            Purpose::Answer(call) if call == self.calls.current => self.answered(outcome),
-            Purpose::HangUp(call) if call == self.calls.current => {
-                if let Phase::Ending { release, .. } = &mut self.calls.phase {
-                    let unknown = matches!(outcome, Outcome::TimedOut | Outcome::Cancelled);
-                    *release = if unknown {
-                        Release::Owed
-                    } else {
-                        let refused = outcome != Outcome::Ok;
-                        Release::Checking { refused }
-                    };
-                    self.calls.check = !unknown;
-                }
-            }
-            Purpose::RejectSecond => {
-                if outcome != Outcome::Ok {
-                    self.calls.ignore_second_until = self.now.monotonic.saturating_add(SAME_CALL);
-                }
-                self.log_second();
-            }
-            _ => {}
+    pub(super) fn calls_listed(&mut self, call: CallKey, outcome: Outcome, calls: Vec<Call>) {
+        if call == self.calls.current && outcome == Outcome::Ok {
+            self.calls.check = false;
+            self.compare(calls);
+        } else if call == self.calls.current && matches!(outcome, Outcome::Refused(_)) {
+            self.calls.check = false;
+            self.no_list();
         }
+        self.schedule_poll();
+    }
+
+    pub(super) fn hung_up(&mut self, call: CallKey, outcome: Outcome) {
+        if call == self.calls.current
+            && let Phase::Ending { release, .. } = &mut self.calls.phase
+        {
+            let unknown = matches!(outcome, Outcome::TimedOut | Outcome::Cancelled);
+            *release = if unknown {
+                Release::Owed
+            } else {
+                let refused = outcome != Outcome::Ok;
+                Release::Checking { refused }
+            };
+            self.calls.check = !unknown;
+        }
+    }
+
+    pub(super) fn second_rejected(&mut self, outcome: Outcome) {
+        if outcome != Outcome::Ok {
+            self.calls.ignore_second_until = self.now.monotonic.saturating_add(SAME_CALL);
+        }
+        self.log_second();
     }
 
     fn schedule_poll(&mut self) {
@@ -702,7 +672,10 @@ impl Phone {
         self.calls.poll_at = Some(self.now.monotonic.saturating_add(after));
     }
 
-    fn dialled(&mut self, outcome: Outcome) {
+    pub(super) fn dialled(&mut self, call: CallKey, outcome: Outcome) {
+        if call != self.calls.current {
+            return;
+        }
         if outcome == Outcome::NoCarrier && self.calls.collision.is_some() {
             // This may also mean that the caller gave up.
             return self.dial_unsure();
@@ -745,7 +718,10 @@ impl Phone {
         }
     }
 
-    fn answered(&mut self, outcome: Outcome) {
+    pub(super) fn answered(&mut self, call: CallKey, outcome: Outcome) {
+        if call != self.calls.current {
+            return;
+        }
         match (outcome, &mut self.calls.phase) {
             (Outcome::Ok, _) => self.activate(),
             (Outcome::NoCarrier | Outcome::Busy | Outcome::NoAnswer, _) => {
@@ -781,9 +757,8 @@ impl Phone {
     }
 
     /// Brings our view in line with the modem's list of calls.
-    fn compare(&mut self, lines: &[String]) {
-        let listed = lines.iter().filter_map(|l| Listed::parse(l));
-        let (waiting, others): (Vec<_>, Vec<_>) = listed.partition(|c| c.status >= 4);
+    fn compare(&mut self, calls: Vec<Call>) {
+        let (waiting, others): (Vec<_>, Vec<_>) = calls.into_iter().partition(Call::is_waiting);
         let time = self.now.monotonic;
         let outgoing = match &mut self.calls.phase {
             Phase::Idle | Phase::Ended { .. } => return self.adopt(waiting, others),
@@ -798,7 +773,7 @@ impl Phone {
                 let mut all = waiting.iter().chain(&others);
                 let still_there = all.any(|c| {
                     c.incoming == was_incoming
-                        && (since.is_none() || c.status < 4)
+                        && (since.is_none() || !c.is_waiting())
                         && (c.number == *number || c.number.is_empty() || number.is_empty())
                 });
                 if still_there {
@@ -864,9 +839,9 @@ impl Phone {
             Some(call) => {
                 self.calls.absences = 0;
                 if let Phase::Outgoing { progress, .. } = &mut self.calls.phase {
-                    if call.status <= 1 {
+                    if call.is_connected() {
                         self.activate();
-                    } else if call.status == 3 && *progress != Progress::Alerting {
+                    } else if call.stage == Stage::Alerting && *progress != Progress::Alerting {
                         *progress = Progress::Alerting;
                         self.calls_changed();
                     }
@@ -911,15 +886,14 @@ impl Phone {
 
     /// Takes over a call that the modem has and this service does not know,
     /// such as one that outlived a restart.
-    fn adopt(&mut self, waiting: Vec<Listed>, others: Vec<Listed>) {
+    fn adopt(&mut self, waiting: Vec<Call>, others: Vec<Call>) {
         let started = self.now.wall;
-        if let Some(Listed {
-            number,
-            incoming,
-            status,
-        }) = others.into_iter().next()
-        {
-            self.enter(if status <= 1 {
+        if let Some(call) = others.into_iter().next() {
+            let is_connected = call.is_connected();
+            let Call {
+                number, incoming, ..
+            } = call;
+            self.enter(if is_connected {
                 Phase::Active {
                     number,
                     started,
@@ -938,28 +912,5 @@ impl Phone {
             self.calls.second.take_if(|s| !s.sent);
             self.offer(call.number);
         }
-    }
-}
-
-/// One voice call in `+CLCC`.
-struct Listed {
-    incoming: bool,
-    /// 0 active, 1 held, 2 dialling, 3 alerting, 4 incoming, 5 waiting.
-    status: u8,
-    number: String,
-}
-
-impl Listed {
-    fn parse(line: &str) -> Option<Self> {
-        let fields = fields(line);
-        let [_, direction, status, mode, _, ..] = fields.as_slice() else {
-            return None;
-        };
-        let status = status.parse().ok().filter(|s| *s <= 5)?;
-        (*mode == "0").then(|| Listed {
-            incoming: *direction == "1",
-            status,
-            number: clean_sender(fields.get(5).unwrap_or(&"")),
-        })
     }
 }

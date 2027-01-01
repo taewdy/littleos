@@ -151,6 +151,18 @@ pub struct Sharing {
     pub last_sent: Option<Time>,
 }
 
+impl Sharing {
+    /// When the last round was tried, or `None` if nobody knew or there was none.
+    ///
+    /// One second after the last success says only that it failed. A try that was
+    /// really one second later looks the same.
+    pub fn tried_at(&self) -> Option<Time> {
+        let failed = self.last_sent.and_then(|sent| sent.checked_add(1));
+        self.last_tried
+            .filter(|tried| is_known(*tried) && Some(*tried) != failed)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DataRequest {
     /// [ui, phone, location] Sorted by name. `after` is an offset.

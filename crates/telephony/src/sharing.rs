@@ -15,7 +15,7 @@ use littleos_abi::manifest::Program;
 use littleos_abi::notify;
 use littleos_proto::{
     DataReply, DataRequest, Fault, Fix, Id, Language, LocationReply, LocationRequest, MessageState,
-    PhoneReply, PhoneRequest, Settings, Sharing, Time, check,
+    PhoneReply, PhoneRequest, Settings, Sharing, Time, UNKNOWN_TIME, check, is_known,
 };
 
 /// Fits the phone service's outbox with room for the person's own messages.
@@ -71,6 +71,10 @@ pub struct Sharer {
     /// service started. Another number may be another person.
     numbers: BTreeMap<Id, String>,
     due_at: Option<u64>,
+    /// When this run began, and when its latest round was. Unlike the wall clock this
+    /// clock never jumps, so within a run it alone tells how long ago that was.
+    started: u64,
+    tried_at: Option<u64>,
     /// The person asked for a share that has not started yet.
     share_now: bool,
     /// Before the interval is over, because nothing could be queued.
@@ -111,6 +115,8 @@ fn certain(fault: Fault, otherwise: Fault) -> Fault {
 
 #[derive(Default)]
 struct Round {
+    /// When it was, as far as anything told. See `Sharer::time_of`.
+    time: Time,
     /// Messages without an outcome yet, and whom they are for.
     pending: Vec<(Id, Id)>,
     accepted: bool,
@@ -194,6 +200,8 @@ impl Sharer {
             cancel_at: Some(now.monotonic),
             numbers: BTreeMap::new(),
             due_at: None,
+            started: now.monotonic,
+            tried_at: None,
             share_now: false,
             retry_at: None,
             round: None,
@@ -222,6 +230,14 @@ impl Sharer {
         if self.round.is_some() {
             self.outcome_at = Some(now.monotonic);
         }
+        self.settle();
+    }
+
+    /// Call when the kernel signals `CLOCK_CHANGED`. By itself this starts no round:
+    /// it only works out again when the next one is due.
+    pub fn clock_changed(&mut self, now: Now) {
+        self.now = now;
+        self.schedule();
         self.settle();
     }
 
@@ -678,7 +694,11 @@ impl Sharer {
         self.schedule();
     }
 
-    /// Missed intervals lead to one message, not to one each.
+    /// Missed intervals lead to one message, not to one each. See "Location sharing" in
+    /// `docs/architecture/clock.md`.
+    ///
+    /// The result depends on when something was, not on when this is called. So no
+    /// change and no notification starts the wait again.
     fn schedule(&mut self) {
         self.due_at = self.sharing.as_ref().and_then(|s| {
             if !s.enabled || s.recipients.is_empty() {
@@ -687,16 +707,22 @@ impl Sharer {
             if self.share_now {
                 return Some(self.now.monotonic);
             }
+            let now = self.now;
             let interval = u64::from(s.interval_minutes) * 60;
-            let wait = match s.last_tried {
-                None => 0,
-                Some(last) => last
-                    .saturating_add(interval)
-                    .saturating_sub(self.now.wall)
-                    // The clock may have been set back.
-                    .min(interval),
+            let after = |from: u64| from.saturating_add(interval * SECOND);
+            let due = match (self.tried_at, s.last_tried) {
+                // Turned on, and nothing was sent yet.
+                (_, None) => now.monotonic,
+                (Some(at), _) => after(at),
+                // In an earlier run. However long ago, an interval from the start of
+                // this one is enough. That is all there is if the time is unknown.
+                (None, Some(last)) => {
+                    let wait = last.saturating_add(interval).saturating_sub(now.wall);
+                    let by_clock = now.monotonic.saturating_add(wait.saturating_mul(SECOND));
+                    let known = is_known(now.wall) && s.tried_at().is_some();
+                    after(self.started).min(if known { by_clock } else { u64::MAX })
+                }
             };
-            let due = self.now.monotonic.saturating_add(wait * SECOND);
             Some(self.retry_at.map_or(due, |at| due.min(at)))
         });
     }
@@ -777,11 +803,19 @@ impl Sharer {
 
     /// The network took the first text of this round.
     fn accepted(&mut self) {
-        let wall = self.now.wall;
+        let now = self.now;
+        let time = self.round.as_ref().map_or(UNKNOWN_TIME, |r| r.time);
         if let Some(sharing) = self.sharing.as_mut().filter(|s| s.enabled) {
-            sharing.last_sent = Some(wall);
-            // Not later than that, even if the clock was set back.
-            sharing.last_tried = sharing.last_tried.map(|t| t.min(wall));
+            // The try is never later than that, even if the clock was set back.
+            if is_known(now.wall) {
+                // It may have been unknown when this round began, and may have jumped.
+                let since = now.monotonic - self.tried_at.unwrap_or(now.monotonic);
+                sharing.last_tried = Some(now.wall.saturating_sub(since / SECOND));
+                sharing.last_sent = Some(now.wall);
+            } else {
+                sharing.last_tried = sharing.last_tried.map(|t| t.min(time));
+                sharing.last_sent = Some(time);
+            }
             self.store_times();
         }
     }
@@ -793,12 +827,26 @@ impl Sharer {
         self.notify();
     }
 
-    /// The time of this round. Later than the last success, because that is how
-    /// a round that nobody got is told from one that somebody got.
-    fn tried_now(&self) -> Option<Time> {
-        let sent = self.sharing.as_ref().and_then(|s| s.last_sent);
-        let after = sent.map_or(0, |t| t.saturating_add(1));
-        Some(self.now.wall.max(after))
+    /// The time now. If the clock does not know it, the satellites may.
+    fn time_of(&self, fix: &Option<Fix>) -> Time {
+        let told = [Some(self.now.wall), fix.as_ref().map(|f| f.time)];
+        let mut known = told.into_iter().flatten().filter(|t| is_known(*t));
+        known.next().unwrap_or(UNKNOWN_TIME)
+    }
+
+    /// Notes that a round is tried now. Its time is later than the last success,
+    /// because that is how a round that nobody got is told from one that somebody
+    /// got. One that is not known to be later is stored as a placeholder.
+    fn tried(&mut self, fix: &Option<Fix>) {
+        let time = self.time_of(fix);
+        self.tried_at = Some(self.now.monotonic);
+        if let Some(sharing) = &mut self.sharing {
+            let after = sharing.last_sent.map_or(0, |t| t.saturating_add(1));
+            sharing.last_tried = Some(time.max(after));
+        }
+        if let Some(round) = &mut self.round {
+            round.time = time;
+        }
     }
 
     /// The phone service answered `CancelQueued`.
@@ -847,10 +895,10 @@ impl Sharer {
                 }
                 share.recipients = sharing.recipients.iter().copied().collect();
                 self.sharing = Some(Sharing {
-                    last_tried: self.tried_now(),
                     last_sent: self.sharing.as_ref().and_then(|s| s.last_sent),
                     ..sharing
                 });
+                self.tried(&share.fix);
                 share.step = Step::Record;
             }
             (Step::Record, DataReply::Done) => share.step = Step::Contact,
@@ -913,16 +961,13 @@ impl Sharer {
         self.round = None;
         self.last_fault = share.fault;
         self.retry_at = Some(self.now.monotonic.saturating_add(SHARE_RETRY));
-        let tried = self.tried_now();
-        if let Some(sharing) = &mut self.sharing {
-            sharing.last_tried = tried;
-        }
+        self.tried(&share.fix);
         self.store_times();
     }
 }
 
-/// Readable without any service: coordinates, accuracy and local time. Always
-/// fits one SMS.
+/// Readable without any service: coordinates, accuracy and local time, or no time if
+/// the position came without one. Always fits one SMS.
 pub fn message_text(settings: &Settings, fix: &Fix) -> String {
     let degrees = |e6: i32| {
         let sign = if e6 < 0 { "-" } else { "" };
@@ -931,6 +976,15 @@ pub fn message_text(settings: &Settings, fix: &Fix) -> String {
     };
     let (latitude, longitude) = (degrees(fix.latitude_e6), degrees(fix.longitude_e6));
     let accuracy = fix.accuracy_m.min(99_999);
+    let mut text = match settings.language {
+        Language::English => {
+            format!("My location: {latitude}, {longitude} (within {accuracy} m)")
+        }
+        Language::Korean => format!("내 위치: {latitude}, {longitude} (오차 {accuracy}m)"),
+    };
+    if !is_known(fix.time) {
+        return text;
+    }
     let offset = i64::from(settings.utc_offset_minutes);
     // 9999-12-31. Keeps the date to ten characters.
     let time = fix.time.min(253_402_214_400) as i64 + offset * 60;
@@ -940,12 +994,10 @@ pub fn message_text(settings: &Settings, fix: &Fix) -> String {
     let sign = if offset < 0 { '-' } else { '+' };
     let zone = format!("UTC{sign}{:02}:{:02}", offset.abs() / 60, offset.abs() % 60);
     let when = format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} {zone}");
-    match settings.language {
-        Language::English => {
-            format!("My location: {latitude}, {longitude} (within {accuracy} m)\nAt {when}")
-        }
-        Language::Korean => {
-            format!("내 위치: {latitude}, {longitude} (오차 {accuracy}m)\n{when}")
-        }
-    }
+    text.push_str(match settings.language {
+        Language::English => "\nAt ",
+        Language::Korean => "\n",
+    });
+    text.push_str(&when);
+    text
 }

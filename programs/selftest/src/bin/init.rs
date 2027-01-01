@@ -100,6 +100,7 @@ fn own_limits() {
     expect!(rt::spawn(Program::Init), Err(Error::Busy));
     expect!(rt::spawn(Program::Data), Err(Error::Busy));
     expect!(refused(Syscall::Spawn, &[5]), failure(Error::BadArgument));
+    expect!(rt::set_wall_clock(1_900_000_000), Err(Error::Denied));
     expect!(rt::block_size(), Err(Error::Denied));
     expect!(rt::port_read(&mut byte), Err(Error::Denied));
     expect!(rt::reap_child(), Ok(None));

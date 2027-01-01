@@ -1,0 +1,16 @@
+#!/bin/sh
+# Keeps the one number this image may call, in memory, until the phone restarts.
+. /etc/test/modem.sh
+echo "Type the number of your second phone, like +61 and nine digits, then Return:"
+read -r number
+echo "The same again:"
+read -r again
+[ "$number" = "$again" ] || fail "the two are not the same"
+umask 077
+echo "$number" > $number_file
+if [ -e /run/test/started ]; then
+	allowed_number
+	echo "This number may be called."
+else
+	echo "Kept. It is checked before each call."
+fi

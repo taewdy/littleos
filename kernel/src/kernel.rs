@@ -4,6 +4,7 @@
 //! caller's registers here, changes some states, and `resume` picks who runs.
 //! User memory is only reached by walking the owner's own tables.
 
+use crate::clock::Clock;
 use crate::elf;
 use crate::frames::{FRAME, Frames};
 use crate::hardware::{Device, Devices, Hardware, Operation, Physical};
@@ -147,6 +148,8 @@ pub struct Kernel<'a, H, D> {
     tokens: u64,
     arrivals: u64,
     init_due: Option<u64>,
+    /// The time that phone has set.
+    clock: Clock,
     /// Who has had the CPU since `counted`.
     running: Option<usize>,
     /// Time up to which every `Watch` is right.
@@ -190,6 +193,7 @@ impl<'a, H: Hardware, D: Devices> Kernel<'a, H, D> {
             tokens: 0,
             arrivals: 0,
             init_due: None,
+            clock: Clock::UNSET,
             running: None,
             counted: 0,
             alarm: None,
@@ -335,8 +339,13 @@ impl<'a, H: Hardware, D: Devices> Kernel<'a, H, D> {
             }
             Syscall::Monotonic => Ok(Outcome::Return(self.hardware.now())),
             Syscall::WallClock => {
-                let time = self.hardware.wall_clock().ok_or(Error::Unavailable)?;
+                let time = self.wall_clock().ok_or(Error::Unavailable)?;
                 Ok(Outcome::Return(time))
+            }
+            Syscall::SetWallClock => {
+                allow(rights.clock)?;
+                self.set_wall_clock(x[0])?;
+                done
             }
             Syscall::Log => {
                 if x[1] > MAX_MESSAGE as u64 {
@@ -415,9 +424,9 @@ impl<'a, H: Hardware, D: Devices> Kernel<'a, H, D> {
             Syscall::BlockWrite => {
                 allow(rights.block)?;
                 let (sector, len) = self.check_transfer(me, x, false)?;
-                // Until records without a time are put in order (clock.md), a board
-                // that does not know the time stores nothing at all.
-                self.hardware.wall_clock().ok_or(Error::Unavailable)?;
+                // Until records without a time are put in order (clock.md), nothing
+                // is stored while the time is not known.
+                self.wall_clock().ok_or(Error::Unavailable)?;
                 self.operate(me, Operation::Write { sector, len }, x[1])
             }
             Syscall::BlockFlush => {
@@ -576,6 +585,22 @@ impl<'a, H: Hardware, D: Devices> Kernel<'a, H, D> {
     }
 
     // Time
+
+    /// For programs only, see `clock`. A time that was set counts for more than the
+    /// board's own clock, which is never written.
+    fn wall_clock(&self) -> Option<u64> {
+        self.clock
+            .read(self.hardware.now())
+            .or_else(|| self.hardware.wall_clock())
+    }
+
+    fn set_wall_clock(&mut self, seconds: u64) -> Result<(), Error> {
+        self.clock.set(seconds, self.hardware.now())?;
+        for program in [Program::Phone, Program::Location, Program::Ui] {
+            self.notify(program as usize, notify::CLOCK_CHANGED);
+        }
+        Ok(())
+    }
 
     fn deadline(&self, timeout: u64) -> Option<u64> {
         (timeout != FOREVER).then(|| self.hardware.now().saturating_add(timeout))
@@ -1061,7 +1086,7 @@ fn failure(error: Error) -> u64 {
 
 fn syscall(number: u64) -> Option<Syscall> {
     use Syscall::*;
-    const ALL: [Syscall; 20] = [
+    const ALL: [Syscall; 21] = [
         Exit,
         Yield,
         Monotonic,
@@ -1082,6 +1107,7 @@ fn syscall(number: u64) -> Option<Syscall> {
         PortWrite,
         Spawn,
         ReapChild,
+        SetWallClock,
     ];
     ALL.into_iter().find(|call| *call as u64 == number)
 }

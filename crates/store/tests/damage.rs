@@ -613,7 +613,7 @@ fn a_lost_deletion_does_not_overfill() {
             state: MessageState::Sent,
         },
     };
-    let mut times = 0..;
+    let mut times = KNOWN..;
     let mut fill = |store: &mut Store<Sim>| {
         let mut saved = 0;
         while let DataReply::Id(_) = ask(store, message(times.next().unwrap())) {
@@ -738,7 +738,7 @@ fn an_abandoned_compaction_is_not_recovered() {
             id,
             number: number.into(),
             text,
-            time: 1,
+            time: KNOWN + 1,
             state: MessageState::Sent,
         },
     };
@@ -911,7 +911,7 @@ fn the_end_of_a_region_is_marked_too() {
                 id: 0,
                 number: "000".into(),
                 text,
-                time: 1,
+                time: KNOWN + 1,
                 state: MessageState::Sent,
             };
             ask(&mut store, DataRequest::SaveMessage { message });
