@@ -8,7 +8,8 @@
 | `ui` shows an unknown time as unknown, never as 1970 | Yes. Pictures approved on 1 January 2027. The owner may still prefer other Korean words |
 | `phone` stores time 0 for what it cannot date, and keeps the service centre's time | Yes, as before |
 | **The kernel refuses `BlockWrite` while the time is not known** | Yes, for now. It goes away when the parts below are built |
-| `SetWallClock`, `CLOCK_CHANGED`, the time from the network | No |
+| `SetWallClock` and `CLOCK_CHANGED` in the kernel | Yes. Nobody calls it yet, and the programs ignore the notification. Proposed for a board with its own clock, such as `virt`: the time that was set counts from then on, the board's clock is never written, and it counts again after a restart of the phone |
+| The time from the network | No. Before `phone` sets the clock, the order of items without a time must be built: `phone` keeps what it could not store, with time 0, and would store it as soon as the time is known |
 | Order of items without a time in `data` | No. Today they would sink below everything else |
 | `location` by the monotonic clock | No. Today a round waits one interval, and any change starts the wait again |
 
