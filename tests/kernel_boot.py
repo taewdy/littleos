@@ -244,13 +244,44 @@ def lowered(tree_at, address):
     return code.ljust(0xC00, b"\0") + struct.pack("<2I", *LEVEL_2_ANSWERS)
 
 
-def loaded(scratch, image, address, tree, tree_at=TREE_AT, level_2=False):
+def mapped(tree_at, address, level):
+    """Code that starts the kernel with the MMU on, at EL1 or EL2. Every address up to
+    4 GiB is mapped to itself, so a kernel that did not look would run and write."""
+    table = 0x7F001000
+    # TCR: 39-bit addresses, 4 KiB pages, 36-bit physical. SCTLR: MMU and caches on.
+    control = {1: 1 << 32 | 1 << 23 | 25, 2: 0x80810019}[level]
+    data = (tree_at, address, table, control, 0xFF, 0x30C51835)
+    words = 12
+    # ldr x<n>, data[n]
+    code = [0x58000000 | (words + n) << 5 | n for n in range(6)]
+    code += [
+        register | (0x40000 if level == 2 else 0)
+        for register in (
+            0xD5182002,  # msr TTBR0, x2
+            0xD5182043,  # msr TCR, x3
+            0xD518A204,  # msr MAIR, x4
+        )
+    ]
+    code += [
+        0xD5033FDF,  # isb
+        0xD5181005 | (0x40000 if level == 2 else 0),  # msr SCTLR, x5
+        0xD61F0020,  # br x1
+    ]
+    assert len(code) == words
+    blocks = [n << 30 | (0x741 if level == 2 else 0x701) for n in range(4)]
+    start = struct.pack(f"<{words}I6Q", *code, *data)
+    return start.ljust(0x1000, b"\0") + struct.pack("<4Q", *blocks)
+
+
+def loaded(scratch, image, address, tree, tree_at=TREE_AT, level_2=False, mmu_level=None):
     """Start the `Image` at this address as a bootloader does: `x0` points to the
     device tree and the other registers are zero."""
     # ldr x0, tree; ldr x1, entry; br x1; nop; tree: .quad; entry: .quad
     jump = struct.pack("<4I2Q", 0x58000080, 0x580000A1, 0xD61F0020, 0xD503201F, tree_at, address)
     if level_2:
         jump = lowered(tree_at, address)
+    if mmu_level:
+        jump = mapped(tree_at, address, mmu_level)
     return [
         *place(scratch, "kernel", beside(image).read_bytes(), address),
         *place(scratch, "tree", tree, tree_at),
@@ -321,6 +352,44 @@ def read_screen(picture):
     return lines
 
 
+def check_silent_starts(image):
+    """Starts that end before Rust runs. All the kernel can show is a white band,
+    and not even that if the MMU is on. The rest stays as the bootloader left it."""
+    base, size = PICTURE
+    noise = random.Random(4).randbytes(size)
+    tree = phone(controller(), BANKS, HOLES)
+
+    def boot(name, address, band, mmu_level=None):
+        options = ",virtualization=on" if mmu_level == 2 else ""
+        with tempfile.TemporaryDirectory(prefix="los") as scratch:
+            scratch = Path(scratch)
+            devices = loaded(scratch, image, address, tree, mmu_level=mmu_level)
+            devices += place(scratch, "noise", noise, base)
+            devices += ["-qmp", f"unix:{scratch}/qmp,server=on,wait=off"]
+            with Machine(
+                image, name, 3072, devices=devices, start="none", options=options
+            ) as machine:
+                assert machine.idle() < IDLE_LIMIT
+                control = Control(scratch / "qmp")
+                # It sleeps in the kernel's own code, with the MMU as it was.
+                registers = control.send("human-monitor-command", **{"command-line": "info registers"})
+                at = int(re.search(r"PC=(\w+)", registers)[1], 16)
+                assert address <= at < address + 0x10000, registers
+                level = mmu_level or 1
+                assert f"EL{level}h" in registers, registers
+                kept = scratch / "kept"
+                control.send("pmemsave", val=base, size=size, filename=str(kept))
+                picture = kept.read_bytes()
+        assert not machine.serial() and "Taking exception" not in machine.trace(), name
+        assert not guest_errors(machine.trace()), guest_errors(machine.trace())[:5]
+        assert picture == b"\xff" * band + noise[band:], name
+
+    boot("screen-odd-start", 0x80080800, 4320 * 64)
+    for level in (1, 2):
+        boot(f"screen-mmu-level-{level}", 0x80080000, 0, mmu_level=level)
+    print("PASS a white band if it is too early for text, nothing if the MMU is on at EL1 or EL2")
+
+
 def check_screen(image):
     """What the kernel writes on a bootloader's picture, on the Pixel's memory."""
     described = {
@@ -375,30 +444,16 @@ def check_screen(image):
 
     other = {**described, "width": struct.pack(">I", 720)}
     shown, _, serial = boot("screen-other", other, lambda s: timer in s)
-    # Too early for text: a white band. The rest is as the bootloader left it.
-    with tempfile.TemporaryDirectory(prefix="los") as scratch:
-        scratch = Path(scratch)
-        tree = phone(controller(), BANKS, HOLES)
-        devices = loaded(scratch, image, 0x80080800, tree) + place(scratch, "noise", noise, base)
-        devices += ["-qmp", f"unix:{scratch}/qmp,server=on,wait=off"]
-        with Machine(image, "screen-odd-start", 3072, devices=devices, start="none") as machine:
-            assert machine.idle() < IDLE_LIMIT
-            kept = scratch / "kept"
-            Control(scratch / "qmp").send("pmemsave", val=base, size=size, filename=str(kept))
-            picture = kept.read_bytes()
-    assert not machine.serial() and not guest_errors(machine.trace())
-    assert picture == b"\xff" * (4320 * 64) + noise[4320 * 64 :]
-
     # It says so there, and draws nothing more. The rest runs on.
     assert [line for line in shown if line][-1] == "the device tree describes another picture", shown
     assert "Hello, LittleOS kernel!" in serial and "Hello, LittleOS kernel!" not in shown
     print("PASS text on the picture, pixel by pixel, also before a stop")
 
 
-def check_light(image):
-    """The build that restarts the machine 20 s after the greeting."""
+def check_light(images):
+    """The builds that restart the machine 20 s and 40 s after the greeting."""
 
-    def boot(name, firmware, level_2):
+    def boot(name, firmware, level_2, image=images / "light"):
         """Until QEMU ends by itself, which a restart does here, or the kernel
         says that there is none."""
         tree = phone(controller(), BANKS, HOLES, firmware=firmware)
@@ -407,7 +462,7 @@ def check_light(image):
             devices = loaded(Path(scratch), image, 0x80080000, tree, level_2=level_2)
             with Machine(image, name, 3072, devices=devices, start="none", options=options) as machine:
                 machine.wait(lambda s: GREETING in s, 20)
-                start, limit = time.monotonic(), 30
+                start, limit = time.monotonic(), 50
                 while machine.vm.poll() is None and b"no restart" not in machine.serial():
                     assert time.monotonic() - start < limit, machine.serial()
                     if b"failed" in machine.serial():
@@ -419,16 +474,23 @@ def check_light(image):
         assert not guest_errors(machine.trace()), guest_errors(machine.trace())[:5]
         return machine.serial().decode().removeprefix(GREETING.decode()), took, ended
 
-    waits = "restart in 20 s\nrestarting\n"
     for name, firmware, level_2 in (("hvc", "hvc", False), ("smc", "smc", True)):
-        said, took, ended = boot(f"light-{name}", firmware, level_2)
-        assert (said, ended) == (waits, 0) and 19.8 < took < 22, (name, said, took, ended)
+        times = []
+        for delay, image in ((20, "light"), (40, "light-40")):
+            said, took, ended = boot(f"{image}-{name}", firmware, level_2, images / image)
+            assert (said, ended) == (f"restart in {delay} s\nrestarting\n", 0), (name, said, ended)
+            assert delay - 0.2 < took < delay + 2, (name, delay, took)
+            times.append(took)
+        # What tells our restart from one that something else makes.
+        assert 19 < times[1] - times[0] < 21, (name, times)
+        print(f"PASS restart by {name.upper()} {times[0]:.1f} s and {times[1]:.1f} s after the greeting")
+    waits = "restart in 20 s\nrestarting\n"
     # Called with the other instruction, our own EL2 answers.
     said, took, ended = boot("light-returns", "hvc", True)
     assert (said, ended) == (waits + "the restart failed: -1\n", None) and took > 19.8, said
     said, _, ended = boot("light-none", None, False)
     assert (said, ended) == ("no restart: no PSCI in the device tree\n", None), said
-    print("PASS restart 20 s after the greeting by HVC and by SMC, and what is said without one")
+    print("PASS what is said when the restart fails, or there is none")
 
 
 def check_package():
@@ -443,8 +505,8 @@ def check_package():
         made = subprocess.check_output([*command, *output, tree], text=True)
         packed = Path(made.splitlines()[-1]).read_bytes()
         raw = (Path(scratch) / "kernel.Image").read_bytes()
-        light = [*command, "--features", "first-light", *output, tree]
-        subprocess.check_output(light)
+        for light in ("first-light", "first-light-40"):
+            subprocess.check_output([*command, "--features", light, *output, tree])
         for bad in (b"", b"text", trees[0][:-1], trees[0] + b"more"):
             tree.write_bytes(bad)
             result = subprocess.run([*command, *output, tree], capture_output=True, text=True)
@@ -545,7 +607,7 @@ class Control:
     def send(self, command, **arguments):
         self.write(command, **arguments)
         self.stream.flush()
-        self.finish()
+        return self.finish()
 
     def write(self, command, **arguments):
         """Queue a command. Each needs one `finish` later."""
@@ -557,7 +619,7 @@ class Control:
             if "error" in answer:
                 raise AssertionError(answer)
             if "return" in answer:
-                return
+                return answer["return"]
 
     def key(self, name, down):
         key = {"type": "qcode", "data": name}
@@ -1010,6 +1072,7 @@ IMAGES = {
     "screen": ("phone", ["screen"]),
     "pixel-like": ("selftest", ["screen", "trace"]),
     "light": ("phone", ["first-light"]),
+    "light-40": ("phone", ["first-light-40"]),
     "devices": ("devices", ["trace"]),
     "crash": ("crash", []),
     "hang": ("crash", ["trace"]),
@@ -1034,7 +1097,8 @@ def check_all(images):
     # Text on the picture and no clock, as on the Pixel.
     check_layout(images / "pixel-like", "pixel-like", clock=False)
     check_screen(images / "screen")
-    check_light(images / "light")
+    check_silent_starts(images / "screen")
+    check_light(images)
     check_devices(images / "devices")
     check_crash(images / "crash")
     check_hang(images / "hang")

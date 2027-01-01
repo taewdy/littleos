@@ -13,8 +13,14 @@ pub enum Conduit {
 /// Function number of SYSTEM_RESET. It takes no arguments and never returns.
 pub const SYSTEM_RESET: u64 = 0x8400_0009;
 
-/// From the greeting to the restart, in nanoseconds.
-pub const LIGHT_TIME: u64 = 20_000_000_000;
+/// From the greeting to the restart, in nanoseconds. There are two builds because
+/// something else, such as a watchdog, can also restart a phone after the same time
+/// every time. Only our own restart moves by the difference.
+pub const LIGHT_TIME: u64 = if cfg!(feature = "first-light-40") {
+    40_000_000_000
+} else {
+    20_000_000_000
+};
 
 /// What the device tree's `psci` node says. PSCI 0.1 has other function numbers,
 /// so only the later versions count.

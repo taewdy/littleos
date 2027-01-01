@@ -51,8 +51,8 @@ The kernel is linked as a position-independent executable. A few instructions at
 
 | At entry | Handling |
 | --- | --- |
-| EL1 | Required. At EL2 the kernel prints one line, if it can, and stops. It uses no EL2 or EL3 register and makes no hypervisor or firmware call |
-| MMU and data cache off | Required by the protocol [6]. If the MMU is on, stop |
+| EL1 | Required. At EL2 the kernel prints one line, if it can, and stops. The only register of EL2 it touches is `SCTLR_EL2`, read at EL2 to see whether the MMU is on. It makes no hypervisor or firmware call, apart from `first-light` |
+| MMU and data cache off | Required by the protocol [6]. If the MMU of the level we start at, EL1 or EL2, is on, stop and show nothing. At EL3 it is not looked at: no loader we know of starts a kernel there |
 | Instruction cache on or off | Both work. It is invalidated before use |
 | Stale lines in the data cache | The file part is clean, by the protocol. The rest is not. Memory that is not in the file is invalidated before the first write, and everything written with the MMU off is invalidated again before the MMU goes on |
 | `x0` | Device tree, 8-byte aligned, at most 2 MiB. The protocol does not promise that it is in memory and not only in a cache, so it is written back before it is read. If `x0` is 0, `virt` looks at the start of RAM, because the ELF start sets no `x0`. `pixel3a` stops |
@@ -93,7 +93,7 @@ The trees disagree about small things, so the board lists the firmware's own reg
 | Secure applications | `0x9e400000` to `0x9f800000` | The same | Yes |
 | Modem | `0x8b000000`, `0x9800000` long | The same, set by Google's own overlay for this phone [9] | No, from the tree |
 | Audio processor | `0x95800000` | The same, from that overlay [9] | No, from the tree |
-| Debug and crash logs | Not there | `0xa1800000` to `0xa1c11000`, in four regions, only in that overlay [9] | No, from the tree |
+| Debug and crash logs | `0xa1800000`, `0x411000` long, `no-map`, in one region (`sdm670-google-common.dtsi`, line 130) | The same range, in four regions, only in that overlay [9] | No, from the tree |
 | Frame buffer | `0x9c000000`, `0x2400000` long, `no-map` | The same address, not `no-map` | Yes |
 
 ## 4. GICv3
@@ -116,8 +116,8 @@ The trees disagree about small things, so the board lists the firmware's own reg
 - **Corners:** the panel's round corners may hide a few characters of the first and last lines.
 - **When:** also before the MMU is on, so an early stop is visible. Drawing goes through one bounds-checked type.
 - The panel must still be on after the bootloader leaves. This is **assumed**. If it is off, we see nothing.
-- **The panel may not show what we draw.** It is a command-mode panel [10]: it has its own copy of the picture, and the display hardware must send every change. It is **assumed** that the bootloader leaves that refreshing on. If not, a working kernel looks dead. That is why there is a `first-light` build (section 6a).
-- **Too early for text:** if the kernel lies at a wrong address, or something faults before Rust can run, a white band appears across the top. If the MMU is on at the start, nothing is shown, because a store could then go anywhere.
+- **The panel may not show what we draw.** It is a command-mode panel [10]: it has its own copy of the picture, and the display hardware must send every change. It is **assumed** that the bootloader leaves that refreshing on. If not, a working kernel looks dead. That is why there are `first-light` builds (section 6a).
+- **Too early for text:** if the kernel lies at a wrong address, or something faults before Rust can run, a white band appears across the top. If the MMU is on at the start, at EL1 or EL2, nothing is shown, because a store could then go anywhere.
 - The 480 x 800 interface is not drawn here. That is step 4.
 
 ## 6. Watchdog
@@ -135,13 +135,31 @@ It wakes the processor every 2 s, which costs battery. That is acceptable until 
 
 ## 6a. First light
 
-`--features first-light` restarts the phone 20 seconds after the greeting. A phone that does so has run this kernel, with a working timer and interrupt controller, whatever its screen shows.
+Two builds restart the phone after the greeting: `--features first-light` after 20 seconds and `--features first-light-40` after 40. Nothing else differs.
+
+**If the restart comes 20 s later with the second build, this kernel ran**, with a working timer and interrupt controller, whatever the screen shows. Equal times with one build prove nothing: a watchdog the bootloader left on also restarts the phone after the same time every time.
 
 - Only the timer's interrupt can trigger it.
-- It uses the standard firmware call PSCI `SYSTEM_RESET` (Arm DEN 0022), with the instruction that the device tree's `psci` node names. Google's tree names `smc` [2]. The watchdog is not used for this, because it may end in a crash-dump mode.
+- It uses the standard firmware call PSCI `SYSTEM_RESET` (Arm DEN 0022), with the instruction that the device tree's `psci` node names. Google's tree names `smc` [2].
 - If there is no such node, or the call returns, the kernel says so and runs on.
-- This is the only build that calls firmware. `tools/build.py` counts the `HVC` and `SMC` instructions in every kernel and refuses any other build that has one.
-- A crash or a bootloader that gives up also restarts a phone, but not after the same 20 seconds each time. So the time from start to restart must be measured, three times.
+- These are the only builds that call firmware. `tools/build.py` counts the `HVC` and `SMC` instructions in every kernel and refuses any other build that has one. A plain `cargo build` skips that check, so nothing built that way goes on a phone.
+
+**The call may not work on this phone.** Google's kernel has the `psci` node, but it restarts the phone in its own way: it replaces the PSCI restart (`msm-poweroff.c`, line 808 [11]), sets or clears the dump mode, and then lowers the power chip's hold signal. So nobody we know of has shown that `SYSTEM_RESET` restarts this phone. It may return, hang, or end in a crash-dump mode. The way out of the last two is to hold the power key until the phone restarts (assumed, to be tried in step 1).
+
+**A dark screen with no restart tells nothing.** A call that hangs or is refused then looks the same as a kernel that never ran.
+
+### Each try
+
+The [safety rules](pixel.md#safety-rules) come first: the way back tested, the owner's agreement, and a stop if a flag changed.
+
+1. In the bootloader, read the slot flags with `fastboot getvar all`.
+2. Run `fastboot boot` with the first-light image, and start the clock when it reports that it is done. The greeting cannot be seen on a dark screen, and it comes an unknown but short time later.
+3. Well before the restart is due, **hold volume-down**, and keep holding it until the bootloader appears. Otherwise Android starts and may change the slot flags itself, and then nobody can tell who changed them.
+4. Note the time when the phone restarts, which is when the screen changes or USB disconnects. Use the same sign every time.
+5. Read the slot flags again, **before Android starts**. If Android did start, this try says nothing about the flags.
+6. If nothing has happened after 90 s, hold the power key, with volume-down when the phone restarts. Write down what the screen and USB showed.
+
+Do this three times with each build. It counts if the times of one build agree within 2 s and the two builds differ by 20 s, give or take 2 s.
 
 ## 7. Packaging for `fastboot boot`
 
@@ -195,15 +213,16 @@ Each is written to fail first.
 And, once each:
 
 - **The Pixel's memory layout.** 3 GiB of QEMU RAM covers the Pixel's addresses. The `Image` is placed at `0x80080000` with a device tree written by the test: two separate banks, the regions above, and the frame buffer at `0x9c000000`. A few instructions made by the test set `x0`. The test puts a pattern in the holes first, runs the self-tests, then checks that the holes are unchanged and the greeting is on the screen.
-- `first-light` restarts QEMU by `HVC` and by `SMC`, 20 s after the greeting. A call that returns, and a tree without the node, are reported.
+- The `first-light` builds restart QEMU by `HVC` and by `SMC`, 20 s and 40 s after the greeting, and the two differ by 20 s. A call that returns, and a tree without the node, are reported.
 - The self-tests in a build with text on the picture and no clock, as on the Pixel.
 - An `Image` at an unusual address, to show that relocation works.
 - Damaged device trees: the kernel stops with its message and no guest error.
-- A start at EL2: the kernel stops.
+- A start at EL2: the kernel stops with its message.
+- A start with the MMU on, at EL1 and at EL2: the kernel sleeps, and neither the picture nor the serial port gets a byte.
 
 The two GIC versions run side by side, so there are at most two QEMUs. The full phone run comes last, by the tester.
 
-**QEMU cannot show:** cache faults, because it does not model caches. The hypervisor above us, secure firmware's hold on the GIC, the watchdog, the bootloader, or the panel.
+**QEMU cannot show:** cache faults, because it does not model caches. That includes a start with the MMU off but a data cache left dirty. What a real loader at EL2 would leave in its tables: the test maps every address to itself, so that a wrong store would be seen. The hypervisor above us, secure firmware's hold on the GIC, the watchdog, the bootloader, or the panel.
 
 ### For the reviewer
 
@@ -215,9 +234,9 @@ These parts run in QEMU, but QEMU cannot show whether they are right:
 4. **GICv3 order** (`gicv3.rs`, `gic.rs`): routing changed only with the groups off, waits for `RWP`, `ISB` before `DSB` after system register writes, and what the non-secure view ignores.
 5. **Fixups with the MMU off**: 101 addresses, all outside the code. The instruction cache is invalidated when the MMU goes on.
 6. **The watchdog** (`watchdog.rs`): only `RST` is ever written. Its layout is Linux's for the same family.
-7. **The first instructions** (`entry.rs`): the stack pointer, the early vectors and the white band, all before there is a stack.
+7. **The first instructions** (`entry.rs`): the stack pointer, the look at the MMU of EL1 or EL2, the early vectors and the white band, all before there is a stack. The early vectors do not catch a fault at EL2.
 8. **The priority mask** (`gicv3.rs`): what it reads if secure firmware keeps it low. Only the host tests show this case.
-9. **The firmware call** (`light.rs`): which registers it may change, and that only the `first-light` build has it.
+9. **The firmware call** (`light.rs`): which registers it may change, and that only the `first-light` builds have it.
 
 ## 10. Order of work
 
@@ -247,10 +266,11 @@ The kernel prints what it can. It never prints a serial number, the command line
 | Timer interrupt number | 19 | Yes, once it has fired |
 | Timer frequency | 19.2 MHz | Yes |
 | Watchdog left running, and its limit | Unknown | Yes |
-| The panel keeps showing what is drawn | Unknown | Any text at all. If there is none, `first-light` tells whether the kernel ran |
+| The panel keeps showing what is drawn | Unknown | Any text at all. If there is none, `first-light` can show that the kernel ran, but not that it did not (section 6a) |
 | The priority mask lets our interrupts through | Yes | Only if not |
-| `first-light` restarts 20 s after the greeting | Yes | "restart in 20 s", then the restart itself |
-| Slot flags the same before and after | Unknown | No. `fastboot getvar all`, without the serial number |
+| The restart comes 20 s later with `first-light-40` than with `first-light` | Yes, if the next line holds | "restart in 20 s" or "40 s", then the restart itself |
+| PSCI `SYSTEM_RESET` restarts this phone | Unknown. Google's kernel does not use it. It may return, hang or end in a dump mode | "restarting", and "the restart failed" if it returns |
+| Slot flags the same before and after | Unknown | No. `fastboot getvar all` in the bootloader, before Android starts, without the serial number |
 
 ## Sources
 
@@ -266,3 +286,4 @@ Linux and Google's kernel are GPL-2.0: facts only, no copied code. SHA-256 of wh
 8. QEMU `v11.1.0`: `hw/arm/virt.c`, `hw/arm/boot.c`.
 9. As 2: `arch/arm64/boot/dts/google/sdm670-b4s4-memory.dtsi`. SHA-256 `6da11b460efcb717953cf9b46c8c2d4525563e09af95dd7b77d570a5f6abf996`.
 10. As 2: `arch/arm64/boot/dts/google/dsi-panel-s6e3fa7-1080p-cmd.dtsi`, `qcom,mdss-dsi-panel-type = "dsi_cmd_mode"`. SHA-256 `61e52e1141ccc4bc38fb2a0660a401df317cb94e47e80ed0af52b4478802bdfe`.
+11. As 2: `drivers/power/reset/msm-poweroff.c`, lines 357 to 516 and 808. SHA-256 `666e887817ca6cb2063a424736fcb7a626868818686ba3e6c9d920e32e8113e7`. The `psci` node is in `sdm670.dtsi`, line 433.
