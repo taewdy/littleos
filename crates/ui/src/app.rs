@@ -28,8 +28,9 @@ use crate::time::{self, Moment};
 const MS: u64 = 1_000_000;
 /// How long a button on the lock screen has to be held.
 const HOLD: u64 = 600 * MS;
-/// A wish to end a call holds this long without a sign of success. That covers
-/// six hangs of the phone service in a row, with init's growing pauses.
+/// A wish to end a call holds this long without a sign of success. That
+/// leaves room for several hangs of the phone service in a row, with init's
+/// growing pauses.
 const WISH: u64 = 60 * SECOND;
 /// "No call" for this long, with a modem, is no longer a service that has just
 /// been started.

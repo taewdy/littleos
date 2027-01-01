@@ -3,7 +3,7 @@ Initial target: QEMU; ARM64 physical device TBD. Evaluate bootloader access, Lin
 
 See the [POC-001 handset shortlist and buying checks](reference/poc-001-handsets.md).
 
-On 31 December 2026 the owner chose a Pixel 3a as the first hardware. The [plan for a Pixel phone](architecture/pixel.md) is proposed.
+On 31 December 2026 the owner chose a Pixel 3a as the first hardware. The [plan for a Pixel phone](architecture/pixel.md) is proposed. An earlier [study of a Raspberry Pi 4B with a 4G modem board](reference/hardware-platform.md) is parked.
 
 ## Optional E Ink experiment (idea only)
 
