@@ -2,7 +2,9 @@
 use alloc::format;
 use alloc::string::String;
 
-use littleos_proto::{Language, Settings, Time};
+use littleos_proto::{Language, Settings, Time, is_known};
+
+use crate::strings::S;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Moment {
@@ -104,8 +106,21 @@ pub fn date(m: Moment, language: Language) -> String {
     }
 }
 
-/// For lists: the time today, then the day.
+/// The time of day of something that happened, or that nobody knows it.
+pub fn of_day(time: Time, s: &Settings) -> String {
+    if is_known(time) {
+        clock_line(local(time, s.utc_offset_minutes), s)
+    } else {
+        S::TimeUnknown.get(s.language).into()
+    }
+}
+
+/// For lists: the time today, then the day. While the time now is not known, a
+/// known time is given with its year.
 pub fn brief(time: Time, now: Time, s: &Settings) -> String {
+    if !is_known(time) {
+        return of_day(time, s);
+    }
     let (then, now) = (
         local(time, s.utc_offset_minutes),
         local(now, s.utc_offset_minutes),

@@ -12,7 +12,7 @@
 //! With `fault-small-disk` the disk also claims a transfer limit too small for
 //! the kernel, from boot.
 
-use crate::virt;
+use crate::pl011;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicU8, AtomicU32, Ordering::Relaxed};
 use littleos_kernel::devices::SLOTS;
@@ -27,12 +27,12 @@ static ORDERS: [AtomicU8; 128] = [const { AtomicU8::new(0) }; 128];
 /// Address of the available ring of queue 0, by slot.
 static RINGS: [AtomicU32; SLOTS] = [const { AtomicU32::new(0) }; SLOTS];
 
-pub(super) fn enable() {
+pub(crate) fn enable() {
     core::hint::black_box(&MARKER);
-    virt::enable_input();
+    pl011::enable_input();
 }
 
-pub(super) fn byte(byte: u8) {
+pub(crate) fn byte(byte: u8) {
     if byte == b'r' {
         ORDERS.iter().for_each(|order| order.store(0, Relaxed));
     } else if let Some(order) = ORDERS.get(usize::from(byte)) {
@@ -45,7 +45,7 @@ fn ordered(byte: u8) -> bool {
 }
 
 /// What the driver reads from a register of device type `device`.
-pub(super) fn read(device: u32, offset: usize, value: u32) -> u32 {
+pub(crate) fn read(device: u32, offset: usize, value: u32) -> u32 {
     const SIZE_MAX: u32 = 1 << 1;
     if !cfg!(feature = "fault-small-disk") || device != BLOCK {
         return value;
@@ -58,7 +58,7 @@ pub(super) fn read(device: u32, offset: usize, value: u32) -> u32 {
 }
 
 /// False if this write must not reach the device.
-pub(super) fn write(slot: usize, device: u32, offset: usize, value: u32) -> bool {
+pub(crate) fn write(slot: usize, device: u32, offset: usize, value: u32) -> bool {
     let (corrupt, swallow) = match device {
         GPU => (b'g', b'G'),
         BLOCK => (b'b', b'B'),

@@ -505,6 +505,8 @@ pub struct Phone {
     pub services: Services,
     pub now: u64,
     pub wall_offset: u64,
+    /// False if nobody has told the phone the time.
+    pub clock: bool,
     /// Requests are kept unanswered while this is set.
     pub silent: bool,
     /// Requests this picks are put in `held` instead of being answered.
@@ -522,6 +524,7 @@ impl Phone {
             services,
             now: 0,
             wall_offset: NOW,
+            clock: true,
             silent: false,
             hold_back: None,
             held: Vec::new(),
@@ -558,9 +561,47 @@ impl Phone {
         panic!("requests never stop");
     }
 
+    fn tell_time(&mut self) {
+        let wall = if self.clock {
+            self.wall_offset + self.now / SECOND
+        } else {
+            UNKNOWN_TIME
+        };
+        self.app.advance(self.now, wall);
+    }
+
+    /// The phone does not know the time, and did not when any of this happened.
+    /// Only the texts it received have one, if `stamped`.
+    pub fn forget_time(&mut self, stamped: bool) {
+        self.clock = false;
+        for m in &mut self.services.messages {
+            let received = matches!(
+                m.state,
+                MessageState::ReceivedUnread | MessageState::ReceivedRead
+            );
+            if !(received && stamped) {
+                m.time = UNKNOWN_TIME;
+            }
+        }
+        self.services
+            .calls
+            .iter_mut()
+            .for_each(|c| c.time = UNKNOWN_TIME);
+        let sharing = &mut self.services.sharing;
+        for time in [&mut sharing.last_tried, &mut sharing.last_sent] {
+            *time = time.map(|_| UNKNOWN_TIME);
+        }
+        self.app.notified(
+            notify::MESSAGES_CHANGED
+                | notify::CALLS_CHANGED
+                | notify::SHARING_CHANGED
+                | notify::SETTINGS_CHANGED,
+        );
+        self.wait(SECOND);
+    }
+
     pub fn tick(&mut self) {
-        self.app
-            .advance(self.now, self.wall_offset + self.now / SECOND);
+        self.tell_time();
         self.app.input(&[]);
         self.serve();
         self.draw();
@@ -587,8 +628,7 @@ impl Phone {
             .iter()
             .map(|&(kind, code, value)| InputEvent { kind, code, value })
             .collect();
-        self.app
-            .advance(self.now, self.wall_offset + self.now / SECOND);
+        self.tell_time();
         self.app.input(&events);
         self.serve();
         self.draw();

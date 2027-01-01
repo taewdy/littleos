@@ -115,6 +115,8 @@ Contacts are matched to numbers by `littleos_proto::number::same`. Until the SIM
 
 A sender or caller that `check::number` refuses is shown by its own name, or "Unknown" if empty. It offers no reply, call or saving, and says why.
 
+In the call list a number that nobody saved is never shortened, because it may be all that tells who called. If it does not fit beside its time, the time goes on the second line. An unknown time is always there. What is shown while the time is not known is in [clock.md](clock.md#what-each-program-does).
+
 While sharing is on, "Sharing location" is in the status bar of every lit screen, shortened to "Sharing" if a 12-hour clock or large counts leave no room.
 
 Unread texts and missed calls are counted beside the signal bars on every screen. Terminal says "2 new 1 missed", or only the sum ("3 new") when "Sharing location" leaves no room for that. Home and the lock screen say them in words in every appearance. Nothing pops up or moves.

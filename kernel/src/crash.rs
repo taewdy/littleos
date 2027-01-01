@@ -8,7 +8,7 @@
 //! | location | `3` | `7` |
 //! | ui | `4` | `8` |
 
-use crate::{System, virt};
+use crate::{System, pl011};
 use littleos_abi::manifest::Program;
 
 /// tools/build.py looks for this to tell the images apart.
@@ -16,7 +16,7 @@ static MARKER: [u8; 25] = *b"LITTLEOS CRASH TEST IMAGE";
 
 pub(super) fn enable() {
     core::hint::black_box(&MARKER);
-    virt::enable_input();
+    pl011::enable_input();
 }
 
 pub(super) fn byte(system: &mut System, byte: u8) {

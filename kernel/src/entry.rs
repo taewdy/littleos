@@ -1,19 +1,31 @@
 //! Entry points, exception vectors and address translation setup.
 //! System register fields are from Arm ARM DDI 0487, section D24.2.
 
-use crate::machine::Virt;
-use crate::virt;
+use crate::board;
+use crate::machine::Machine;
 use core::arch::asm;
+use core::ops::Range;
 use littleos_abi::Error;
 use littleos_kernel::frames::{FRAME, Frames};
 use littleos_kernel::kernel::Trap;
-use littleos_kernel::paging::{self, Access, BLOCK, Kind, attributes};
+use littleos_kernel::memory::Map;
+use littleos_kernel::paging::{self, Access, Kind, attributes};
 
-// SAFETY: The single CPU enters at _start at EL1 with interrupts masked and the
-// MMU off. The ELF loader provides zero-filled BSS and the linker reserves
-// 16-byte aligned stacks. The vector table has 16 entries of 128 bytes and is
-// 2 KiB aligned. Traps from EL0 always find SP_EL1 at __stack_top, because
-// kernel code returns to EL0 only through `restore`. The frame layout matches
+/// Where `kernel.ld` links the kernel.
+const LINKED_AT: u64 = 0x4020_0000;
+const _: () = assert!(LINKED_AT & 0xffff == 0 && LINKED_AT >> 32 == 0);
+
+// SAFETY: The single CPU enters at _start, and this stops at once if the MMU is
+// on or the file is not at a multiple of 4 KiB. Until Rust can run, a fault goes to
+// `early_vectors`, which need no stack and no corrected address. `adr` and `adrp` find every
+// address relative to the code. Memory after the file is ours up to
+// __image_end, which is in the header. It may be behind stale cache lines, so
+// they are dropped before the first store. BSS is then cleared, and each entry
+// of the relocation table, all of type R_AARCH64_RELATIVE (tools/build.py
+// checks), is applied before any Rust code runs. The linker reserves 16-byte
+// aligned stacks. The vector table has 16 entries of 128 bytes and is 2 KiB
+// aligned. Traps from EL0 always find SP_EL1 at __stack_top, because kernel code
+// returns to EL0 only through `restore`. The frame layout matches
 // `kernel::Frame`. Fatal vectors discard the interrupted context, switch to
 // their own stack and never return.
 core::arch::global_asm!(
@@ -21,13 +33,78 @@ core::arch::global_asm!(
     .section .text.boot, "ax"
     .global _start
 _start:
-    adrp x0, __stack_top
-    add x0, x0, :lo12:__stack_top
-    mov sp, x0
-    adrp x0, vectors
-    add x0, x0, :lo12:vectors
-    msr vbar_el1, x0
+    msr daifset, #15
+    // The boot protocol does not say which stack pointer is selected.
+    msr spsel, #1
+    // Set once something was shown, see `early`.
+    mov x21, xzr
+    // Kept from here on: the device tree and the exception level.
+    mov x19, x0
+    mrs x20, currentel
+    ubfx x20, x20, #2, #2
+    cmp x20, #1
+    b.ne 1f
+    // Nothing is shown: where a store would go is up to the loader's tables.
+    mrs x1, sctlr_el1
+    tbnz x1, #0, dead
+1:
+    adr x1, _start
+    sub x1, x1, #2048
+    tst x1, #4095
+    b.ne early
+    adrp x1, early_vectors
+    add x1, x1, :lo12:early_vectors
+    msr vbar_el1, x1
     isb
+    mrs x3, ctr_el0
+    ubfx x3, x3, #16, #4
+    mov x4, #4
+    lsl x4, x4, x3
+    adrp x1, __file_end
+    adrp x2, __image_end
+2:
+    dc ivac, x1
+    add x1, x1, x4
+    cmp x1, x2
+    b.lo 2b
+    dsb sy
+
+    adrp x1, __file_end
+    adrp x2, __bss_end
+    add x2, x2, :lo12:__bss_end
+    b 4f
+3:
+    stp xzr, xzr, [x1], #16
+4:
+    cmp x1, x2
+    b.lo 3b
+
+    adrp x1, __rela_start
+    add x1, x1, :lo12:__rela_start
+    adrp x2, __rela_end
+    add x2, x2, :lo12:__rela_end
+    adrp x3, __text_start
+    movz x4, #{linked_high}, lsl #16
+    sub x3, x3, x4
+    b 6f
+5:
+    ldp x5, x6, [x1], #16
+    ldr x7, [x1], #8
+    add x7, x7, x3
+    str x7, [x5, x3]
+6:
+    cmp x1, x2
+    b.lo 5b
+
+    adrp x1, __stack_top
+    add x1, x1, :lo12:__stack_top
+    mov sp, x1
+    adrp x1, vectors
+    add x1, x1, :lo12:vectors
+    msr vbar_el1, x1
+    isb
+    mov x0, x19
+    mov x1, x20
     bl {main}
     sub sp, sp, #288
     mov x0, sp
@@ -95,10 +172,24 @@ die:
     mrs x3, far_el1
     b {fatal}
 
+    // Something is wrong before Rust can run and say so. The MMU is off.
+early:
+    cbnz x21, dead
+    mov x21, #1
+    bl {early_sign}
+    // Nothing here can be trusted to run, not even to say so.
+dead:
+    wfi
+    b dead
+
     .macro fatal_vector number
     .balign 128
     mov x0, #\number
     b die
+    .endm
+    .macro early_vector
+    .balign 128
+    b early
     .endm
     .macro user_vector interrupt
     .balign 128
@@ -126,17 +217,64 @@ vectors:
     fatal_vector 13
     fatal_vector 14
     fatal_vector 15
+    .balign 2048
+early_vectors:
+    .rept 16
+    early_vector
+    .endr
     .balign 128
 
     .section .stack, "aw", %nobits
     .balign 16
     .space 65536
     "#,
+    linked_high = const LINKED_AT >> 16,
     main = sym crate::kernel_main,
     first = sym crate::first,
     trap = sym crate::user_trap,
     fatal = sym crate::fatal,
+    early_sign = sym early_sign,
 );
+
+/// Without a picture there is nowhere to show anything.
+#[cfg(not(feature = "screen"))]
+#[unsafe(naked)]
+extern "C" fn early_sign() {
+    core::arch::naked_asm!("ret")
+}
+
+/// A white band across the top of the picture. As in `picture::init`, lines the
+/// bootloader left in a cache go out first, or they could cover it later.
+///
+/// Only registers: there is no stack yet.
+#[cfg(feature = "screen")]
+#[unsafe(naked)]
+extern "C" fn early_sign() {
+    const START: u64 = board::SCREEN.address;
+    const SIZE: u64 = board::SCREEN.stride as u64 * 64;
+    const _: () = assert!(START & 0xffff == 0 && START >> 32 == 0 && SIZE >> 32 == 0);
+    core::arch::naked_asm!(
+        "movz x1, #{start}, lsl #16",
+        "movz x2, #{low}",
+        "movk x2, #{high}, lsl #16",
+        "add x2, x1, x2",
+        "mov x3, x1",
+        "2: dc civac, x3",
+        "add x3, x3, #16",
+        "cmp x3, x2",
+        "b.lo 2b",
+        "dsb sy",
+        "mov w4, #-1",
+        "3: str w4, [x1], #4",
+        "cmp x1, x2",
+        "b.lo 3b",
+        "dsb sy",
+        "ret",
+        start = const START >> 16,
+        low = const SIZE & 0xffff,
+        high = const SIZE >> 16,
+    )
+}
 
 unsafe extern "C" {
     static __text_start: u8;
@@ -146,50 +284,96 @@ unsafe extern "C" {
     static __image_end: u8;
 }
 
-pub(super) fn image_end() -> u64 {
-    &raw const __image_end as u64
+/// The kernel from its first instruction to the end of its stacks.
+pub(super) fn image() -> Range<u64> {
+    &raw const __text_start as u64..&raw const __image_end as u64
 }
 
-/// Identity mappings for the kernel image, RAM behind it and device registers.
+/// Identity mappings for the kernel image, usable RAM, the board's picture and
+/// device registers.
+/// Nothing else is mapped, so the holes in RAM cannot even be read ahead of time.
 pub(super) fn map_kernel(
-    memory: &mut Virt,
-    frames: &mut Frames,
-    ram_end: u64,
+    memory: &mut Machine,
+    tables: &mut Frames,
+    map: &Map,
+    controller: &[Range<u64>],
 ) -> Result<u64, Error> {
-    let root = paging::create(memory, frames).ok_or(Error::NoMemory)?;
+    let root = paging::create(memory, tables).ok_or(Error::NoMemory)?;
     let text = &raw const __text_start as u64..&raw const __text_end as u64;
     let data = &raw const __data_start as u64;
     let guard = &raw const __stack_guard as u64;
-    let mut at = text.start;
-    while at < ram_end {
-        let access = if text.contains(&at) {
+    for page in image().step_by(FRAME as usize) {
+        let access = if text.contains(&page) {
             Access::Execute
-        } else if at < data {
+        } else if page < data {
             Access::ReadOnly
         } else {
             Access::ReadWrite
         };
-        let bits = attributes(Kind::KernelMemory, access);
-        if at >= image_end() && at.is_multiple_of(BLOCK) && ram_end - at >= BLOCK {
-            paging::map_block(memory, frames, root, at, at, bits)?;
-            at += BLOCK;
-            continue;
+        if page != guard {
+            let bits = attributes(Kind::KernelMemory, access);
+            paging::map(memory, tables, root, page, page, bits)?;
         }
-        if at != guard {
-            paging::map(memory, frames, root, at, at, bits)?;
-        }
-        at += FRAME;
+    }
+    let bits = attributes(Kind::KernelMemory, Access::ReadWrite);
+    for range in map.usable() {
+        paging::map_range(memory, tables, root, range, bits)?;
+    }
+    #[cfg(feature = "screen")]
+    {
+        let picture = board::SCREEN.bytes();
+        let whole = picture.start..picture.end.next_multiple_of(FRAME);
+        let bits = attributes(Kind::KernelUncached, Access::ReadWrite);
+        paging::map_range(memory, tables, root, whole, bits)?;
     }
     let bits = attributes(Kind::Device, Access::ReadWrite);
-    for range in virt::REGISTERS {
-        for page in range.step_by(FRAME as usize) {
-            paging::map(memory, frames, root, page, page, bits)?;
-        }
+    for range in board::REGISTERS.iter().chain(controller) {
+        paging::map_range(memory, tables, root, range.clone(), bits)?;
     }
     Ok(root)
 }
 
-/// Turn on translation, caches and the restrictions on EL0.
+/// Take system errors, which are masked from the start, in kernel code too.
+/// Every entry from EL0 masks them again until the return.
+pub(super) fn allow_system_errors() {
+    // SAFETY: The vectors, their stack and the console are ready for one.
+    unsafe { asm!("dsb sy", "msr daifclr, #4", "isb", options(nostack)) };
+}
+
+/// Give `each` one address in every cache line of a range, between barriers.
+fn lines(range: Range<u64>, each: impl Fn(u64)) {
+    let sizes: u64;
+    // SAFETY: Reads a constant register.
+    unsafe { asm!("mrs {}, ctr_el0", out(reg) sizes, options(nomem, nostack)) };
+    let line = 4_u64 << (sizes >> 16 & 0xf);
+    crate::machine::barrier();
+    (range.start - range.start % line..range.end)
+        .step_by(line as usize)
+        .for_each(each);
+    crate::machine::barrier();
+}
+
+/// Forget what the caches hold of this range. Only while the MMU is off: then
+/// everything this kernel stored went to memory, past the caches. A copy in a
+/// cache is from the loader, and could hide or even overwrite it.
+pub(super) fn discard(range: Range<u64>) {
+    // SAFETY: The callers pass whole frames that only this kernel uses.
+    lines(range, |at| unsafe {
+        asm!("dc ivac, {}", in(reg) at, options(nostack, preserves_flags));
+    });
+}
+
+/// Write to memory what a loader may have left in the caches, and drop it there.
+/// Afterwards loads and stores past the caches see and change the only copy.
+pub(super) fn write_back(range: Range<u64>) {
+    // SAFETY: Changes no value that a program could read.
+    lines(range, |at| unsafe {
+        asm!("dc civac, {}", in(reg) at, options(nostack, preserves_flags));
+    });
+}
+
+/// Turn on translation, caches and the restrictions on EL0. Everything stored so
+/// far must have been given to [`discard`].
 pub(super) fn enable_mmu(root: u64) {
     // 39-bit lower range with 4 KiB pages, write-back inner shareable walks.
     // The upper range is disabled.
@@ -280,4 +464,11 @@ pub(super) fn probe() {
 pub(super) fn probe() {
     // SAFETY: Not safe at all. The write must fault, which is the test.
     unsafe { core::ptr::write_volatile((&raw const __text_start).cast_mut(), 0) };
+}
+
+/// Fault once more while stopping. Nothing is mapped at address 0.
+#[cfg(feature = "probe-halt")]
+pub(super) fn fault() {
+    // SAFETY: Not safe at all. The read must fault, which is the test.
+    unsafe { asm!("ldr xzr, [{}]", in(reg) 0_u64) };
 }

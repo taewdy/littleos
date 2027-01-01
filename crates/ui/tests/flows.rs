@@ -3271,6 +3271,269 @@ fn every_screen_fits_in_every_look() {
     }
 }
 
+/// Every place that shows a time says that it is unknown, or shows nothing, and
+/// never the time that stands for "unknown".
+#[test]
+fn an_unknown_time_is_never_shown_as_a_time() {
+    for (language, unknown) in [
+        (Language::English, "Time unknown"),
+        (Language::Korean, "시간 모름"),
+    ] {
+        for large_text in [true, false] {
+            for theme in [Theme::Dark, Theme::Light, Theme::Terminal] {
+                for (name, go) in journeys() {
+                    let what = format!("{name} {language:?} large {large_text} {theme:?}");
+                    let mut services = Services::lived_in();
+                    // One round went out, the next one failed.
+                    services.sharing = Sharing {
+                        enabled: true,
+                        recipients: vec![1],
+                        interval_minutes: 60,
+                        last_tried: Some(NOW),
+                        last_sent: Some(NOW),
+                    };
+                    let mut p = Phone::new(services);
+                    go(&mut p);
+                    p.on(name);
+                    p.services.settings = Settings {
+                        language,
+                        large_text,
+                        theme,
+                        clock_24h: false,
+                        utc_offset_minutes: 0,
+                    };
+                    p.forget_time(false);
+                    let texts = p.see().texts;
+                    // A clock, a date in 1970, or a day.
+                    for text in &texts {
+                        for bad in [
+                            "1970",
+                            "12:0",
+                            "AM",
+                            "PM",
+                            "오전",
+                            "오후",
+                            "January",
+                            " Jan",
+                            "1월",
+                            "Today",
+                            "오늘",
+                            "It is now",
+                            "지금 시각",
+                        ] {
+                            assert!(!text.contains(bad), "{what}: {text}");
+                        }
+                    }
+                    let says = texts.iter().filter(|t| t.contains(unknown)).count();
+                    let wanted = match name {
+                        "home" | "lock" => 1..=1,
+                        // Entries, bubbles, and the last round.
+                        "phone" | "messages" | "conversation" => 2..=20,
+                        "location" => 1..=1,
+                        _ => 0..=20,
+                    };
+                    assert!(wanted.contains(&says), "{what}: {texts:?}");
+                    for key in [UP, DOWN, DOWN] {
+                        check(&mut p, &what);
+                        p.key(key);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Who called is told by the number alone if nobody saved it.
+#[test]
+fn an_unknown_time_never_cuts_a_number_in_the_call_list() {
+    let longest = [
+        "888888888888888",
+        "+888888888888888",
+        "01088888888",
+        "0488888888",
+    ];
+    for (language, unknown) in [
+        (Language::English, "Time unknown"),
+        (Language::Korean, "시간 모름"),
+    ] {
+        for large_text in [true, false] {
+            for theme in [Theme::Dark, Theme::Light, Theme::Terminal] {
+                let mut services = Services::lived_in();
+                services.settings.language = language;
+                services.settings.large_text = large_text;
+                services.settings.theme = theme;
+                let mut calls = services.calls[..4].to_vec();
+                for (i, (call, number)) in calls.iter_mut().zip(longest).enumerate() {
+                    call.number = number.into();
+                    call.seconds = [0, 1260, 36_000, 0][i];
+                    call.kind = [
+                        CallKind::Rejected,
+                        CallKind::Incoming,
+                        CallKind::Outgoing,
+                        CallKind::Missed,
+                    ][i];
+                }
+                services.calls = calls;
+                let mut p = Phone::new(services);
+                p.key(SELECT);
+                p.on("phone");
+                p.forget_time(false);
+                let what = format!("{language:?} large {large_text} {theme:?}");
+                let texts = p.see().texts;
+                for number in [longest[0], longest[1], "010-8888-8888", "0488 888 888"] {
+                    assert!(texts.iter().any(|t| t == number), "{what}: {texts:?}");
+                }
+                // The second line may be shortened, but never the first.
+                for text in p.see().shortened {
+                    assert!(text.ends_with(unknown), "{what}: {text} is cut");
+                }
+                // All rows alike: the kind, the length if there is one, the time.
+                let ends = texts
+                    .iter()
+                    .filter(|t| t.ends_with(&format!(" · {unknown}")));
+                assert_eq!(ends.count(), 4, "{what}: {texts:?}");
+                assert!(!texts.iter().any(|t| t == unknown), "{what}: {texts:?}");
+                check(&mut p, &what);
+            }
+        }
+    }
+}
+
+/// The same with a known time, however long it is. Whatever else may be cut.
+#[test]
+fn a_known_time_never_cuts_an_unsaved_number_in_the_call_list() {
+    const DAY: u64 = 86_400;
+    let long_name = "Grandma Rose from the swimming club";
+    let mut moved = 0;
+    for language in [Language::English, Language::Korean] {
+        for large_text in [true, false] {
+            for theme in [Theme::Dark, Theme::Light, Theme::Terminal] {
+                for clock_24h in [true, false] {
+                    for ago in [60, DAY, 5 * DAY, 200 * DAY, 370 * DAY] {
+                        let mut services = Services::lived_in();
+                        services.settings = Settings {
+                            language,
+                            large_text,
+                            theme,
+                            clock_24h,
+                            utc_offset_minutes: 0,
+                        };
+                        services.contacts[0].name = long_name.into();
+                        let numbers = [
+                            DAD,
+                            "01088888888",
+                            "+61488888888",
+                            "888888888888888",
+                            "+888888888888888",
+                        ];
+                        let first = services.calls[0].clone();
+                        services.calls = numbers
+                            .iter()
+                            .enumerate()
+                            .map(|(i, number)| CallRecord {
+                                id: i as Id + 1,
+                                number: (*number).into(),
+                                kind: CallKind::Incoming,
+                                time: NOW - ago - i as u64,
+                                seconds: 36_000,
+                                ..first.clone()
+                            })
+                            .collect();
+                        let settings = services.settings;
+                        let mut p = Phone::new(services);
+                        p.key(SELECT);
+                        p.on("phone");
+                        let what = format!("{settings:?} {ago}");
+                        let d = p.see();
+                        for number in ["010-8888-8888", numbers[2], numbers[3], numbers[4]] {
+                            assert!(d.texts.iter().any(|t| t == number), "{what}: {number}");
+                            assert!(
+                                !d.shortened.iter().any(|t| t == number),
+                                "{what}: {number} is cut"
+                            );
+                        }
+                        // The saved name keeps its time beside it: no more than the
+                        // four numbers may have it below.
+                        let below = d.texts.iter().filter(|t| t.matches(" · ").count() == 2);
+                        let below = below.count();
+                        assert!(below <= 4, "{what}: {:?}", d.texts);
+                        assert!(d.shortened.iter().any(|t| t == long_name), "{what}");
+                        moved += below;
+                        check(&mut p, &what);
+                    }
+                }
+            }
+        }
+    }
+    assert!(moved > 0);
+}
+
+/// The failed round is one second later than the last good one, whatever that is.
+#[test]
+fn a_failed_round_without_a_time_is_told_without_one() {
+    for (language, wanted) in [
+        (
+            Language::English,
+            "The last try didn't go through. The phone will try again.",
+        ),
+        (
+            Language::Korean,
+            "마지막 시도에서 보내지 못했습니다. 다시 시도합니다.",
+        ),
+    ] {
+        for large_text in [true, false] {
+            for theme in [Theme::Dark, Theme::Light, Theme::Terminal] {
+                let mut services = Services::lived_in();
+                services.sharing.enabled = true;
+                services.sharing.recipients = vec![1];
+                services.location_fault = Some(Fault::Invalid);
+                let mut p = Phone::new(services);
+                p.keys(&[DOWN, DOWN, DOWN, SELECT]);
+                p.pick("Location sharing");
+                p.services.settings.language = language;
+                p.services.settings.large_text = large_text;
+                p.services.settings.theme = theme;
+                p.forget_time(false);
+                p.services.sharing.last_sent = Some(UNKNOWN_TIME);
+                p.services.sharing.last_tried = Some(UNKNOWN_TIME + 1);
+                p.app.notified(notify::SHARING_CHANGED);
+                p.wait(SECOND);
+                let said = p.see().texts.join(" ");
+                assert!(said.contains(wanted), "{said}");
+                check(&mut p, wanted);
+            }
+        }
+    }
+}
+
+/// A received text has the network's time although the phone has none.
+#[test]
+fn a_known_time_is_shown_in_full_while_now_is_unknown() {
+    let mut p = lived_in();
+    p.keys(&[DOWN, SELECT, DOWN, DOWN, SELECT]);
+    p.on("conversation");
+    p.forget_time(true);
+    let texts = p.see().texts;
+    assert!(texts.iter().any(|t| t.contains("Dec 2026")), "{texts:?}");
+    // Up to the text that was sent before.
+    p.keys(&[UP, UP, UP, UP, UP]);
+    p.sees("Time unknown · Sent");
+    // Nothing on the screen changes with the minute, so it sleeps on.
+    let mut q = lived_in();
+    q.forget_time(true);
+    q.app.input(&[]);
+    q.draw();
+    let before = q.pixels.clone();
+    q.clock = true;
+    // The next notification or key brings the time.
+    q.key(DOWN);
+    assert!(
+        q.pixels != before && q.shows("09:4") && !q.shows("Time unknown"),
+        "the clock appears once it is known: {:?}",
+        q.see().texts
+    );
+}
+
 /// A text or missed call is noticed on whatever screen the person is on.
 #[test]
 fn unread_and_missed_show_on_every_screen() {

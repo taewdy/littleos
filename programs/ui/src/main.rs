@@ -62,7 +62,8 @@ impl Phone {
     }
 
     fn tell_time(&mut self) {
-        self.app.advance(rt::monotonic(), rt::wall_clock());
+        let wall = rt::wall_clock().unwrap_or(rt::proto::UNKNOWN_TIME);
+        self.app.advance(rt::monotonic(), wall);
     }
 
     /// Handles input and carries requests, one at a time, until none is left.

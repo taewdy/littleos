@@ -2,18 +2,18 @@
 
 pub const FRAME: u64 = 4096;
 
-/// How the RAM after the kernel image is managed.
+/// How a stretch of RAM, holes included, is managed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Layout {
     pub frames: usize,
-    /// Bytes at the start that hold the allocator's bitmap.
+    /// Bytes of the allocator's bitmap.
     pub bitmap: u64,
 }
 
-/// `None` if RAM ends before the image or leaves no room for programs. Both
-/// addresses are multiples of [`FRAME`].
-pub fn layout(image_end: u64, ram_end: u64) -> Option<Layout> {
-    let room = ram_end.checked_sub(image_end)?;
+/// `None` if there is no room for the bitmap and programs. Both addresses are
+/// multiples of [`FRAME`].
+pub fn layout(start: u64, end: u64) -> Option<Layout> {
+    let room = end.checked_sub(start)?;
     let frames = usize::try_from(room / FRAME).ok()?;
     let bitmap = (words(frames) * 8) as u64;
     (bitmap < room).then_some(Layout { frames, bitmap })
@@ -43,6 +43,32 @@ impl<'a> Frames<'a> {
             used,
             free: count,
             next: 0,
+        }
+    }
+
+    /// As `new`, but no frame is free until [`add`](Self::add) says so. For RAM
+    /// with holes.
+    pub fn none(base: u64, count: usize, used: &'a mut [u64]) -> Self {
+        let mut frames = Frames::new(base, count, used);
+        frames.used.fill(u64::MAX);
+        frames.free = 0;
+        frames
+    }
+
+    /// Free the frames that lie wholly in this range and are in use. By words:
+    /// before the MMU is on, every access goes to memory.
+    pub fn add(&mut self, start: u64, end: u64) {
+        let first = start.saturating_sub(self.base).div_ceil(FRAME);
+        let last = (end.saturating_sub(self.base) / FRAME).min(self.count as u64);
+        let mut index = first;
+        while index < last {
+            let next = (index / 64 + 1) * 64;
+            let until = next.min(last);
+            let bits = (u64::MAX >> (64 - (until - index))) << (index % 64);
+            let word = &mut self.used[index as usize / 64];
+            self.free += (*word & bits).count_ones() as usize;
+            *word &= !bits;
+            index = until;
         }
     }
 

@@ -213,11 +213,12 @@ fn timeouts() {
         let took = rt::monotonic() - start;
         expect!(took >= wait && took < wait + millis(500), true);
     }
-    // 2025 to 2100: the wall clock is set and in UTC seconds.
-    expect!(
-        (1_735_689_600..4_102_444_800).contains(&rt::wall_clock()),
-        true
-    );
+    // 2025 to 2100: the wall clock is set and in UTC seconds. A board without one
+    // says so. tests/kernel_boot.py checks which boards do.
+    match rt::wall_clock() {
+        Some(time) => expect!((1_735_689_600..4_102_444_800).contains(&time), true),
+        None => rt::log!("no clock"),
+    }
 }
 
 /// Every register the ABI promises to keep, across a call that blocks.

@@ -7,7 +7,7 @@ use littleos_proto::{
     CallRecord, CallState, Contact, DataReply, DataRequest, Fault, Id, Language, LocationReply,
     LocationRequest, MAX_CONTACTS, MAX_NAME_CHARS, MAX_NUMBER_CHARS, MAX_TEXT_CHARS, Message,
     MessageState, Network, PhoneReply, PhoneRequest, Registration, Settings, Sharing, Theme,
-    Thread, check, number::same as same_line,
+    Thread, check, is_known, number::same as same_line,
 };
 
 use crate::canvas::Canvas;
@@ -294,6 +294,8 @@ pub struct Description {
     pub texts: Vec<String>,
     /// Fixed wording that was shortened to fit. Should always be empty.
     pub cut: Vec<String>,
+    /// Everything that was shortened, in full.
+    pub shortened: Vec<String>,
 }
 
 /// How a call that shall end began, or that it was answered.
@@ -513,8 +515,8 @@ impl App {
 
     // What the program around the interface calls
 
-    /// Tells the time: monotonic nanoseconds and Unix seconds. Call this
-    /// before anything else after each wake-up, and `input` next.
+    /// Tells the time: monotonic nanoseconds and Unix seconds, or
+    /// `UNKNOWN_TIME`. Call this before anything else after each wake-up, and `input` next.
     pub fn advance(&mut self, monotonic: u64, wall: u64) {
         // Three centuries is enough, and leaves room to add any delay.
         self.now = self.now.max(monotonic.min(u64::MAX / 2));
@@ -546,7 +548,8 @@ impl App {
         next.extend([self.phone_checked + self.poll_interval()]);
         next.extend(self.to_mark().and_then(|r| self.mark_wait(&r)));
         if self.screen_on {
-            next.push(self.now + (60 - self.wall % 60) * SECOND);
+            // Without a clock on the screen nothing changes with the minute.
+            next.extend(is_known(self.wall).then(|| self.now + (60 - self.wall % 60) * SECOND));
             next.extend(self.sleep_after().map(|s| self.active_at + s));
             if self.closes_itself() {
                 next.push(self.call_since + ENDED);
@@ -729,6 +732,7 @@ impl App {
                 .collect(),
             texts: self.view.said.clone(),
             cut: self.view.cut.clone(),
+            shortened: self.view.shortened.clone(),
         }
     }
 
@@ -748,8 +752,9 @@ impl App {
         s.get(self.settings().language)
     }
 
-    pub(crate) fn local_now(&self) -> Moment {
-        time::local(self.wall, self.settings().utc_offset_minutes)
+    /// `None` while the time is not known.
+    pub(crate) fn local_now(&self) -> Option<Moment> {
+        is_known(self.wall).then(|| time::local(self.wall, self.settings().utc_offset_minutes))
     }
 
     pub(crate) fn feed(&self, topic: Topic) -> &Feed {

@@ -1004,6 +1004,28 @@ fn clocks_and_log() {
     assert_eq!(r.k.hardware.log, b"hi");
 }
 
+/// Remove this together with the check in `Syscall::BlockWrite` when clock.md is
+/// built, not before.
+#[test]
+fn a_board_that_does_not_know_the_time_stores_nothing() {
+    let mut r = rig_with(Phone {
+        disk: Some(std::vec![7; 2 * 512]),
+        ..Phone::default()
+    });
+    r.k.hardware.wall = None;
+    let unknown = err(Error::Unavailable);
+    assert_eq!(r.call(Data, Syscall::WallClock, &[]), unknown);
+    assert_eq!(r.call(Data, Syscall::BlockWrite, &[0, DATA, 512]), unknown);
+    assert!(r.k.devices.started.is_empty());
+    // Reading does no harm.
+    r.issue(Data, Syscall::BlockRead, &[1, DATA, 512]);
+    r.k.devices.complete(Device::Block, Ok(()));
+    assert_eq!(r.result(Data), 0);
+    r.k.hardware.wall = Some(1_800_000_000);
+    r.issue(Data, Syscall::BlockWrite, &[0, DATA, 512]);
+    assert!(r.blocked(Data));
+}
+
 #[test]
 fn disk_transfers_block_only_the_caller() {
     let mut r = rig_with(Phone {

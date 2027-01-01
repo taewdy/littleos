@@ -17,8 +17,8 @@ pub trait Physical {
 pub trait Hardware: Physical {
     /// Nanoseconds since boot.
     fn now(&self) -> u64;
-    /// Unix seconds, UTC.
-    fn wall_clock(&self) -> u64;
+    /// Unix seconds, UTC, if the time is known.
+    fn wall_clock(&self) -> Option<u64>;
     /// Debug text. Discarded unless this is a trace build.
     fn log(&mut self, text: &[u8]);
     /// Use this translation root and address space ID from now on.
