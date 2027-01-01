@@ -193,8 +193,13 @@ impl Rig {
     }
 
     fn run(&mut self) {
+        // Ends a mistake that sends for ever, before it fills the memory.
+        let mut steps = 0;
         loop {
-            while self.step() {}
+            while self.step() {
+                steps += 1;
+                assert!(steps < 1000, "never ends");
+            }
             if !std::mem::take(&mut self.news) {
                 break;
             }

@@ -65,6 +65,9 @@ impl Service {
                 if bits & (notify::CONTACTS_CHANGED | notify::SHARING_CHANGED) != 0 {
                     self.sharer.data_changed(now());
                 }
+                if bits & notify::CLOCK_CHANGED != 0 {
+                    self.sharer.clock_changed(now());
+                }
                 if bits & notify::MESSAGES_CHANGED != 0 {
                     self.sharer.phone_changed(now());
                 }
