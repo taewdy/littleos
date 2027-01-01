@@ -50,7 +50,7 @@ The UTC offset stays the person's own setting.
 | Program | While the time is unknown | When it becomes known |
 | --- | --- | --- |
 | `phone` | Works as usual; its waits use the monotonic clock. A received text keeps the service centre's time, as it does today. A sent text, a call, and a text without a time stamp are stored with time 0 | Stamps new items. Leaves the old ones alone |
-| `data` | Accepts time 0 as "unknown" and orders by arrival, see below | Nothing |
+| `data` | Takes 0 and any other time before 2020 as "unknown" and orders by arrival, see below | Nothing |
 | `location` | Schedules by monotonic time, see below | Schedules again, once |
 | `ui` | Shows no clock and no date, only "Time unknown" on the home and lock screens. In Korean: "시간 모름". The time-zone screen shows no example. The length of a call is right | Draws the clock |
 
