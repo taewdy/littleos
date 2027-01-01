@@ -183,6 +183,17 @@ Grouping is computed on reading and is not part of the format. `crates/proto/src
 
 Country codes come from the ITU-T [List of Recommendation ITU-T E.164 assigned country codes](https://www.itu.int/dms_pub/itu-t/opb/sp/t-sp-e.164d-2016-pdf-e.pdf), position on 15 December 2016, SHA-256 `c52a37282b51777656f18b5200de3433b8af5985384037d4c5dd963424955ce2`.
 
+## Order
+
+Lists are ordered by time and then by ID, latest first. The order is computed on reading and is not part of the format.
+
+A stored time of 0 means that nobody knew the time. This was always a valid value, so version 1 stays as it is. Such an item counts as being as late as the latest item of its kind with a smaller ID, or as 0 if there is none. Messages and calls are two kinds: neither moves the other. "Latest" looks at all messages, not only those of the same conversation, so that one order holds for conversations and for the list of them. [clock.md](clock.md) gives the reason for the rule.
+
+- IDs only grow, so a new item without a time is on top of its lists.
+- Items that have a time keep the order among themselves that they always had.
+- Only 0 is unknown here. Any other number is taken as it is, also one before 2020, which the interface shows as unknown.
+- **An item without a time can move when another one goes.** With the times 100, 500, 0 and 300 in the order of saving, the third counts as 500 and is above the fourth. Once the second is deleted, it counts as 100 and is below it. The second may belong to another conversation. The same happens when the call log gives up its oldest calls, when damage costs an item, and when an item is saved again with another time. It needs times that go back: if each item is at least as late as all before it, nothing else moves.
+
 ## Compatibility rules
 
 - The disk header's magic and version field keep their place in every future version.

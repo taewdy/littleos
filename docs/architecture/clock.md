@@ -9,7 +9,7 @@
 | `phone` stores time 0 for what it cannot date, and keeps the service centre's time | Yes, as before |
 | **The kernel refuses `BlockWrite` while the time is not known** | Yes, for now. It goes away when the parts below are built |
 | `SetWallClock`, `CLOCK_CHANGED`, the time from the network | No |
-| Order of items without a time in `data` | No. Today they would sink below everything else |
+| Order of items without a time in `data` | Yes, as recommended, so that it can be tried. See "Order" in [storage-format.md](storage-format.md#order), also for when such an item can move |
 | `location` by the monotonic clock | No. Today a round waits one interval, and any change starts the wait again |
 
 It changes `crates/abi`, the kernel, `phone`, `location`, `data`, `ui` and the simulator. Related: [Pixel plan](pixel.md), [data format](storage-format.md), MSG-001, TEL-001, LOC-001.
