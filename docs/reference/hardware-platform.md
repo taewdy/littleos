@@ -1,8 +1,10 @@
-# First hardware platform
+# Raspberry Pi 4B as a first platform (parked)
+
+**Superseded on 31 December 2026:** the owner chose a [Pixel 3a](../architecture/pixel.md) instead. Buy nothing from this page. It is kept for its findings on modules and Australian networks; its advice against handsets, its choice and its plan no longer apply.
 
 Research snapshot from 26 December 2026 for roadmap step 5. Nothing has been bought or tested. Emulator and document evidence only.
 
-**Decision:** the project owner approved the Raspberry Pi 4B with a SIM7600G-H board as the first hardware on 26 December 2026. Nothing is to be bought until steps 1 and 2 of the plan pass.
+**Decision at the time:** the project owner approved the Raspberry Pi 4B with a SIM7600G-H board as the first hardware on 26 December 2026. Nothing is to be bought until steps 1 and 2 of the plan pass.
 
 ## Choice
 
