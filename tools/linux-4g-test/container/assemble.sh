@@ -132,7 +132,7 @@ if [ "$variant" = call ]; then
 fi
 cp /kernel/boot/vmlinuz /out/vmlinuz
 cat /out/vmlinuz "/out/$name.dtb" > /kernel-dtb
-rm -rf $root/dev/* $root/tmp/*
+rm -rf "${root:?}"/dev/* "${root:?}"/tmp/*
 find $root -exec touch -h -d @0 {} +
 (cd $root && find . | LC_ALL=C sort | cpio -o -H newc --reproducible 2> /dev/null | gzip -n -6 > /initramfs)
 mkbootimg-osm0sis --header_version 0 --pagesize 4096 --base 0 --kernel_offset 0x8000 \
