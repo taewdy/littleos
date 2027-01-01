@@ -201,7 +201,7 @@ fn process_starts_with_clean_registers_and_zeroed_memory() {
 #[test]
 fn unknown_syscalls_fail_and_registers_survive() {
     let mut r = rig();
-    for number in [20, 21, 255, 1 << 32, u64::MAX] {
+    for number in [21, 22, 255, 1 << 32, u64::MAX] {
         r.on(Ui);
         let mut f = r.f;
         f.x = core::array::from_fn(|i| 1000 + i as u64);
@@ -1004,6 +1004,175 @@ fn clocks_and_log() {
     assert_eq!(r.k.hardware.log, b"hi");
 }
 
+const FIRST: u64 = 1_577_836_800;
+const LAST: u64 = 4_102_444_799;
+const SECOND: u64 = 1_000_000_000;
+
+impl Rig {
+    /// What the next `Receive` finds pending.
+    fn pending(&mut self, p: Program) -> Option<u64> {
+        let got = self.call(p, Syscall::Receive, &[DATA, 8, 0]);
+        if got == err(Error::TimedOut) {
+            return None;
+        }
+        assert_eq!((got, self.f.x[1]), (0, KERNEL_SENDER));
+        Some(self.f.x[2])
+    }
+    /// For a board with a clock of its own, and one without.
+    fn with_clock(own: Option<u64>) -> Rig {
+        let mut r = rig();
+        r.k.hardware.wall = own;
+        r
+    }
+}
+
+#[test]
+fn only_phone_sets_the_clock_and_only_to_a_possible_time() {
+    for own in [None, Some(1_800_000_000)] {
+        let mut r = Rig::with_clock(own);
+        let before = own.map_or(err(Error::Unavailable), |time| time as i64);
+        for p in Program::ALL {
+            // Nobody else learns whether the time would have been good.
+            for time in [0, FIRST - 1, FIRST, 1_900_000_000, LAST, LAST + 1, u64::MAX] {
+                let want = if p != Phone_ {
+                    Error::Denied
+                } else if (FIRST..=LAST).contains(&time) {
+                    continue;
+                } else {
+                    Error::BadArgument
+                };
+                let got = r.call(p, Syscall::SetWallClock, &[time]);
+                assert_eq!(got, err(want), "{p:?} {time}");
+            }
+        }
+        for p in Program::ALL {
+            assert_eq!(r.call(p, Syscall::WallClock, &[]), before);
+            assert_eq!(r.pending(p), None, "{p:?}");
+        }
+        for time in [FIRST, LAST, 1_900_000_000, FIRST] {
+            assert_eq!(r.call(Phone_, Syscall::SetWallClock, &[time]), 0);
+            assert_eq!(r.call(Phone_, Syscall::WallClock, &[]), time as i64);
+        }
+    }
+}
+
+#[test]
+fn whoever_shows_or_uses_the_time_hears_that_it_was_set() {
+    let mut r = rig();
+    // One sleeps, one is ready, and one waits for an answer of the caller's.
+    r.issue(Location, Syscall::Receive, &[DATA, 8, FOREVER]);
+    let token = r.rendezvous(1);
+    assert!(r.blocked(Location));
+    assert_eq!(r.call(Phone_, Syscall::SetWallClock, &[1_900_000_000]), 0);
+    assert_eq!(r.result(Location), 0);
+    assert_eq!((r.f.x[1], r.f.x[2]), (KERNEL_SENDER, notify::CLOCK_CHANGED));
+    assert!(r.blocked(Ui));
+    assert_eq!(r.call(Phone_, Syscall::Reply, &[token, DATA, 0]), 0);
+    for (p, hears) in [(Init, false), (Data, false), (Phone_, true), (Ui, true)] {
+        let want = hears.then_some(notify::CLOCK_CHANGED);
+        assert_eq!(r.pending(p), want, "{p:?}");
+        assert_eq!(r.pending(p), None, "{p:?}");
+    }
+    // Also if the time is the same, and without somebody who should hear it.
+    r.kill(Ui);
+    assert_eq!(r.reap().unwrap().0, Ui as u32);
+    let same = r.call(Phone_, Syscall::WallClock, &[]) as u64;
+    assert_eq!(r.call(Phone_, Syscall::SetWallClock, &[same]), 0);
+    assert_eq!(r.pending(Location), Some(notify::CLOCK_CHANGED));
+    assert_eq!(r.call(Init, Syscall::Spawn, &[Ui as u64]), 0);
+    assert_eq!(r.pending(Ui), None);
+}
+
+#[test]
+fn a_clock_that_was_set_keeps_running_whoever_restarts() {
+    for own in [None, Some(1_800_000_000)] {
+        let mut r = Rig::with_clock(own);
+        r.on(Phone_);
+        // Not at the start of a second.
+        r.k.hardware.time = 3 * SECOND + 400_000_000;
+        assert_eq!(r.call(Phone_, Syscall::SetWallClock, &[LAST]), 0);
+        r.k.hardware.time += SECOND - 1;
+        assert_eq!(r.k.wall_clock(), Some(LAST));
+        r.k.hardware.time += 1;
+        // What nobody can set can still come to pass.
+        assert_eq!(r.k.wall_clock(), Some(LAST + 1));
+        assert_eq!(r.call(Phone_, Syscall::SetWallClock, &[1_900_000_000]), 0);
+        let set = r.k.hardware.time;
+        for p in [Phone_, Ui, Location, Data] {
+            r.kill(p);
+            assert_eq!(r.reap().unwrap().0, p as u32);
+            assert_eq!(r.call(Init, Syscall::Spawn, &[p as u64]), 0);
+        }
+        r.kill(Init);
+        r.k.hardware.time += 3600 * SECOND;
+        r.on(Phone_);
+        let passed = (r.k.hardware.time - set) / SECOND;
+        assert!(passed >= 3600);
+        let want = 1_900_000_000 + passed;
+        assert_eq!(r.call(Phone_, Syscall::WallClock, &[]) as u64, want);
+    }
+}
+
+/// The same work with and without somebody moving the clock: every alarm the kernel
+/// asks for, every end and every result must be the same at the same moment.
+#[test]
+fn no_timeout_or_limit_uses_the_wall_clock() {
+    let history = |own: Option<u64>, times: &[u64]| {
+        let mut r = rig_with(Phone {
+            disk: Some(std::vec![0; 4096]),
+            ..Phone::default()
+        });
+        r.k.hardware.wall = own;
+        let mut times = times.iter().cycle();
+        let mut seen = Vec::new();
+        let mut step = |r: &mut Rig| {
+            // Between any two looks, without a system call, which takes its turn.
+            if let Some(time) = times.next() {
+                r.k.set_wall_clock(*time).unwrap();
+                for slot in &mut r.k.slots {
+                    slot.pending = 0;
+                }
+            }
+            let next = r.k.resume(&mut r.f);
+            seen.push((r.k.hardware.time, next, r.k.current(), r.f));
+            next
+        };
+        // Ready or waiting for a device, a notification cannot wake them.
+        r.issue(Data, Syscall::BlockRead, &[0, DATA, 512]);
+        r.issue(Ui, Syscall::Call, &[1, DATA, 1, DATA, 8, 7 * SECOND]);
+        r.issue(Location, Syscall::Call, &[2, DATA, 1, DATA, 8, 90 * SECOND]);
+        r.issue(Init, Syscall::Receive, &[DATA, 8, 2 * SECOND]);
+        // Phone loops until its limit. The others run into their time limits, and
+        // init ends, to come back after its pause.
+        for _ in 0..3000 {
+            let (Next::Run { until } | Next::Idle { until }) = step(&mut r);
+            let Some(until) = until else { break };
+            r.k.hardware.time = until.max(r.k.hardware.time);
+            let f = r.f;
+            match r.k.current() {
+                Some(Init) if f.x[0] as i64 == err(Error::TimedOut) => {
+                    let mut f = f;
+                    f.x[8] = Syscall::Exit as u64;
+                    r.k.trap(&f, Trap::SystemCall);
+                }
+                Some(_) => r.k.trap(&f, Trap::Interrupt),
+                None => {}
+            }
+        }
+        (seen, r.k.hardware.log, r.k.devices.abandoned)
+    };
+    let plain = history(Some(1_800_000_000), &[]);
+    let log = std::string::String::from_utf8(plain.1.clone()).unwrap();
+    assert!(log.contains("program=2 cause=Turn"), "{log}");
+    assert_eq!(plain.2, [Device::Block]);
+    assert!(plain.0.len() > 100, "{}", plain.0.len());
+    for times in [&[FIRST][..], &[LAST], &[LAST, FIRST, 1_900_000_000]] {
+        assert!(history(None, times) == plain, "{times:?}");
+        assert!(history(Some(5), times) == plain, "{times:?}");
+    }
+    assert!(history(None, &[]) == plain);
+}
+
 /// Remove this together with the check in `Syscall::BlockWrite` when clock.md is
 /// built, not before.
 #[test]
@@ -1021,7 +1190,20 @@ fn a_board_that_does_not_know_the_time_stores_nothing() {
     r.issue(Data, Syscall::BlockRead, &[1, DATA, 512]);
     r.k.devices.complete(Device::Block, Ok(()));
     assert_eq!(r.result(Data), 0);
-    r.k.hardware.wall = Some(1_800_000_000);
+    // A refused time changes nothing. A known one does, whoever it came from.
+    let refused = r.call(Phone_, Syscall::SetWallClock, &[FIRST - 1]);
+    assert_eq!(refused, err(Error::BadArgument));
+    assert_eq!(r.call(Data, Syscall::BlockWrite, &[0, DATA, 512]), unknown);
+    assert_eq!(r.call(Phone_, Syscall::SetWallClock, &[FIRST]), 0);
+    r.issue(Data, Syscall::BlockWrite, &[0, DATA, 512]);
+    assert!(r.blocked(Data));
+    r.k.devices.complete(Device::Block, Ok(()));
+    assert_eq!(r.result(Data), 0);
+
+    let mut r = rig_with(Phone {
+        disk: Some(std::vec![7; 2 * 512]),
+        ..Phone::default()
+    });
     r.issue(Data, Syscall::BlockWrite, &[0, DATA, 512]);
     assert!(r.blocked(Data));
 }
@@ -1308,6 +1490,7 @@ fn random_system_calls_never_break_the_kernel() {
         DATA_END - 8,
         RAM,
         STACK_TOP - 64,
+        1_600_000_000,
     ];
     let mut idle = 0;
     for _ in 0..200_000 {
@@ -1331,7 +1514,7 @@ fn random_system_calls_never_break_the_kernel() {
                 _ => picks[rng.below(picks.len() as u64) as usize],
             };
         }
-        f.x[8] = 1 + rng.below(20);
+        f.x[8] = 1 + rng.below(21);
         if r.k.current() == Some(Init) && rng.below(2) == 0 {
             f.x[0] = rng.below(5);
             f.x[8] = Syscall::Spawn as u64;

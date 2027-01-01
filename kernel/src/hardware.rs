@@ -17,7 +17,7 @@ pub trait Physical {
 pub trait Hardware: Physical {
     /// Nanoseconds since boot.
     fn now(&self) -> u64;
-    /// Unix seconds, UTC, if the time is known.
+    /// Unix seconds, UTC, if the board has a clock that knows them.
     fn wall_clock(&self) -> Option<u64>;
     /// Debug text. Discarded unless this is a trace build.
     fn log(&mut self, text: &[u8]);
