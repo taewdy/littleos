@@ -1,7 +1,8 @@
 //! The `first-light` build: 20 seconds after the greeting the timer's interrupt
-//! restarts the machine. A phone that does that ran this kernel, with a working
-//! timer and interrupt controller, whatever its screen shows. No other build
-//! contains a firmware call (tools/build.py checks).
+//! restarts the machine, or 40 with `first-light-40`. A phone whose restart moves by
+//! 20 seconds between the two ran this kernel, with a working timer and interrupt
+//! controller, whatever its screen shows. No other build contains a firmware call
+//! (tools/build.py checks).
 
 use crate::console::print;
 use crate::timer;

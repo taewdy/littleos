@@ -450,10 +450,10 @@ def check_screen(image):
     print("PASS text on the picture, pixel by pixel, also before a stop")
 
 
-def check_light(image):
-    """The build that restarts the machine 20 s after the greeting."""
+def check_light(images):
+    """The builds that restart the machine 20 s and 40 s after the greeting."""
 
-    def boot(name, firmware, level_2):
+    def boot(name, firmware, level_2, image=images / "light"):
         """Until QEMU ends by itself, which a restart does here, or the kernel
         says that there is none."""
         tree = phone(controller(), BANKS, HOLES, firmware=firmware)
@@ -462,7 +462,7 @@ def check_light(image):
             devices = loaded(Path(scratch), image, 0x80080000, tree, level_2=level_2)
             with Machine(image, name, 3072, devices=devices, start="none", options=options) as machine:
                 machine.wait(lambda s: GREETING in s, 20)
-                start, limit = time.monotonic(), 30
+                start, limit = time.monotonic(), 50
                 while machine.vm.poll() is None and b"no restart" not in machine.serial():
                     assert time.monotonic() - start < limit, machine.serial()
                     if b"failed" in machine.serial():
@@ -474,16 +474,23 @@ def check_light(image):
         assert not guest_errors(machine.trace()), guest_errors(machine.trace())[:5]
         return machine.serial().decode().removeprefix(GREETING.decode()), took, ended
 
-    waits = "restart in 20 s\nrestarting\n"
     for name, firmware, level_2 in (("hvc", "hvc", False), ("smc", "smc", True)):
-        said, took, ended = boot(f"light-{name}", firmware, level_2)
-        assert (said, ended) == (waits, 0) and 19.8 < took < 22, (name, said, took, ended)
+        times = []
+        for delay, image in ((20, "light"), (40, "light-40")):
+            said, took, ended = boot(f"{image}-{name}", firmware, level_2, images / image)
+            assert (said, ended) == (f"restart in {delay} s\nrestarting\n", 0), (name, said, ended)
+            assert delay - 0.2 < took < delay + 2, (name, delay, took)
+            times.append(took)
+        # What tells our restart from one that something else makes.
+        assert 19 < times[1] - times[0] < 21, (name, times)
+        print(f"PASS restart by {name.upper()} {times[0]:.1f} s and {times[1]:.1f} s after the greeting")
+    waits = "restart in 20 s\nrestarting\n"
     # Called with the other instruction, our own EL2 answers.
     said, took, ended = boot("light-returns", "hvc", True)
     assert (said, ended) == (waits + "the restart failed: -1\n", None) and took > 19.8, said
     said, _, ended = boot("light-none", None, False)
     assert (said, ended) == ("no restart: no PSCI in the device tree\n", None), said
-    print("PASS restart 20 s after the greeting by HVC and by SMC, and what is said without one")
+    print("PASS what is said when the restart fails, or there is none")
 
 
 def check_package():
@@ -498,8 +505,8 @@ def check_package():
         made = subprocess.check_output([*command, *output, tree], text=True)
         packed = Path(made.splitlines()[-1]).read_bytes()
         raw = (Path(scratch) / "kernel.Image").read_bytes()
-        light = [*command, "--features", "first-light", *output, tree]
-        subprocess.check_output(light)
+        for light in ("first-light", "first-light-40"):
+            subprocess.check_output([*command, "--features", light, *output, tree])
         for bad in (b"", b"text", trees[0][:-1], trees[0] + b"more"):
             tree.write_bytes(bad)
             result = subprocess.run([*command, *output, tree], capture_output=True, text=True)
@@ -1065,6 +1072,7 @@ IMAGES = {
     "screen": ("phone", ["screen"]),
     "pixel-like": ("selftest", ["screen", "trace"]),
     "light": ("phone", ["first-light"]),
+    "light-40": ("phone", ["first-light-40"]),
     "devices": ("devices", ["trace"]),
     "crash": ("crash", []),
     "hang": ("crash", ["trace"]),
@@ -1090,7 +1098,7 @@ def check_all(images):
     check_layout(images / "pixel-like", "pixel-like", clock=False)
     check_screen(images / "screen")
     check_silent_starts(images / "screen")
-    check_light(images / "light")
+    check_light(images)
     check_devices(images / "devices")
     check_crash(images / "crash")
     check_hang(images / "hang")

@@ -57,7 +57,7 @@ VARIANTS = {
 }
 CRASH_FEATURE = "crash-test"
 FAULT_FEATURE = "fault-devices"
-LIGHT_FEATURE = "first-light"
+LIGHT_FEATURES = {"first-light", "first-light-40"}
 # The kernel embeds these wherever the feature is on.
 MARKERS = {
     CRASH_FEATURE: b"LITTLEOS CRASH TEST IMAGE",
@@ -221,8 +221,8 @@ def build(variant="phone", features=(), target_dir=None, output=None):
     contents = image.read_bytes()
     raw = arm64_image(contents)
     check_private(image, contents)
-    if (firmware_calls(contents) > 0) != (LIGHT_FEATURE in features):
-        raise SystemExit(f"{image}: only a {LIGHT_FEATURE} build may call firmware")
+    if (firmware_calls(contents) > 0) != bool(LIGHT_FEATURES & {*features}):
+        raise SystemExit(f"{image}: only a first-light build may call firmware")
     for feature, marker in MARKERS.items():
         if (marker in contents) != (feature in features):
             raise SystemExit(f"{image}: wrong {feature} setting in the image")
