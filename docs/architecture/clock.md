@@ -56,9 +56,9 @@ The UTC offset stays the person's own setting.
 
 ## Stored messages and calls
 
-- **Unknown is 0 on the disk.** The format keeps version 1, because every number is already allowed there.
-- **Order.** An item without a time counts as being as late as the latest item with a smaller ID, and lists use that. IDs only grow, so a new text goes to the end of its conversation and to the top of the lists. With today's order, by plain time, it would sink below everything else, and an unread text could be missed.
-- **The time stamp of a received text** can lie before an earlier reply without a time. The reply then stays above it. That is accepted.
+- **Unknown is any time before 1 January 2020**, and 0 is what LittleOS itself writes for it. `is_known` in `crates/proto` decides this for `data` and `ui` alike, so a text that the service centre stamped with an impossible date is treated as one without a time. The number stays on the disk as it came. The format keeps version 1, because every number is already allowed there.
+- **Order.** An item without a time counts as being as late as the latest known time among the items with a smaller ID, and lists use that. Inside a conversation only its own messages count, so deleting another conversation never reorders it. The list of conversations looks at all messages, and the call list at all calls. IDs only grow, so a new text goes to the end of its conversation and to the top of the lists. With today's order, by plain time, it would sink below everything else, and an unread text could be missed.
+- **The time stamp of a received text** can lie before an earlier reply without a time. The reply then stays above it. That is accepted. A wrong but plausible stamp, for example from 2021, is believed: the text sorts by it, below newer ones.
 - **No later correction.** `phone` could work out the true time once the clock is set. This would rewrite records, race with a person deleting them, and work only until a restart. Not proposed now.
 - A text shows "Time unknown" instead of a time. A day heading is shown only above items with a time.
 

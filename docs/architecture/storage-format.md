@@ -187,12 +187,29 @@ Country codes come from the ITU-T [List of Recommendation ITU-T E.164 assigned c
 
 Lists are ordered by time and then by ID, latest first. The order is computed on reading and is not part of the format.
 
-A stored time of 0 means that nobody knew the time. This was always a valid value, so version 1 stays as it is. Such an item counts as being as late as the latest item of its kind with a smaller ID, or as 0 if there is none. Messages and calls are two kinds: neither moves the other. "Latest" looks at all messages, not only those of the same conversation, so that one order holds for conversations and for the list of them. [clock.md](clock.md) gives the reason for the rule.
+A stored time before 1 January 2020 (1,577,836,800) means that nobody knew the time. Usually it is 0. `is_known` in `crates/proto` decides, for the interface as well. The number is stored and returned as it was given. These were always valid values, so version 1 stays as it is.
 
-- IDs only grow, so a new item without a time is on top of its lists.
-- Items that have a time keep the order among themselves that they always had.
-- Only 0 is unknown here. Any other number is taken as it is, also one before 2020, which the interface shows as unknown.
-- **An item without a time can move when another one goes.** With the times 100, 500, 0 and 300 in the order of saving, the third counts as 500 and is above the fourth. Once the second is deleted, it counts as 100 and is below it. The second may belong to another conversation. The same happens when the call log gives up its oldest calls, when damage costs an item, and when an item is saved again with another time. It needs times that go back: if each item is at least as late as all before it, nothing else moves.
+An item with an unknown time counts as being as late as the latest known time among the items before it, meaning those with a smaller ID, or as 0 if there is none. Which items count depends on the list:
+
+| List | An unknown time leans on |
+| --- | --- |
+| Messages of a conversation | Earlier messages of the same conversation |
+| Conversations | All earlier messages. A conversation has the place of its last message, which is the one that its own list shows first |
+| Calls | All earlier calls |
+
+[clock.md](clock.md) gives the reason for the rule.
+
+- IDs only grow, so a message that arrives without a known time is the last of its conversation, and that conversation is on top of the list.
+- Items with known times keep the order among themselves that they always had.
+- A wrong but plausible stamp, for example from 2021, is believed. That item sorts by it, below newer ones, even if it is unread.
+
+**What can still move.** Deleting a conversation moves nothing inside another one. In these cases an item with an unknown time can change its place, because what it leaned on is gone:
+
+- **The list of conversations, when another one is deleted.** Say four messages, each in its own conversation, have the times 10:00, 15:00, unknown and 13:00 in the order of saving. The third counts as 15:00 and is above the fourth. Once the second is deleted, the third counts as 10:00 and is below it.
+- **The call list**, when the log gives up its oldest calls.
+- **Any list**, when damage costs an item, when an item is saved again with another time, or when two forms of a number join because the home country became known.
+
+It needs known times that go back. While each is at least as late as all before it, nothing else moves.
 
 ## Compatibility rules
 
