@@ -97,6 +97,8 @@ fn main() -> i64 {
         "notify-coalesced" => notify_coalesced(),
         "never-answered" => never_answered(),
         "slow-but-healthy" => slow_but_healthy(),
+        "wall-clock" => wall_clock(),
+        "wall-clock-kept" => wall_clock_kept(),
         _ => return 1,
     }
     0
@@ -120,11 +122,13 @@ fn forbidden_calls() {
         (Syscall::Notify, &[2, 1 << 16]),
         (Syscall::Notify, &[3, 1 << 16]),
         (Syscall::Notify, &[4, 1 << 16]),
+        (Syscall::SetWallClock, &[SET_TIME]),
+        (Syscall::SetWallClock, &[0]),
     ] {
         expect!(refused(call, arguments), denied);
     }
     expect!(refused(Syscall::Call, &[5]), failure(Error::BadArgument));
-    for number in [20, 1000, u64::MAX] {
+    for number in [21, 1000, u64::MAX] {
         // SAFETY: No such calls exist.
         let got = unsafe { rt::system_call(number, [0; 6]) }.0;
         expect!(got, failure(Error::BadSyscall));
@@ -219,6 +223,63 @@ fn timeouts() {
         Some(time) => expect!((1_735_689_600..4_102_444_800).contains(&time), true),
         None => rt::log!("no clock"),
     }
+}
+
+/// Asks Phone to set the clock. Returns the raw result.
+fn set_clock(time: u64) -> i64 {
+    let mut request = [SET_CLOCK; 9];
+    request[1..].copy_from_slice(&time.to_le_bytes());
+    let mut reply = [0; 8];
+    expect!(
+        rt::call(Program::Phone, &request, &mut reply, FOREVER),
+        Ok(8)
+    );
+    i64::from_le_bytes(reply)
+}
+
+/// Generous above, for a slow machine.
+fn is_since(time: u64, now: Option<u64>) -> bool {
+    now.is_some_and(|now| (time..time + 600).contains(&now))
+}
+
+fn wall_clock() {
+    // 1 January 2020, 00:00:00, to 31 December 2099, 23:59:59.
+    const FIRST: u64 = 1_577_836_800;
+    const LAST: u64 = 4_102_444_799;
+    let mut buffer = [0; 8];
+    let before = rt::wall_clock();
+    for bad in [0, FIRST - 1, LAST + 1, u64::MAX] {
+        expect!(set_clock(bad), failure(Error::BadArgument));
+    }
+    expect!(rt::receive(&mut buffer, 0), Err(Error::TimedOut));
+    match before {
+        Some(time) => expect!(is_since(time, rt::wall_clock()), true),
+        None => expect!(rt::wall_clock(), None),
+    }
+    let start = rt::monotonic();
+    for good in [FIRST, LAST, SET_TIME] {
+        expect!(set_clock(good), 0);
+        expect!(is_since(good, rt::wall_clock()), true);
+        expect!(
+            rt::receive(&mut buffer, 0),
+            Ok(Event::Notified(notify::CLOCK_CHANGED))
+        );
+        expect!(rt::receive(&mut buffer, 0), Err(Error::TimedOut));
+    }
+    // 80 years there and back have moved no other clock.
+    expect!(rt::monotonic() - start < 60 * millis(1000), true);
+    expect!(rt::receive(&mut buffer, millis(30)), Err(Error::TimedOut));
+}
+
+/// Phone and Ui have ended several times since "wall-clock".
+fn wall_clock_kept() {
+    let mut reply = [0; 8];
+    expect!(
+        rt::call(Program::Phone, &[TELL_CLOCK], &mut reply, FOREVER),
+        Ok(8)
+    );
+    expect!(is_since(SET_TIME, Some(u64::from_le_bytes(reply))), true);
+    expect!(is_since(SET_TIME, rt::wall_clock()), true);
 }
 
 /// Every register the ABI promises to keep, across a call that blocks.

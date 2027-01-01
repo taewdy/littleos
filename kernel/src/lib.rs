@@ -6,6 +6,7 @@
 extern crate std;
 
 pub mod absent;
+pub mod clock;
 pub mod devices;
 pub mod elf;
 pub mod fdt;

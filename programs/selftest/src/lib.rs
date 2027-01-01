@@ -46,12 +46,14 @@ pub const UI_CASES: &[(&str, Ending)] = &[
     ("bad-pointers", Exit(0)),
     ("message-sizes", Exit(0)),
     ("timeouts", Exit(0)),
+    ("wall-clock", Exit(0)),
     ("registers-preserved", Exit(0)),
     ("receiver-death", Exit(0)),
     ("token-of-dead-instance", Exit(0)),
     ("notify-coalesced", Exit(0)),
     ("never-answered", Exit(0)),
     ("slow-but-healthy", Exit(0)),
+    ("wall-clock-kept", Exit(0)),
 ];
 
 /// After the table Ui crashes this often, each time holding 4 MiB. A leak of
@@ -89,6 +91,12 @@ pub const DEAF: u8 = 3;
 /// Make this many slow calls to Data before answering.
 pub const CHAIN: u8 = 4;
 pub const SLOW_CALLS: u64 = 3;
+/// Set the wall clock to the u64 that follows. The reply is the raw result, an i64.
+pub const SET_CLOCK: u8 = 5;
+/// What does the wall clock say to Phone? The reply is a u64, 0 if unknown.
+pub const TELL_CLOCK: u8 = 6;
+/// "wall-clock" leaves this time behind, in 2033.
+pub const SET_TIME: u64 = 2_000_000_000;
 
 /// Tells Location to loop forever.
 pub const SPIN: u64 = 1 << 30;

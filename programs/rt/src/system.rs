@@ -90,9 +90,16 @@ pub fn monotonic() -> u64 {
     invoke(Syscall::Monotonic, [0; 6]).unwrap_or(0)
 }
 
-/// Unix seconds, UTC, if the time is known.
+/// Unix seconds, UTC, if the time is known. It can jump either way, so measure and
+/// wait with [`monotonic`].
 pub fn wall_clock() -> Option<u64> {
     invoke(Syscall::WallClock, [0; 6]).ok()
+}
+
+/// Sets the wall clock, as Unix seconds, UTC. Only phone may. `BadArgument` if the
+/// time is outside `abi::CLOCK_RANGE`. This program gets `notify::CLOCK_CHANGED` too.
+pub fn set_wall_clock(seconds: u64) -> Result<(), Error> {
+    invoke(Syscall::SetWallClock, [seconds, 0, 0, 0, 0, 0]).map(drop)
 }
 
 /// Sends a request and waits for the reply, which lands at the start of

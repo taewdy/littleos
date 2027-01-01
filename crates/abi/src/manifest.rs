@@ -31,6 +31,8 @@ pub struct Manifest {
     pub port: bool,
     pub display: bool,
     pub input: bool,
+    /// May set the wall clock.
+    pub clock: bool,
     pub may_call: &'static [Program],
     pub may_notify: &'static [Program],
     /// Longest CPU time in nanoseconds between two returns to `Receive`. The
@@ -52,6 +54,7 @@ const NONE: Manifest = Manifest {
     port: false,
     display: false,
     input: false,
+    clock: false,
     may_call: &[],
     may_notify: &[],
     turn_limit: 2 * SECOND,
@@ -75,6 +78,7 @@ pub const fn manifest(program: Program) -> Manifest {
         },
         Program::Phone => Manifest {
             port: true,
+            clock: true,
             may_call: &[Program::Data],
             may_notify: &[Program::Location, Program::Ui],
             // It looks for a position for up to 3 seconds before it answers.
@@ -121,5 +125,12 @@ mod tests {
         assert_eq!(count(|m| m.port), 1);
         assert_eq!(count(|m| m.display), 1);
         assert_eq!(count(|m| m.input), 1);
+    }
+
+    #[test]
+    fn only_phone_sets_the_clock() {
+        for program in Program::ALL {
+            assert_eq!(manifest(program).clock, program == Program::Phone);
+        }
     }
 }
