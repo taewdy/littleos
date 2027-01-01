@@ -5,7 +5,7 @@
 | Part | Built |
 | --- | --- |
 | `WallClock` answers `Unavailable` while the time is not known | Yes |
-| `ui` shows an unknown time as unknown, never as 1970 | Yes. The pictures are not approved yet |
+| `ui` shows an unknown time as unknown, never as 1970 | Yes. Pictures approved on 1 January 2027. The owner may still prefer other Korean words |
 | `phone` stores time 0 for what it cannot date, and keeps the service centre's time | Yes, as before |
 | **The kernel refuses `BlockWrite` while the time is not known** | Yes, for now. It goes away when the parts below are built |
 | `SetWallClock`, `CLOCK_CHANGED`, the time from the network | No |

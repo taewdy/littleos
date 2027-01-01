@@ -215,6 +215,9 @@ These parts run in QEMU, but QEMU cannot show whether they are right:
 4. **GICv3 order** (`gicv3.rs`, `gic.rs`): routing changed only with the groups off, waits for `RWP`, `ISB` before `DSB` after system register writes, and what the non-secure view ignores.
 5. **Fixups with the MMU off**: 101 addresses, all outside the code. The instruction cache is invalidated when the MMU goes on.
 6. **The watchdog** (`watchdog.rs`): only `RST` is ever written. Its layout is Linux's for the same family.
+7. **The first instructions** (`entry.rs`): the stack pointer, the early vectors and the white band, all before there is a stack.
+8. **The priority mask** (`gicv3.rs`): what it reads if secure firmware keeps it low. Only the host tests show this case.
+9. **The firmware call** (`light.rs`): which registers it may change, and that only the `first-light` build has it.
 
 ## 10. Order of work
 
