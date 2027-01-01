@@ -719,7 +719,7 @@ impl Sharer {
                 (None, Some(last)) => {
                     let wait = last.saturating_add(interval).saturating_sub(now.wall);
                     let by_clock = now.monotonic.saturating_add(wait.saturating_mul(SECOND));
-                    let known = is_known(now.wall) && is_known(last) && !is_placeholder(s);
+                    let known = is_known(now.wall) && s.tried_at().is_some();
                     after(self.started).min(if known { by_clock } else { u64::MAX })
                 }
             };
@@ -964,14 +964,6 @@ impl Sharer {
         self.tried(&share.fix);
         self.store_times();
     }
-}
-
-/// Whether the last try is stored as one second after the last success. That says
-/// that it failed, but not when it was. A try that was really one second later looks
-/// the same, and waiting longer after a restart does no harm then.
-fn is_placeholder(sharing: &Sharing) -> bool {
-    let sent = sharing.last_sent;
-    sent.is_some_and(|sent| sharing.last_tried == sent.checked_add(1))
 }
 
 /// Readable without any service: coordinates, accuracy and local time, or no time if

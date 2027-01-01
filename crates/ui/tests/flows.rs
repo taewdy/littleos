@@ -2823,6 +2823,14 @@ fn sharing_says_what_was_sent_and_what_was_not() {
             never,
             Some("The last try didn't go through. The phone will try again."),
         ),
+        // Stored when nobody knew the time of the try.
+        (
+            Some(early + 1),
+            Some(early),
+            failed,
+            "Last sent: 07:41",
+            Some("The last try didn't go through. The phone will try again."),
+        ),
         (
             Some(early),
             Some(early),

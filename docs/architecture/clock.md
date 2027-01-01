@@ -91,7 +91,7 @@ The UTC offset stays the person's own setting.
 | Somebody got it, clock known by then | When it was tried, worked out by the monotonic clock | Now |
 | Somebody got it, clock unknown | Not later than `last_sent` | The time of its position, or 0 |
 
-"One second after the last success" says that a round failed, **not when it was tried**. After a restart `location` therefore takes it as unknown. Otherwise a round that had just gone out would look overdue as soon as the clock is set. A try that really was one second later looks the same. It then waits a little longer, which does no harm. For the same reason a screen must not show this time as that of the last try. `ui` still does. Without an earlier success the time is 0, and `ui` says that the last try failed, without a time.
+"One second after the last success" says that a round failed, **not when it was tried**. After a restart `location` therefore takes it as unknown. Otherwise a round that had just gone out would look overdue as soon as the clock is set. A try that really was one second later looks the same. It then waits a little longer, which does no harm. For the same reason `ui` then says that the last try failed, without a time. `Sharing::tried_at` in `crates/proto` decides this for both. Without an earlier success the time is 0, and `ui` says that the last try failed, without a time.
 
 Two limits:
 
