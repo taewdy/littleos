@@ -1,7 +1,11 @@
 //! AT command engine: bounded line parsing and one command in flight.
 //! Tolerates any chunking, garbage, echo and interleaved unsolicited lines.
+mod session;
+
+use crate::modem::Outcome;
 use alloc::string::String;
 use alloc::vec::Vec;
+pub use session::At;
 
 const MAX_LINE: usize = 512;
 const MAX_LINES: usize = 16;
@@ -51,20 +55,6 @@ impl Command {
             ..Self::new(text)
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Outcome {
-    Ok,
-    NoCarrier,
-    Busy,
-    NoAnswer,
-    /// With the `+CME ERROR` or `+CMS ERROR` number if there was one.
-    Refused(Option<u16>),
-    /// Unknown result: the modem may or may not have acted.
-    TimedOut,
-    /// Given up before the modem had all of it, so nothing was done.
-    Cancelled,
 }
 
 #[derive(Clone, PartialEq, Eq)]
