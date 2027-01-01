@@ -31,6 +31,26 @@ fn reserve_covers_partial_frames_and_clips_to_the_bank() {
 }
 
 #[test]
+fn a_used_bitmap_is_cleared_first() {
+    let mut bitmap = [u64::MAX; 2];
+    let mut f = Frames::new(RAM, 70, &mut bitmap);
+    assert!((0..70).all(|i| f.alloc() == Some(RAM + i * FRAME)));
+}
+
+#[test]
+#[should_panic]
+fn a_bank_must_start_with_a_whole_frame() {
+    Frames::new(RAM + 1, 1, &mut [0; 1]);
+}
+
+/// In a bitmap for RAM with holes the bits past the end say "in use".
+#[test]
+#[should_panic(expected = "frame not allocated")]
+fn a_frame_past_the_end_cannot_be_freed() {
+    Frames::none(RAM, 70, &mut [0; 2]).free(RAM + 70 * FRAME);
+}
+
+#[test]
 fn contiguous_run_needs_adjacent_free_frames() {
     let mut f = frames(130);
     f.reserve(RAM + 63 * FRAME, RAM + 64 * FRAME);
@@ -94,5 +114,34 @@ fn ram_that_ends_before_the_image_or_right_after_it_is_refused() {
         let made = layout(end, end + count * FRAME).unwrap();
         assert_eq!(made.frames as u64, count);
         assert_eq!(made.bitmap, count.div_ceil(64) * 8);
+    }
+}
+
+#[test]
+fn only_what_is_added_is_free() {
+    let mut rng = Random(3);
+    for _ in 0..3_000 {
+        let count = 1 + rng.below(200);
+        let mut f = Frames::none(RAM, count as usize, std::vec![0; 4].leak());
+        assert_eq!((f.free_count(), f.alloc()), (0, None));
+        let mut model = std::vec![false; count as usize];
+        for _ in 0..rng.below(5) {
+            // From before the first frame to beyond the last, also inside one.
+            let start = RAM - 8 * FRAME + rng.below(216 * 16) * 256;
+            let end = start + rng.below(100 * 16) * 256;
+            f.add(start, end);
+            for (index, free) in model.iter_mut().enumerate() {
+                let frame = RAM + index as u64 * FRAME;
+                *free |= start <= frame && frame + FRAME <= end;
+            }
+        }
+        let wanted: Vec<u64> = (0..count).filter(|&i| model[i as usize]).collect();
+        assert_eq!(f.free_count(), wanted.len());
+        let mut got: Vec<u64> = core::iter::from_fn(|| f.alloc()).collect();
+        got.sort();
+        assert_eq!(
+            got,
+            wanted.iter().map(|i| RAM + i * FRAME).collect::<Vec<_>>()
+        );
     }
 }

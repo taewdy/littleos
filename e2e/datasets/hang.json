@@ -1,0 +1,7 @@
+{
+  "ending": {"calls": ["active", "incoming", "outgoing"], "press": ["before", "after"]},
+  "others_in_call": ["data", "location", "ui"],
+  "another_caller": ["active", "incoming"],
+  "never_answers": ["end again", "close at the end", "close while ending"],
+  "idle": {"services": ["data", "phone", "location", "ui"], "sharing": [false, true]}
+}

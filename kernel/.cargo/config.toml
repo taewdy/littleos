@@ -1,0 +1,3 @@
+# The kernel runs wherever it is loaded, see src/entry.rs.
+[target.aarch64-unknown-none-softfloat]
+rustflags = ["-C", "relocation-model=pie"]

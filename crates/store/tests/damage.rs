@@ -518,7 +518,7 @@ fn the_copy_cannot_be_written() {
     sim.0.borrow_mut().fail = requests - 1..u64::MAX;
     let mut service = Service::new(|| Some(sim.clone()));
     let list = DataRequest::ListContacts { offset: 0 }.encode().unwrap();
-    let (reply, _) = service.answer(Program::Ui, &list);
+    let (reply, _) = answer(&mut service, Program::Ui, &list);
     assert!(matches!(reply, DataReply::Contacts { .. }));
 }
 

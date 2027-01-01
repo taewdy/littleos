@@ -5,6 +5,8 @@ Initial target: QEMU; ARM64 physical device TBD. Evaluate bootloader access, Lin
 
 See the [POC-001 handset shortlist and buying checks](reference/poc-001-handsets.md). It covers the display experiment only: none of those phones is known to make calls under our own software.
 
+On 31 December 2026 the owner chose a Pixel 3a as the first hardware. The [plan for a Pixel phone](architecture/pixel.md) is proposed.
+
 ## Optional E Ink experiment (idea only)
 
 The priority is a distraction-free phone that parents can give their children. An older Kindle could help us explore a readable E Ink interface and physical button navigation, but it cannot validate phone calls under proposed [TEL-001](requirements/functional/telephony.md).

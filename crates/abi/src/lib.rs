@@ -24,17 +24,20 @@ pub enum Syscall {
     Yield = 1,
     /// () -> monotonic nanoseconds since boot.
     Monotonic = 2,
-    /// () -> Unix seconds, UTC.
+    /// () -> Unix seconds, UTC. `Unavailable` while the time is not known.
     WallClock = 3,
     /// (ptr, len) Debug text to serial. No output unless the kernel is built
     /// with the `trace` feature.
     Log = 4,
     /// (program, send_ptr, send_len, recv_ptr, recv_cap, timeout) -> reply length.
-    /// Fails with `PeerGone` if the receiver dies before it replies.
+    /// Fails with `PeerGone` if the receiver ends before it replies, also when
+    /// the kernel ends it because it had stopped answering.
     Call = 5,
     /// (ptr, cap, timeout) -> message length, x1 = [`Received`] sender, x2 = reply
     /// token or notification bits. Pending notifications are delivered first,
-    /// coalesced, with length 0 and sender `KERNEL_SENDER`.
+    /// coalesced, with length 0 and sender `KERNEL_SENDER`. Every program must
+    /// come back here within the limits of its [`manifest::Manifest`]. Finding
+    /// nothing with a timeout of 0 does not count.
     Receive = 6,
     /// (token, ptr, len) Answers one call. A token works once.
     Reply = 7,
@@ -52,6 +55,8 @@ pub enum Syscall {
     /// (sector, ptr, len) len is a multiple of 512, at most 64 KiB.
     BlockRead = 13,
     /// (sector, ptr, len) As above. Durable only after `BlockFlush`.
+    /// `Unavailable` while the time is not known, see `WallClock`: records are
+    /// not yet ordered correctly without one.
     BlockWrite = 14,
     BlockFlush = 15,
     /// (ptr, cap) -> bytes read, 0 if none. Never blocks.
@@ -130,7 +135,23 @@ pub struct InputEvent {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ExitInfo {
     pub program: u32,
-    /// 0 = called Exit, 1 = killed by a fault.
+    /// One of [`ended`].
     pub reason: u32,
     pub code: i64,
+}
+
+/// Why a program ended, in [`ExitInfo::reason`].
+pub mod ended {
+    /// It called `Exit` with this code.
+    pub const EXIT: u32 = 0;
+    /// Killed by a fault. The code is the exception syndrome.
+    pub const FAULT: u32 = 1;
+    /// Killed because it had stopped answering. The code says how:
+    /// [`TURN`] or [`HOLD`].
+    pub const STUCK: u32 = 2;
+
+    /// It used up its `turn_limit` without coming back to `Receive`.
+    pub const TURN: i64 = 1;
+    /// It held a call for its `hold_limit` without answering any.
+    pub const HOLD: i64 = 2;
 }

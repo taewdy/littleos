@@ -70,6 +70,8 @@ strings! {
     Ending: "Ending…", "종료 중…";
     StillCalling: "Still trying. You can end the call at any time.", "계속 거는 중입니다. 언제든 통화를 종료할 수 있습니다.";
     StillEnding: "The phone is still trying to end the call.", "아직 통화를 끊는 중입니다.";
+    NotEnded: "Couldn't end the call", "통화를 끊지 못했습니다";
+    MayBeOn: "It may still be on. Try ending it again.", "아직 통화 중일 수 있습니다. 다시 종료해 보세요.";
     HoldButton: "Hold a button for a moment", "버튼을 잠시 누르고 있으세요";
     Keypad: "Keypad", "키패드";
     HideKeypad: "Hide keypad", "키패드 닫기";
@@ -140,6 +142,7 @@ strings! {
     Terminal: "Terminal", "터미널";
     InUse: "In use", "사용 중";
     Clock24: "24-hour clock", "24시간제";
+    TimeUnknown: "Time unknown", "시간 모름";
     On: "On", "켬";
     Off: "Off", "끔";
     TimeZone: "Time zone", "시간대";
@@ -386,8 +389,9 @@ pub fn last_sent(when: &str, language: Language) -> String {
     }
 }
 
-/// `known` is false if it may have gone out after all.
-pub fn last_try_failed(when: &str, known: bool, language: Language) -> String {
+/// `known` is false if it may have gone out after all. `when` is `None` if
+/// nobody knows the time of the try.
+pub fn last_try_failed(when: Option<&str>, known: bool, language: Language) -> String {
     match language {
         Language::English => {
             let what = if known {
@@ -395,7 +399,12 @@ pub fn last_try_failed(when: &str, known: bool, language: Language) -> String {
             } else {
                 "may not have gone"
             };
-            format!("Last try: {when}. It {what} through. The phone will try again.")
+            match when {
+                Some(when) => {
+                    format!("Last try: {when}. It {what} through. The phone will try again.")
+                }
+                None => format!("The last try {what} through. The phone will try again."),
+            }
         }
         Language::Korean => {
             let what = if known {
@@ -403,7 +412,10 @@ pub fn last_try_failed(when: &str, known: bool, language: Language) -> String {
             } else {
                 "보내지 못했을 수 있습니다"
             };
-            format!("마지막 시도: {when}. {what}. 다시 시도합니다.")
+            match when {
+                Some(when) => format!("마지막 시도: {when}. {what}. 다시 시도합니다."),
+                None => format!("마지막 시도에서 {what}. 다시 시도합니다."),
+            }
         }
     }
 }

@@ -10,28 +10,54 @@ mod common;
 use alloc::format;
 use common::{NUMBER, ask, fail, matches};
 use rt::proto::{Contact, DataReply, DataRequest, Fault, Settings, Theme};
-use rt::{FOREVER, Program};
+use rt::{Event, FOREVER, Program, millis};
 
 rt::program!(main, heap = 256 * 1024);
 
 fn main() -> i64 {
-    let settings = match ask(DataRequest::GetSettings) {
-        DataReply::Settings(settings) => settings,
-        DataReply::Fault(fault) => {
-            // The service must stay up and say the same again.
-            if ask(DataRequest::Counts) != DataReply::Fault(fault) {
-                fail(format!("changed its mind about {fault:?}"));
+    let begun = rt::monotonic();
+    let mut turned_away = false;
+    let settings = loop {
+        match ask(DataRequest::GetSettings) {
+            DataReply::Settings(settings) => break settings,
+            // There is no disk, or it takes long to open. The service has to say
+            // when that is done. If it refuses the disk instead, asking finds out.
+            DataReply::Fault(Fault::Unavailable) => {
+                if !turned_away {
+                    let waited = (rt::monotonic() - begun) / 1000;
+                    rt::log!("check fault Unavailable after {} us", waited);
+                }
+                turned_away = true;
+                if let Ok(Event::Notified(bits)) = rt::receive(&mut [], millis(2000)) {
+                    let took = (rt::monotonic() - begun) / 1000;
+                    rt::log!("check told {:#x} after {} us", bits, took);
+                }
             }
-            rt::log!("check fault {:?}", fault);
-            park();
+            DataReply::Fault(fault) => {
+                // The service must stay up and say the same again.
+                if ask(DataRequest::Counts) != DataReply::Fault(fault) {
+                    fail(format!("changed its mind about {fault:?}"));
+                }
+                rt::log!("check fault {:?}", fault);
+                park();
+            }
+            other => fail(format!("{other:?}")),
         }
-        other => fail(format!("{other:?}")),
     };
+    let opened = (rt::monotonic() - begun) / 1000;
+    rt::log!("check opened in {} us", opened);
     let DataReply::Health { recovered, .. } = ask(DataRequest::GetHealth) else {
         fail("no health".into());
     };
     if recovered {
         rt::log!("check recovered");
+    }
+    // The slowest thing that a client can ask for.
+    if !matches!(
+        ask(DataRequest::ListThreads { offset: 0 }),
+        DataReply::Threads { .. }
+    ) {
+        fail("no conversations".into());
     }
     // Settings are changed on the first start, and a contact added on each.
     let DataReply::Contacts {

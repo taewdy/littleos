@@ -6,6 +6,7 @@
 
 use crate::frames::{FRAME, Frames};
 use crate::hardware::Physical;
+use core::ops::Range;
 use littleos_abi::Error;
 
 pub const USER_START: u64 = 0x40_0000_0000;
@@ -20,6 +21,7 @@ const VALID: u64 = 1;
 /// A table at levels 1 and 2, a page at level 3.
 const TABLE: u64 = 0b11;
 const NORMAL: u64 = 1 << 2;
+const UNCACHED: u64 = 2 << 2;
 const EL0: u64 = 1 << 6;
 const READ_ONLY: u64 = 1 << 7;
 const INNER_SHAREABLE: u64 = 0b11 << 8;
@@ -30,9 +32,9 @@ const NO_USER_EXECUTE: u64 = 1 << 54;
 /// Ignored by hardware. Marks a frame the address space does not own.
 const LENT: u64 = 1 << 55;
 
-/// MAIR_EL1 for the two memory types used here: index 0 is device
-/// nGnRnE, index 1 is normal write-back.
-pub const MEMORY_TYPES: u64 = 0xff00;
+/// MAIR_EL1 for the memory types used here: index 0 is device nGnRnE, index 1 is
+/// normal write-back, index 2 is normal but not cached.
+pub const MEMORY_TYPES: u64 = 0x44_ff00;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
@@ -44,6 +46,9 @@ pub enum Access {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     KernelMemory,
+    /// Memory that a device reads without looking into our caches. Kernel only,
+    /// never executable. No other mapping of it may exist.
+    KernelUncached,
     /// Registers. Kernel only.
     Device,
     /// A frame owned by the address space and freed with it.
@@ -55,11 +60,13 @@ pub enum Kind {
 /// Descriptor bits other than the address and level.
 pub fn attributes(kind: Kind, access: Access) -> u64 {
     let user = matches!(kind, Kind::User | Kind::UserShared);
-    let execute = access == Access::Execute && kind != Kind::Device;
+    let execute = access == Access::Execute && !matches!(kind, Kind::Device | Kind::KernelUncached);
     let mut bits = ACCESSED;
-    if kind != Kind::Device {
-        bits |= NORMAL | INNER_SHAREABLE;
-    }
+    bits |= match kind {
+        Kind::Device => 0,
+        Kind::KernelUncached => UNCACHED | INNER_SHAREABLE,
+        _ => NORMAL | INNER_SHAREABLE,
+    };
     if user {
         bits |= EL0 | NOT_GLOBAL;
     }
@@ -166,6 +173,28 @@ pub fn map_block(
 ) -> Result<(), Error> {
     debug_assert!((address | frame).is_multiple_of(BLOCK));
     insert(memory, frames, root, address, 2, frame | attributes | VALID)
+}
+
+/// Map a range of whole frames to itself, in blocks where they fit. Nothing
+/// outside the range is mapped.
+pub fn map_range(
+    memory: &mut impl Physical,
+    frames: &mut Frames,
+    root: u64,
+    range: Range<u64>,
+    attributes: u64,
+) -> Result<(), Error> {
+    let mut at = range.start;
+    while at < range.end {
+        if at.is_multiple_of(BLOCK) && range.end - at >= BLOCK {
+            map_block(memory, frames, root, at, at, attributes)?;
+            at += BLOCK;
+        } else {
+            map(memory, frames, root, at, at, attributes)?;
+            at += FRAME;
+        }
+    }
+    Ok(())
 }
 
 /// Physical address behind a user address, if EL0 itself may read (or write) it.

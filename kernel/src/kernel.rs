@@ -8,10 +8,12 @@ use crate::elf;
 use crate::frames::{FRAME, Frames};
 use crate::hardware::{Device, Devices, Hardware, Operation, Physical};
 use crate::paging::{self, Access, Kind};
+use crate::watch::{Cause, Limits, Watch};
 use core::fmt::Write;
 use littleos_abi::manifest::{Manifest, Program, manifest};
 use littleos_abi::{
-    DisplayInfo, Error, ExitInfo, FOREVER, KERNEL_SENDER, MAX_MESSAGE, SECTOR, Syscall, notify,
+    DisplayInfo, Error, ExitInfo, FOREVER, KERNEL_SENDER, MAX_MESSAGE, SECTOR, Syscall, ended,
+    notify,
 };
 
 pub const PROGRAMS: usize = Program::ALL.len();
@@ -20,11 +22,20 @@ pub const SLICE: u64 = 10_000_000;
 pub const OPERATION_TIMEOUT: u64 = 5_000_000_000;
 /// Pause before the kernel starts init again after it ends.
 pub const INIT_RESTART: u64 = 1_000_000_000;
+/// While one program runs on and on, look at the clock this often. If the whole
+/// machine is held up, as when its host is busy, at most this much is counted.
+pub const LAP: u64 = 100_000_000;
 pub const MAX_TRANSFER: u64 = 64 << 10;
 /// One page above the stack stays unmapped, as does everything below it.
 pub const STACK_TOP: u64 = paging::USER_END - FRAME;
 pub const STACK_SIZE: u64 = 256 << 10;
 pub const DISPLAY_ADDRESS: u64 = paging::PROGRAM_END;
+/// The crash-test image maps one instruction here that jumps to itself, in the
+/// last page a program could use.
+#[cfg(any(test, feature = "crash-test"))]
+const LOOP_ADDRESS: u64 = paging::PROGRAM_END - FRAME;
+#[cfg(feature = "crash-test")]
+const LOOP: [u8; 4] = 0x1400_0000_u32.to_le_bytes();
 
 /// Saved EL0 registers. The trap entry code depends on this layout.
 #[repr(C)]
@@ -98,6 +109,7 @@ struct Slot {
     charged: usize,
     display_mapped: bool,
     ended: Option<ExitInfo>,
+    watch: Watch,
 }
 
 const EMPTY: Slot = Slot {
@@ -116,6 +128,7 @@ const EMPTY: Slot = Slot {
     charged: 0,
     display_mapped: false,
     ended: None,
+    watch: Watch::NEW,
 };
 
 const INIT: usize = Program::Init as usize;
@@ -134,9 +147,18 @@ pub struct Kernel<'a, H, D> {
     tokens: u64,
     arrivals: u64,
     init_due: Option<u64>,
-    /// Programs to crash when they next start.
+    /// Who has had the CPU since `counted`.
+    running: Option<usize>,
+    /// Time up to which every `Watch` is right.
+    counted: u64,
+    /// When the kernel asked to be back. Being later is not a program's doing.
+    alarm: Option<u64>,
+    /// Longest turn and hold so far of each program, to check the limits by.
+    #[cfg(feature = "trace")]
+    longest: [[u64; 2]; PROGRAMS],
+    /// Where programs shall go astray as soon as they next start.
     #[cfg(any(test, feature = "crash-test"))]
-    doomed: [bool; PROGRAMS],
+    doomed: [Option<u64>; PROGRAMS],
 }
 
 /// What a system call leaves behind.
@@ -168,8 +190,13 @@ impl<'a, H: Hardware, D: Devices> Kernel<'a, H, D> {
             tokens: 0,
             arrivals: 0,
             init_due: None,
+            running: None,
+            counted: 0,
+            alarm: None,
+            #[cfg(feature = "trace")]
+            longest: [[0; 2]; PROGRAMS],
             #[cfg(any(test, feature = "crash-test"))]
-            doomed: [false; PROGRAMS],
+            doomed: [None; PROGRAMS],
         }
     }
 
@@ -190,6 +217,13 @@ impl<'a, H: Hardware, D: Devices> Kernel<'a, H, D> {
     pub fn trap(&mut self, frame: &Frame, trap: Trap) {
         let me = self.current.expect("trap without a process");
         self.slots[me].frame = *frame;
+        self.count_time();
+        if trap == Trap::SystemCall {
+            // What the kernel now does for it is charged at the next look.
+            self.alarm = Some(self.counted.saturating_add(LAP));
+        } else {
+            self.running = None;
+        }
         match trap {
             Trap::Interrupt => {}
             Trap::Fault { syndrome, address } => {
@@ -198,7 +232,7 @@ impl<'a, H: Hardware, D: Devices> Kernel<'a, H, D> {
                     "user fault: program={me} esr={syndrome:#x} elr={:#x} far={address:#x}",
                     frame.pc
                 );
-                self.end(me, 1, syndrome as i64);
+                self.end(me, ended::FAULT, syndrome as i64);
             }
             Trap::SystemCall => match self.system_call(me, &frame.x) {
                 Ok(Outcome::Return(value)) => self.slots[me].frame.x[0] = value,
@@ -210,9 +244,10 @@ impl<'a, H: Hardware, D: Devices> Kernel<'a, H, D> {
 
     /// Handle finished device work and timeouts, then choose who runs.
     pub fn resume(&mut self, frame: &mut Frame) -> Next {
+        let now = self.count_time();
         self.collect_events();
-        let now = self.hardware.now();
         self.expire(now);
+        self.end_stuck();
         let ready = |slot: &Slot| slot.state == State::Ready;
         let keep = self
             .current
@@ -222,27 +257,39 @@ impl<'a, H: Hardware, D: Devices> Kernel<'a, H, D> {
                 .map(|step| (self.last + step) % PROGRAMS)
                 .find(|&index| ready(&self.slots[index]))
         });
-        let mut until = self
+        let until = self
             .slots
             .iter()
             .filter_map(|slot| slot.deadline)
             .chain(self.init_due)
+            .chain((0..PROGRAMS).filter_map(|index| {
+                let slot = &self.slots[index];
+                let left = slot.watch.left(limits(index), false)?;
+                could_answer(&slot.state).then(|| now.saturating_add(left))
+            }))
             .min();
         if keep.is_none() {
             self.current = chosen;
             self.slice_end = now.saturating_add(SLICE);
         }
+        self.running = chosen;
         let Some(me) = chosen else {
+            self.alarm = until;
             return Next::Idle { until };
         };
         self.last = me;
         self.hardware.activate(self.slots[me].root, asid(me));
         *frame = self.slots[me].frame;
-        // A lone process needs no tick.
+        // A program that comes back soon never sees this alarm.
+        let left = self.slots[me].watch.left(limits(me), true).unwrap_or(LAP);
+        let lap = now.saturating_add(left.min(LAP));
+        let mut until = until.unwrap_or(u64::MAX).min(lap);
+        // A lone process needs no other tick.
         if self.slots.iter().filter(|slot| ready(slot)).count() > 1 {
-            until = Some(until.unwrap_or(u64::MAX).min(self.slice_end));
+            until = until.min(self.slice_end);
         }
-        Next::Run { until }
+        self.alarm = Some(until);
+        Next::Run { until: Some(until) }
     }
 
     /// Make a program fault as soon as it is next in user mode, by resuming it
@@ -250,16 +297,27 @@ impl<'a, H: Hardware, D: Devices> Kernel<'a, H, D> {
     /// If it is not running, this happens to its next instance.
     #[cfg(any(test, feature = "crash-test"))]
     pub fn crash(&mut self, program: Program) {
+        self.lead_astray(program, 0);
+    }
+
+    /// As `crash`, but it loops for ever from then on.
+    #[cfg(any(test, feature = "crash-test"))]
+    pub fn hang(&mut self, program: Program) {
+        self.lead_astray(program, LOOP_ADDRESS);
+    }
+
+    #[cfg(any(test, feature = "crash-test"))]
+    fn lead_astray(&mut self, program: Program, pc: u64) {
         let index = program as usize;
         match self.slots[index].state {
             State::Free => {
-                self.doomed[index] = true;
+                self.doomed[index] = Some(pc);
                 return;
             }
             State::Ready | State::Operating { .. } => {}
             _ => self.finish(index, Err(Error::TimedOut)),
         }
-        self.slots[index].frame.pc = 0;
+        self.slots[index].frame.pc = pc;
     }
 
     fn system_call(&mut self, me: usize, x: &[u64; 31]) -> Result<Outcome, Error> {
@@ -268,7 +326,7 @@ impl<'a, H: Hardware, D: Devices> Kernel<'a, H, D> {
         let done = Ok(Outcome::Return(0));
         match syscall(x[8]).ok_or(Error::BadSyscall)? {
             Syscall::Exit => {
-                self.end(me, 0, x[0] as i64);
+                self.end(me, ended::EXIT, x[0] as i64);
                 Ok(Outcome::Blocked)
             }
             Syscall::Yield => {
@@ -276,7 +334,10 @@ impl<'a, H: Hardware, D: Devices> Kernel<'a, H, D> {
                 done
             }
             Syscall::Monotonic => Ok(Outcome::Return(self.hardware.now())),
-            Syscall::WallClock => Ok(Outcome::Return(self.hardware.wall_clock())),
+            Syscall::WallClock => {
+                let time = self.hardware.wall_clock().ok_or(Error::Unavailable)?;
+                Ok(Outcome::Return(time))
+            }
             Syscall::Log => {
                 if x[1] > MAX_MESSAGE as u64 {
                     return Err(Error::TooLarge);
@@ -296,6 +357,9 @@ impl<'a, H: Hardware, D: Devices> Kernel<'a, H, D> {
                     capacity: x[1],
                 };
                 self.slots[me].deadline = self.deadline(x[2]);
+                if x[2] > 0 {
+                    self.came_back(me);
+                }
                 self.deliver(me);
                 Ok(Outcome::Blocked)
             }
@@ -351,6 +415,9 @@ impl<'a, H: Hardware, D: Devices> Kernel<'a, H, D> {
             Syscall::BlockWrite => {
                 allow(rights.block)?;
                 let (sector, len) = self.check_transfer(me, x, false)?;
+                // Until records without a time are put in order (clock.md), a board
+                // that does not know the time stores nothing at all.
+                self.hardware.wall_clock().ok_or(Error::Unavailable)?;
                 self.operate(me, Operation::Write { sector, len }, x[1])
             }
             Syscall::BlockFlush => {
@@ -453,6 +520,7 @@ impl<'a, H: Hardware, D: Devices> Kernel<'a, H, D> {
                     let token = self.tokens;
                     self.slots[from].state = State::Waiting { call, token };
                     self.finish_receive(to, call.len, from as u64, token);
+                    self.slots[to].watch.took_call(token);
                 }
                 Err(error) => self.finish(from, Err(error)),
             }
@@ -466,7 +534,11 @@ impl<'a, H: Hardware, D: Devices> Kernel<'a, H, D> {
             }
             _ => None,
         });
-        let (from, call) = caller.ok_or(Error::BadArgument)?;
+        let Some((from, call)) = caller else {
+            // Answering a caller that has given up is a sign of life too.
+            self.answered(me, token);
+            return Err(Error::BadArgument);
+        };
         if len > MAX_MESSAGE as u64 {
             return Err(Error::TooLarge);
         }
@@ -477,6 +549,7 @@ impl<'a, H: Hardware, D: Devices> Kernel<'a, H, D> {
             self.copy_between(me, address, from, call.reply_address, len)
         };
         self.finish(from, result.map(|()| len));
+        self.answered(me, token);
         result.map(|()| Outcome::Return(0))
     }
 
@@ -497,6 +570,7 @@ impl<'a, H: Hardware, D: Devices> Kernel<'a, H, D> {
 
     fn finish_receive(&mut self, who: usize, len: u64, sender: u64, extra: u64) {
         self.finish(who, Ok(len));
+        self.came_back(who);
         self.slots[who].frame.x[1] = sender;
         self.slots[who].frame.x[2] = extra;
     }
@@ -525,6 +599,83 @@ impl<'a, H: Hardware, D: Devices> Kernel<'a, H, D> {
                 .spawn(INIT)
                 .is_err()
                 .then(|| now.saturating_add(INIT_RESTART));
+        }
+    }
+
+    // Programs that stop answering. See `watch`.
+
+    /// Charge the time since the last look to whoever had it. Returns the time.
+    fn count_time(&mut self) -> u64 {
+        let now = self.hardware.now();
+        let alarm = self.alarm.take().unwrap_or(now);
+        let mut passed = alarm.min(now).saturating_sub(self.counted);
+        if now.saturating_sub(alarm) > LAP {
+            // The machine was held up, and nothing tells since when.
+            passed = passed.min(LAP);
+        }
+        self.counted = now;
+        if let Some(running) = self.running {
+            self.slots[running].watch.ran(passed);
+        }
+        for slot in &mut self.slots {
+            if could_answer(&slot.state) {
+                slot.watch.free(passed);
+            }
+        }
+        now
+    }
+
+    fn came_back(&mut self, me: usize) {
+        #[cfg(feature = "trace")]
+        self.note(me, 0, self.slots[me].watch.turn());
+        self.slots[me].watch.came_back();
+    }
+
+    /// It has done what it can about this token. Its caller no longer waits.
+    fn answered(&mut self, me: usize, token: u64) {
+        #[cfg(feature = "trace")]
+        self.note(me, 1, self.slots[me].watch.hold().unwrap_or(0));
+        let waits =
+            |slot: &Slot| matches!(slot.state, State::Waiting { call, .. } if call.to == me);
+        let more = self.slots.iter().any(waits);
+        self.slots[me].watch.answered(token, more);
+    }
+
+    #[cfg(feature = "trace")]
+    fn note(&mut self, me: usize, which: usize, time: u64) {
+        const STEP: u64 = 1_000_000;
+        if time > self.longest[me][which].saturating_add(STEP) {
+            self.longest[me][which] = time;
+            let name = ["turn", "hold"][which];
+            let time = time / 1000;
+            let _ = writeln!(
+                Log(&mut self.hardware),
+                "longest {name}: program={me} us={time}"
+            );
+        }
+    }
+
+    /// Only a program that could have answered is ever ended here, so no device
+    /// request of its own is under way.
+    fn end_stuck(&mut self) {
+        for index in 0..PROGRAMS {
+            let Slot { state, watch, .. } = self.slots[index];
+            let Some(cause) = watch.overdue(limits(index)) else {
+                continue;
+            };
+            if !could_answer(&state) {
+                continue;
+            }
+            let _ = writeln!(
+                Log(&mut self.hardware),
+                "user stuck: program={index} cause={cause:?} pc={:#x}",
+                self.slots[index].frame.pc
+            );
+            let code = match cause {
+                Cause::Turn => ended::TURN,
+                Cause::Hold => ended::HOLD,
+            };
+            self.end(index, ended::STUCK, code);
         }
     }
 
@@ -785,9 +936,11 @@ impl<'a, H: Hardware, D: Devices> Kernel<'a, H, D> {
             charged: before - self.frames.free_count(),
             ..EMPTY
         };
+        #[cfg(feature = "trace")]
+        let _ = writeln!(Log(&mut self.hardware), "user start: program={index}");
         #[cfg(any(test, feature = "crash-test"))]
-        if core::mem::take(&mut self.doomed[index]) {
-            self.slots[index].frame.pc = 0;
+        if let Some(pc) = self.doomed[index].take() {
+            self.slots[index].frame.pc = pc;
         }
         Ok(())
     }
@@ -813,6 +966,8 @@ impl<'a, H: Hardware, D: Devices> Kernel<'a, H, D> {
                 Access::ReadWrite,
             )?;
         }
+        #[cfg(feature = "crash-test")]
+        self.add_page(root, LOOP_ADDRESS, &LOOP, Access::Execute)?;
         Ok(())
     }
 
@@ -838,7 +993,7 @@ impl<'a, H: Hardware, D: Devices> Kernel<'a, H, D> {
         result
     }
 
-    /// Tear down the running process and tell everyone who depends on it.
+    /// Tear down a process that waits for no device and tell everyone who depends on it.
     fn end(&mut self, me: usize, reason: u32, code: i64) {
         self.hardware.activate(self.root, 0);
         self.hardware.forget(asid(me));
@@ -880,6 +1035,19 @@ impl<H: Hardware> Write for Log<'_, H> {
         self.0.log(text.as_bytes());
         Ok(())
     }
+}
+
+fn limits(index: usize) -> Limits {
+    let manifest = manifest(Program::ALL[index]);
+    Limits {
+        turn: manifest.turn_limit,
+        hold: manifest.hold_limit,
+    }
+}
+
+/// Not free, and not waiting for a device or another program.
+fn could_answer(state: &State) -> bool {
+    matches!(state, State::Ready | State::Receiving { .. })
 }
 
 /// Zero is the kernel's own.

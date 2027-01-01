@@ -88,7 +88,7 @@ impl Inbox {
         }
     }
 
-    /// Takes back an entry whose part could not be stored. It will come again.
+    /// Takes back an entry whose part was refused for good.
     pub fn not_stored(&mut self, mut entry: Entry, index: usize) {
         entry.parts[index] = None;
         if entry.records.iter().any(|r| r.id != 0) {

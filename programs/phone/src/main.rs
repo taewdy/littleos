@@ -35,7 +35,7 @@ struct Service {
 fn now() -> Now {
     Now {
         monotonic: rt::monotonic(),
-        wall: rt::wall_clock(),
+        wall: rt::wall_clock().unwrap_or(rt::proto::UNKNOWN_TIME),
     }
 }
 

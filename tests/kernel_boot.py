@@ -5,50 +5,69 @@
 2. The self-test image runs hostile programs that report over serial.
 3. The device image checks disk, modem port, display and input from EL0, with
    this script as the outside world.
-4. The crash-test image must crash and restart each service on request.
+4. The crash-test image must crash or hang each service on request, and start
+   it again. With the disk silent, one hangs in the middle of a disk request.
 5. The fault image disturbs the disk and display underneath their drivers. The
    rest of the phone must keep running, and the devices must come back.
 6. Images with a deliberate kernel fault must print one diagnostic and stop.
+7. The kernel also starts as an arm64 `Image`, at several addresses, with the
+   Pixel 3a's memory layout, and refuses starts it cannot trust.
+
+All of it runs on GICv2 and on GICv3, side by side, so two QEMUs at a time.
 """
 
+import argparse
 import json
 import random
 import re
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
-from build import build  # noqa: E402
+from build import beside, build, check_private  # noqa: E402
+from device_tree import phone, text  # noqa: E402
 
 # CPU seconds an idle guest may use in two. Measured at 0.00 to 0.01, even on a
 # heavily loaded machine, in steps of 0.01.
 IDLE_LIMIT = 0.05
 GREETING = b"Hello, LittleOS kernel!\n"
 RESULTS = ROOT / "target/kernel/qemu"
+# Set by the command line.
+GIC = 2
 
 
 class Machine:
     """One QEMU process, killed on exit."""
 
-    def __init__(self, image, name, memory=128, cpu="cortex-a57", devices=()):
+    def __init__(
+        self, image, name, memory=128, cpu="cortex-a57", devices=(), start="elf", options=""
+    ):
+        """`start` is "elf", "image" as QEMU starts Linux, or "none" if `devices`
+        load everything themselves."""
         self.name = name
-        self.logs = RESULTS / name
+        self.logs = RESULTS / f"gicv{GIC}" / name
         self.logs.mkdir(parents=True, exist_ok=True)
         (self.logs / "exceptions.log").write_bytes(b"")
         command = (
-            f"qemu-system-aarch64 -machine virt-11.1 -accel tcg -smp 1 -cpu {cpu} "
+            f"qemu-system-aarch64 -machine virt-11.1,gic-version={GIC}{options} -accel tcg -smp 1 -cpu {cpu} "
             f"-m {memory}M -nodefaults -display none -monitor none -serial stdio "
             "-nic none -no-reboot -global virtio-mmio.force-legacy=false "
-            "-d int,guest_errors -D exceptions.log -device"
+            "-d int,guest_errors -D exceptions.log"
         ).split()
         escaped = str(image).replace(",", ",,")
-        command += [f"loader,file={escaped},cpu-num=0", *devices]
+        if start == "elf":
+            command += ["-device", f"loader,file={escaped},cpu-num=0"]
+        elif start == "image":
+            command += ["-kernel", str(beside(image))]
+        command += devices
         with (
             (self.logs / "serial.log").open("wb") as out,
             (self.logs / "qemu.log").open("wb") as errors,
@@ -97,9 +116,9 @@ class Machine:
         return cpu_seconds(self.vm.pid) - before
 
 
-def run(image, name, until, seconds, memory=128, cpu="cortex-a57"):
+def run(image, name, until, seconds, memory=128, cpu="cortex-a57", **more):
     """Boot until `until(serial)` holds. Return serial, the trace and CPU seconds."""
-    with Machine(image, name, memory, cpu) as machine:
+    with Machine(image, name, memory, cpu, **more) as machine:
         machine.wait(until, seconds)
         busy = machine.idle()
     return machine.serial(), machine.trace(), busy
@@ -122,10 +141,10 @@ def guest_errors(trace):
     return [line for line in trace.splitlines() if not report.match(line)]
 
 
-def check_normal(image):
+def check_normal(image, start="elf"):
     for memory in (128, 256, 1024):
         serial, trace, busy = run(
-            image, f"normal-{memory}", lambda s: s == GREETING, 15, memory
+            image, f"normal-{start}-{memory}", lambda s: s == GREETING, 15, memory, start=start
         )
         assert serial == GREETING, serial
         taken = set(re.findall(r"Taking exception \d+ \[([^\]]+)\]", trace))
@@ -133,7 +152,7 @@ def check_normal(image):
         assert not guest_errors(trace), guest_errors(trace)[:5]
         # Every service is asleep, so the emulated CPU must be too.
         assert busy < IDLE_LIMIT, f"idle guest used {busy:.2f} s of CPU in 2 s"
-        print(f"PASS normal image, {memory} MiB, idle CPU {busy / 2:.1%}")
+        print(f"PASS normal image as {start}, {memory} MiB, idle CPU {busy / 2:.1%}")
 
 
 def expected_tests():
@@ -141,21 +160,425 @@ def expected_tests():
     table = source[source.index("UI_CASES") : source.index("];")]
     names = re.findall(r'^\s*\("([a-z-]+)"', table, re.M)
     assert len(names) > 20
-    return ["init-limits", *names, "churn", "runaway-preempted", "init-restarted"]
+    return ["init-limits", *names, "churn", "runaway-preempted",
+            "runaway-1-ended", "runaway-2-ended", "init-restarted"]  # fmt: skip
 
 
-def check_selftest(image):
+def check_selftest(image, start="elf"):
     for cpu in ("cortex-a53", "cortex-a57"):
         serial, trace, _ = run(
-            image, f"selftest-{cpu}", lambda s: b"tests done" in s, 120, cpu=cpu
+            image, f"selftest-{start}-{cpu}", lambda s: b"tests done" in s, 120, cpu=cpu, start=start
         )
         lines = serial.decode(errors="replace").splitlines()
         results = [line for line in lines if line.startswith("test ")]
         wanted = [f"test {name} ok" for name in expected_tests()]
         details = "\n".join(line for line in lines if not line.startswith("user"))
         assert results == wanted, details
+        assert "no clock" not in serial.decode(), "virt has one"
         assert not guest_errors(trace), guest_errors(trace)[:5]
-        print(f"PASS self-test image, {cpu}, {len(results)} tests")
+        print(f"PASS self-test image as {start}, {cpu}, {len(results)} tests")
+
+
+# The Pixel 3a's memory: the holes both of its device trees agree on, see
+# docs/architecture/pixel-kernel.md. The sizes of the banks are made up.
+BANKS = [(0x80000000, 0x30000000), (0xB8000000, 0x8000000)]
+HOLES = [
+    (0x85700000, 0x600000),
+    (0x85E00000, 0x100000),
+    (0x85FC0000, 0x2F40000),
+    (0x8B000000, 0x9800000),
+    (0x9E400000, 0x1400000),
+]
+PICTURE = (0x9C000000, 0x2400000)
+TREE_AT = 0x8A000000
+
+
+def controller():
+    if GIC == 2:
+        return "arm,cortex-a15-gic", 0x8000000, 0x10000, 0x8010000, 0x10000
+    return "arm,gic-v3", 0x8000000, 0x10000, 0x80A0000, 0xF60000
+
+
+def place(scratch, name, contents, address, more=""):
+    """Options that put these bytes into memory before the start."""
+    path = scratch / name
+    path.write_bytes(contents)
+    escaped = str(path).replace(",", ",,")
+    return ["-device", f"loader,file={escaped},addr={address:#x},force-raw=on{more}"]
+
+
+# Starts the kernel at EL1 on a machine that starts at EL2. Kernels never do this.
+# HCR_EL2: AArch64 below. The system registers of a GICv3 are given to EL1.
+# Afterwards EL2 answers every call with -1.
+FROM_LEVEL_2 = [
+    0x58000240,  # ldr x0, tree
+    0x58000261,  # ldr x1, address
+    0x58000282,  # ldr x2, HCR
+    0xD51C1102,  # msr HCR_EL2, x2
+    0xD28078A2,  # mov x2, #0x3c5
+    0xD51C4002,  # msr SPSR_EL2, x2
+    0xD51C4021,  # msr ELR_EL2, x1
+    0xD51CE07F,  # msr CNTVOFF_EL2, xzr
+    0x10003F02,  # adr x2, vectors
+    0xD51CC002,  # msr VBAR_EL2, x2
+    0x580001C2,  # ldr x2, is it a GICv3
+    0xB4000082,  # cbz x2, past the isb
+    0xD28001E2,  # mov x2, #0xf
+    0xD51CC9A2,  # msr ICC_SRE_EL2, x2
+    0xD5033FDF,  # isb
+    0xAA1F03E1,  # mov x1, xzr
+    0xAA1F03E2,  # mov x2, xzr
+    0xD69F03E0,  # eret
+]
+LEVEL_2_ANSWERS = [
+    0x92800000,  # mov x0, #-0x1
+    0xD69F03E0,  # eret
+]
+
+
+def lowered(tree_at, address):
+    """That code, with its data after it and its vectors at 2 KiB."""
+    code = struct.pack(f"<{len(FROM_LEVEL_2)}I", *FROM_LEVEL_2)
+    code += struct.pack("<4Q", tree_at, address, 1 << 31, GIC == 3)
+    # Synchronous, from EL1.
+    return code.ljust(0xC00, b"\0") + struct.pack("<2I", *LEVEL_2_ANSWERS)
+
+
+def mapped(tree_at, address, level):
+    """Code that starts the kernel with the MMU on, at EL1 or EL2. Every address up to
+    4 GiB is mapped to itself, so a kernel that did not look would run and write."""
+    table = 0x7F001000
+    # TCR: 39-bit addresses, 4 KiB pages, 36-bit physical. SCTLR: MMU and caches on.
+    control = {1: 1 << 32 | 1 << 23 | 25, 2: 0x80810019}[level]
+    data = (tree_at, address, table, control, 0xFF, 0x30C51835)
+    words = 12
+    # ldr x<n>, data[n]
+    code = [0x58000000 | (words + n) << 5 | n for n in range(6)]
+    code += [
+        register | (0x40000 if level == 2 else 0)
+        for register in (
+            0xD5182002,  # msr TTBR0, x2
+            0xD5182043,  # msr TCR, x3
+            0xD518A204,  # msr MAIR, x4
+        )
+    ]
+    code += [
+        0xD5033FDF,  # isb
+        0xD5181005 | (0x40000 if level == 2 else 0),  # msr SCTLR, x5
+        0xD61F0020,  # br x1
+    ]
+    assert len(code) == words
+    blocks = [n << 30 | (0x741 if level == 2 else 0x701) for n in range(4)]
+    start = struct.pack(f"<{words}I6Q", *code, *data)
+    return start.ljust(0x1000, b"\0") + struct.pack("<4Q", *blocks)
+
+
+def loaded(scratch, image, address, tree, tree_at=TREE_AT, level_2=False, mmu_level=None):
+    """Start the `Image` at this address as a bootloader does: `x0` points to the
+    device tree and the other registers are zero."""
+    # ldr x0, tree; ldr x1, entry; br x1; nop; tree: .quad; entry: .quad
+    jump = struct.pack("<4I2Q", 0x58000080, 0x580000A1, 0xD61F0020, 0xD503201F, tree_at, address)
+    if level_2:
+        jump = lowered(tree_at, address)
+    if mmu_level:
+        jump = mapped(tree_at, address, mmu_level)
+    return [
+        *place(scratch, "kernel", beside(image).read_bytes(), address),
+        *place(scratch, "tree", tree, tree_at),
+        *place(scratch, "jump", jump, 0x7F000000, ",cpu-num=0"),
+    ]
+
+
+def check_layout(image, name="layout", clock=True):
+    """The self-tests with the Pixel's memory layout at its real addresses. The
+    edges of the holes must stay as they were. That no page of a hole is ever
+    allocated or mapped is shown by the host tests."""
+    pattern = random.Random(3).randbytes(4096)
+    # With text on it the picture does not stay as it was.
+    holes = HOLES if name == "pixel-like" else [*HOLES, PICTURE]
+    # The tree itself is on both lists, as a bootloader may do.
+    tree = phone(controller(), BANKS, [*holes, (TREE_AT, 0x1000)], reserve=[(TREE_AT, 0x1000)])
+    with tempfile.TemporaryDirectory(prefix="los") as scratch:
+        scratch = Path(scratch)
+        devices = loaded(scratch, image, 0x80080000, tree)
+        # Between the banks is a hole that only the banks tell of.
+        edges = [at for base, size in holes for at in (base, base + size - 4096)]
+        edges += [0xB0000000, 0xB7FFF000, 0x7FFFF000]
+        for index, at in enumerate(edges):
+            devices += place(scratch, f"hole{index}", pattern, at)
+        devices += ["-qmp", f"unix:{scratch}/qmp,server=on,wait=off"]
+        with Machine(image, name, 3072, devices=devices, start="none") as machine:
+            machine.wait(lambda s: b"tests done" in s, 180)
+            control = Control(scratch / "qmp")
+            for at in edges:
+                kept = scratch / "kept"
+                control.send("pmemsave", val=at, size=4096, filename=str(kept))
+                assert kept.read_bytes() == pattern, f"changed at {at:#x}"
+        lines = machine.serial().decode(errors="replace").splitlines()
+        results = [line for line in lines if line.startswith("test ")]
+        assert results == [f"test {name} ok" for name in expected_tests()], lines
+        assert ("no clock" in " ".join(lines)) != clock
+        assert not guest_errors(machine.trace()), guest_errors(machine.trace())[:5]
+    print(f"PASS the Pixel's memory layout, {name}: {len(results)} tests, {len(edges)} edges untouched")
+
+
+def letters():
+    """The kernel's font, as the pixels of one cell without colour."""
+    source = (ROOT / "kernel/src/screen/font.rs").read_text()
+    rows = re.findall(r"^    \[((?:0x\w\w, ){6}0x\w\w)\], //", source, re.M)
+    assert len(rows) == 95
+    found = {}
+    for index, text in enumerate(rows):
+        dots = [0, *(int(row, 16) for row in text.split(", ")), 0]
+        lines = []
+        for row in dots:
+            line = b"\0" * 2 + b"".join(bytes([row >> bit & 1]) * 4 for bit in (4, 3, 2, 1, 0))
+            lines += [line + b"\0" * 2] * 4
+        found[b"".join(lines)] = chr(0x20 + index)
+    return found
+
+
+def read_screen(picture):
+    """The text on the picture, by comparing every pixel with the font."""
+    known, stride, lines = letters(), 1080 * 4, []
+    assert set(picture[3::4]) == {0xFF}, "the unused byte of every pixel"
+    assert picture[0::4] == picture[1::4] == picture[2::4] and set(picture[0::4]) <= {0, 0xFF}
+    ink = picture[0::4].replace(b"\xff", b"\1")
+    for top in range(0, 61 * 36, 36):
+        rows = [ink[(top + y) * stride // 4 :][:1080] for y in range(36)]
+        cells = (b"".join(row[x : x + 24] for row in rows) for x in range(0, 45 * 24, 24))
+        lines.append("".join(known[cell] for cell in cells).rstrip())
+    assert not any(ink[61 * 36 * 1080 :]), "below the last line"
+    return lines
+
+
+def check_silent_starts(image):
+    """Starts that end before Rust runs. All the kernel can show is a white band,
+    and not even that if the MMU is on. The rest stays as the bootloader left it."""
+    base, size = PICTURE
+    noise = random.Random(4).randbytes(size)
+    tree = phone(controller(), BANKS, HOLES)
+
+    def boot(name, address, band, mmu_level=None):
+        options = ",virtualization=on" if mmu_level == 2 else ""
+        with tempfile.TemporaryDirectory(prefix="los") as scratch:
+            scratch = Path(scratch)
+            devices = loaded(scratch, image, address, tree, mmu_level=mmu_level)
+            devices += place(scratch, "noise", noise, base)
+            devices += ["-qmp", f"unix:{scratch}/qmp,server=on,wait=off"]
+            with Machine(
+                image, name, 3072, devices=devices, start="none", options=options
+            ) as machine:
+                assert machine.idle() < IDLE_LIMIT
+                control = Control(scratch / "qmp")
+                # It sleeps in the kernel's own code, with the MMU as it was.
+                registers = control.send("human-monitor-command", **{"command-line": "info registers"})
+                at = int(re.search(r"PC=(\w+)", registers)[1], 16)
+                assert address <= at < address + 0x10000, registers
+                level = mmu_level or 1
+                assert f"EL{level}h" in registers, registers
+                kept = scratch / "kept"
+                control.send("pmemsave", val=base, size=size, filename=str(kept))
+                picture = kept.read_bytes()
+        assert not machine.serial() and "Taking exception" not in machine.trace(), name
+        assert not guest_errors(machine.trace()), guest_errors(machine.trace())[:5]
+        assert picture == b"\xff" * band + noise[band:], name
+
+    boot("screen-odd-start", 0x80080800, 4320 * 64)
+    for level in (1, 2):
+        boot(f"screen-mmu-level-{level}", 0x80080000, 0, mmu_level=level)
+    print("PASS a white band if it is too early for text, nothing if the MMU is on at EL1 or EL2")
+
+
+def check_screen(image):
+    """What the kernel writes on a bootloader's picture, on the Pixel's memory."""
+    described = {
+        "compatible": text("simple-framebuffer"),
+        "width": struct.pack(">I", 1080),
+        "height": struct.pack(">I", 2220),
+        "stride": struct.pack(">I", 4320),
+        "format": text("a8r8g8b8"),
+    }
+    base, size = PICTURE
+    visible = 4320 * 2220
+    noise = random.Random(4).randbytes(size)
+
+    def boot(name, chosen, until, tree=None):
+        # Nothing but the kernel itself says that the picture is not free RAM.
+        tree = tree or phone(controller(), BANKS, HOLES, {"framebuffer@9c000000": (chosen, {})})
+        with tempfile.TemporaryDirectory(prefix="los") as scratch:
+            scratch = Path(scratch)
+            devices = loaded(scratch, image, 0x80080000, tree)
+            devices += place(scratch, "noise", noise, base)
+            devices += ["-qmp", f"unix:{scratch}/qmp,server=on,wait=off"]
+            with Machine(image, name, 3072, devices=devices, start="none") as machine:
+                machine.wait(until, 20)
+                assert machine.idle() < IDLE_LIMIT
+                kept = scratch / "kept"
+                Control(scratch / "qmp").send("pmemsave", val=base, size=size, filename=str(kept))
+                picture = kept.read_bytes()
+            (machine.logs / "picture.raw").write_bytes(picture[:visible])
+        assert not guest_errors(machine.trace()), guest_errors(machine.trace())[:5]
+        assert picture[visible:] == noise[visible:], "drawn below the picture"
+        shown = read_screen(picture[:visible])
+        serial = machine.serial().decode().splitlines()
+        # Long lines go on in the next one.
+        wrapped = [line[at : at + 45] for line in serial for at in range(0, len(line) or 1, 45)]
+        return shown, wrapped + [""] * (61 - len(wrapped)), serial
+
+    timer = b"timer interrupt 27 came\n"
+    shown, wanted, serial = boot("screen", described, lambda s: timer in s)
+    assert shown == wanted, shown
+    for line in [
+        "EL1, kernel at 0x80080000",
+        "no watchdog runs",
+        "RAM 0x80000000 to 0xb0000000",
+        "RAM 0xb8000000 to 0xc0000000",
+        "Hello, LittleOS kernel!",
+    ]:
+        assert line in serial, serial
+
+    shown, wanted, _ = boot("screen-refused", described, lambda s: s.endswith(b"\n") and b"panic" in s,
+                            tree=b"\0" * 64)  # fmt: skip
+    assert shown == wanted and "no device tree" in " ".join(shown), shown
+
+    other = {**described, "width": struct.pack(">I", 720)}
+    shown, _, serial = boot("screen-other", other, lambda s: timer in s)
+    # It says so there, and draws nothing more. The rest runs on.
+    assert [line for line in shown if line][-1] == "the device tree describes another picture", shown
+    assert "Hello, LittleOS kernel!" in serial and "Hello, LittleOS kernel!" not in shown
+    print("PASS text on the picture, pixel by pixel, also before a stop")
+
+
+def check_light(images):
+    """The builds that restart the machine 20 s and 40 s after the greeting."""
+
+    def boot(name, firmware, level_2, image=images / "light"):
+        """Until QEMU ends by itself, which a restart does here, or the kernel
+        says that there is none."""
+        tree = phone(controller(), BANKS, HOLES, firmware=firmware)
+        options = ",virtualization=on" if level_2 else ""
+        with tempfile.TemporaryDirectory(prefix="los") as scratch:
+            devices = loaded(Path(scratch), image, 0x80080000, tree, level_2=level_2)
+            with Machine(image, name, 3072, devices=devices, start="none", options=options) as machine:
+                machine.wait(lambda s: GREETING in s, 20)
+                start, limit = time.monotonic(), 50
+                while machine.vm.poll() is None and b"no restart" not in machine.serial():
+                    assert time.monotonic() - start < limit, machine.serial()
+                    if b"failed" in machine.serial():
+                        break
+                    time.sleep(0.02)
+                took, ended = time.monotonic() - start, machine.vm.poll()
+                if ended is None:
+                    assert machine.idle() < IDLE_LIMIT, "it must run on"
+        assert not guest_errors(machine.trace()), guest_errors(machine.trace())[:5]
+        return machine.serial().decode().removeprefix(GREETING.decode()), took, ended
+
+    for name, firmware, level_2 in (("hvc", "hvc", False), ("smc", "smc", True)):
+        times = []
+        for delay, image in ((20, "light"), (40, "light-40")):
+            said, took, ended = boot(f"{image}-{name}", firmware, level_2, images / image)
+            assert (said, ended) == (f"restart in {delay} s\nrestarting\n", 0), (name, said, ended)
+            assert delay - 0.2 < took < delay + 2, (name, delay, took)
+            times.append(took)
+        # What tells our restart from one that something else makes.
+        assert 19 < times[1] - times[0] < 21, (name, times)
+        print(f"PASS restart by {name.upper()} {times[0]:.1f} s and {times[1]:.1f} s after the greeting")
+    waits = "restart in 20 s\nrestarting\n"
+    # Called with the other instruction, our own EL2 answers.
+    said, took, ended = boot("light-returns", "hvc", True)
+    assert (said, ended) == (waits + "the restart failed: -1\n", None) and took > 19.8, said
+    said, _, ended = boot("light-none", None, False)
+    assert (said, ended) == ("no restart: no PSCI in the device tree\n", None), said
+    print("PASS what is said when the restart fails, or there is none")
+
+
+def check_package():
+    """The files for a Pixel 3a, taken apart as its bootloader would. No phone and
+    no QEMU: only that they are what they should be."""
+    trees = [phone(("arm,gic-v3", 0x17A00000, 0x10000, 0x17A60000, 0x100000), BANKS, HOLES)] * 2
+    with tempfile.TemporaryDirectory(prefix="los") as scratch:
+        tree = Path(scratch) / "trees"
+        tree.write_bytes(b"".join(trees))
+        command = [sys.executable, ROOT / "tools/build.py", "--board", "pixel3a"]
+        output = ["--output", str(Path(scratch) / "kernel"), "--device-tree"]
+        made = subprocess.check_output([*command, *output, tree], text=True)
+        packed = Path(made.splitlines()[-1]).read_bytes()
+        raw = (Path(scratch) / "kernel.Image").read_bytes()
+        for light in ("first-light", "first-light-40"):
+            subprocess.check_output([*command, "--features", light, *output, tree])
+        for bad in (b"", b"text", trees[0][:-1], trees[0] + b"more"):
+            tree.write_bytes(bad)
+            result = subprocess.run([*command, *output, tree], capture_output=True, text=True)
+            assert result.returncode and "device tree" in result.stderr, result
+    fields = struct.unpack_from("<8s10I", packed)
+    magic, kernel, _, ramdisk, _, second, _, _, page, version, _ = fields
+    assert (magic, second, page, version) == (b"ANDROID!", 0, 4096, 0), fields
+    assert not any(packed[64 : 64 + 512]), "command line"
+    inflate = zlib.decompressobj(wbits=31)
+    assert inflate.decompress(packed[page : page + kernel]) == raw
+    # What follows the compressed kernel is where the device trees are looked for.
+    assert inflate.unused_data == b"".join(trees)
+    start = page + -(-kernel // page) * page
+    assert packed[start : start + 6] == b"070701" and ramdisk
+    assert len(packed) == start + page
+    check_private("the boot image", packed)
+    check_private("the Pixel 3a's Image", raw)
+    offset, size, flags = struct.unpack_from("<QQQ", raw, 8)
+    assert (offset, flags, raw[56:60]) == (0x80000, 0xA, b"ARMd") and size > len(raw)
+    print("PASS files for a Pixel 3a, which have never run on one")
+
+
+def check_starts(image):
+    """Starts that are unusual, and starts that must be refused with one line."""
+
+    def boot(name, tree, wanted, address=0x80080000, tree_at=TREE_AT, options="", start="none"):
+        with tempfile.TemporaryDirectory(prefix="los") as scratch:
+            devices = [] if start != "none" else loaded(Path(scratch), image, address, tree, tree_at)
+            serial, trace, busy = run(
+                image, name, lambda s: s.endswith(b"\n"), 15, 3072,
+                devices=devices, start=start, options=options,
+            )  # fmt: skip
+        assert re.fullmatch(wanted, serial.decode()), (name, serial)
+        assert busy < IDLE_LIMIT and not guest_errors(trace), (name, busy, guest_errors(trace)[:5])
+
+    def tree(banks=BANKS, holes=HOLES, **more):
+        return phone(controller(), banks, holes, **more)
+
+    healthy = GREETING.decode()
+    boot("start-odd-address", tree(), healthy, address=0xA0123000)
+    boot("start-second-bank", tree(), healthy, address=0xB8000000)
+    # Reached only through its tables: far more holes than blocks to go round.
+    many = [(0x8C000000 + 0x301000 * n, 0x1000) for n in range(58)]
+    boot("start-many-holes", tree(holes=many), healthy)
+    print("PASS starts at 3 addresses, with 58 holes")
+
+    good = tree()
+    refused = {
+        "no-tree": (b"\0" * 64, "no device tree"),
+        "cut-tree": (good[:4] + struct.pack(">I", len(good) // 2) + good[8:], "damaged device tree"),
+        "too-many-holes": (
+            tree(holes=[(0x8C000000 + 0x2000 * n, 0x1000) for n in range(70)]),
+            "too many reserved regions",
+        ),
+        "too-many-banks": (tree([(0x80000000 + n * 0x2000000, 0x1000000) for n in range(17)]),
+                           "too many RAM banks"),
+        "endless-hole": (tree(holes=[(0x90000000, 2**64 - 1)]), "region at 0x90000000 is too large"),
+        "endless-bank": (tree([(0x80000000, 2**64 - 1)]), "region at 0x80000000 is too large"),
+        "high-bank": (tree([(0x80000000, 1 << 39)]), "RAM bank at 0x80000000 ends too high"),
+        "kernel-in-hole": (tree(holes=[(0x80100000, 0x1000)]), "the kernel is not in free RAM"),
+        "kernel-outside": (tree([(0xA0000000, 0x10000000)]), "the kernel is not in free RAM"),
+        "other-controller": (phone((controller()[0], 0x17A00000, 0x10000, 0x17A60000, 0x100000),
+                                   BANKS, HOLES), "unknown interrupt controller"),
+        "little-memory": (tree([(0x80000000, 0x700000)]), "not enough memory"),
+    }  # fmt: skip
+    for name, (blob, reason) in refused.items():
+        boot(name, blob, rf"Kernel panic: cannot start: {re.escape(reason)} at src/main\.rs:\d+\n")
+    boot("odd-tree", good, r"Kernel panic: cannot start: no device tree at .*\n", tree_at=TREE_AT + 4)
+    boot("level-2", good, r"Kernel panic: started at EL2, not EL1 at .*\n", options=",virtualization=on")
+    boot("elf-level-2", good, r"Kernel panic: started at EL2, not EL1 at .*\n",
+         options=",virtualization=on", start="elf")  # fmt: skip
+    print(f"PASS {len(refused) + 3} starts refused, each with one line")
 
 
 def connect(path):
@@ -184,7 +607,7 @@ class Control:
     def send(self, command, **arguments):
         self.write(command, **arguments)
         self.stream.flush()
-        self.finish()
+        return self.finish()
 
     def write(self, command, **arguments):
         """Queue a command. Each needs one `finish` later."""
@@ -196,7 +619,7 @@ class Control:
             if "error" in answer:
                 raise AssertionError(answer)
             if "return" in answer:
-                return
+                return answer["return"]
 
     def key(self, name, down):
         key = {"type": "qcode", "data": name}
@@ -317,6 +740,9 @@ def check_devices(image):
             print("PASS port: 3 x 300 kB echoed, across restarts of its owner")
 
             used = 3
+            # init waits longer after every crash. A hang-up before the fourth
+            # phone runs would find nobody sending.
+            seen(4, b"user start: program=2")
             for count in range(1, 13):
                 hang_up_mid_transfer(scratch / "modem")
                 seen(2 * count - 1, b"port ended")
@@ -394,7 +820,12 @@ def check_crash(image):
             expected = count - (count >= 5)
             aborts = machine.trace().count("[Prefetch Abort]")
             assert aborts == expected, f"{aborts} aborts after {count} bytes"
-        assert machine.idle() < IDLE_LIMIT
+        # The others make a service loop, which is no fault.
+        machine.vm.stdin.write(b"5678")
+        machine.vm.stdin.flush()
+        time.sleep(sum(TURN_LIMITS.values()) + 5)
+        assert machine.trace().count("[Prefetch Abort]") == expected
+        assert machine.idle() < IDLE_LIMIT, "something still loops"
     taken = re.findall(r"Taking exception \d+ \[([^\]]+)\] on CPU 0\n(.*)", machine.trace())
     kinds = {kind for kind, _ in taken}
     # An idle guest may take every interrupt while it sleeps, without a trap.
@@ -402,7 +833,97 @@ def check_crash(image):
     assert {origin for _, origin in taken} == {"...from EL0 to EL1"}, set(taken)
     assert not guest_errors(machine.trace()), guest_errors(machine.trace())[:5]
     assert machine.serial() == GREETING, machine.serial()
-    print("PASS crash-test image: 12 crashes, 12 restarts, serial unchanged")
+    print("PASS crash-test image: 12 crashes, 12 restarts, 4 loops, serial unchanged")
+
+
+def limits():
+    """Seconds of CPU time each service may use, from the manifest."""
+    source = (ROOT / "crates/abi/src/manifest.rs").read_text()
+    table = source[source.index("pub const fn manifest") :]
+    usual = re.search(r"turn_limit: (\d+) \* SECOND", source)[1]
+    out = {}
+    for name, body in re.findall(r"Program::(\w+) => Manifest \{(.*?)\n        \}", table, re.S):
+        own = re.search(r"turn_limit: (\d+) \* SECOND", body)
+        out[name] = int(own[1] if own else usual)
+    assert list(out) == ["Init", "Data", "Phone", "Location", "Ui"], out
+    return {number: out[name] for number, name in enumerate(out) if number}
+
+
+TURN_LIMITS = limits()
+
+
+def check_hang(image):
+    """A service that loops is ended after its limit and comes back. If it loops
+    again at once, it waits twice as long for its next life."""
+
+    def ends(serial, number):
+        return serial.count(b"init: ExitInfo { program: %d, reason: 2, code: 1 }" % number)
+
+    def starts(serial, number):
+        return serial.count(b"user start: program=%d\n" % number)
+
+    with Machine(image, "hang") as machine:
+        machine.wait(lambda s: starts(s, 4) == 1, 15)
+        time.sleep(2)
+        for number, limit in TURN_LIMITS.items():
+            pauses = []
+            for round in (1, 2, 3):
+                started = time.monotonic()
+                machine.vm.stdin.write(b"%d" % (4 + number))
+                machine.vm.stdin.flush()
+                machine.wait(lambda s: ends(s, number) == round, limit * 3 + 5, "no end")
+                ended = time.monotonic()
+                # A busy host makes it later, but nothing makes it earlier.
+                assert ended - started >= limit * 0.9, f"{number} ended too soon"
+                machine.wait(lambda s: starts(s, number) == round + 1, 10, "no restart")
+                pauses.append(time.monotonic() - ended)
+            assert pauses[2] > 0.3, f"no growing pause: {pauses}"
+        serial = machine.serial()
+        assert machine.idle() < IDLE_LIMIT
+    # Nobody but the four was ended, not even those who called them.
+    assert serial.count(b"ExitInfo") == 12, serial
+    assert not guest_errors(machine.trace()), guest_errors(machine.trace())[:5]
+    print("PASS crash-test image with trace: 12 loops ended and restarted, with growing pauses")
+
+
+def check_hang_in_flight(image):
+    """Data loops while the disk still owes it an answer, or is about to give one."""
+    with tempfile.TemporaryDirectory(prefix="los") as scratch:
+        scratch = Path(scratch)
+        with Machine(image, "hang-in-flight", devices=fault_devices(scratch)) as machine:
+
+            def send(data):
+                start = len(machine.serial())
+                machine.vm.stdin.write(data)
+                machine.vm.stdin.flush()
+                return start
+
+            def works(serial, start):
+                """Ended, started again, and the disk serves its next life."""
+                new = serial[start:]
+                at = new.find(b"user start: program=1\n")
+                return (
+                    b"init: ExitInfo { program: 1, reason: 2" in new[: max(at, 0)]
+                    and [r[1] for r in reports(new[at:]) if r[0] == "disk"][-3:] == [""] * 3
+                )
+
+            machine.wait(lambda s: len(reports(s)) >= 10, 20)
+            # The disk goes silent, so its request is under way until the kernel
+            # gives up after 5 seconds. Only then does Data get to loop.
+            start = send(b"B")
+            asked = time.monotonic()
+            time.sleep(0.5)
+            send(b"5")
+            time.sleep(0.5)
+            send(b"r")
+            machine.wait(lambda s: works(s, start), 40, "disk lost")
+            took = time.monotonic() - asked
+            assert took > 5 + TURN_LIMITS[1] * 0.9, f"only {took:.1f} s"
+            # And at any moment of its steady work.
+            start = send(b"5")
+            machine.wait(lambda s: works(s, start), 40, "disk lost")
+        assert not guest_errors(machine.trace()), guest_errors(machine.trace())[:5]
+    print("PASS device-fault image: data loops with a disk request under way, disk usable")
 
 
 REPORT = re.compile(
@@ -534,25 +1055,100 @@ def check_small_disk(image):
 
 
 def check_probe(feature, image, pattern):
-    serial, _, _ = run(image, feature, lambda s: s.count(b"\n") >= 2, 15)
+    serial, trace, busy = run(image, feature, lambda s: s.count(b"\n") >= 2, 15)
     lines = serial.decode().splitlines()
     assert len(lines) == 2 and lines[0] + "\n" == GREETING.decode(), lines
     assert re.fullmatch(pattern, lines[1]), lines[1]
+    # The kernel sleeps for good, also after a second fault while it stops.
+    assert busy < IDLE_LIMIT, busy
+    if feature == "probe-halt":
+        assert trace.count("[Data Abort]") == 2, trace[-900:]
     print(f"PASS {feature}: {lines[1]}")
 
 
+IMAGES = {
+    "phone": ("phone", []),
+    "selftest": ("selftest", ["trace"]),
+    "screen": ("phone", ["screen"]),
+    "pixel-like": ("selftest", ["screen", "trace"]),
+    "light": ("phone", ["first-light"]),
+    "light-40": ("phone", ["first-light-40"]),
+    "devices": ("devices", ["trace"]),
+    "crash": ("crash", []),
+    "hang": ("crash", ["trace"]),
+    "hang-in-flight": ("faults", ["trace", "crash-test"]),
+    "faults": ("faults", ["trace"]),
+    "small-disk": ("faults", ["trace", "fault-small-disk"]),
+    "probe-stack": ("phone", ["probe-stack"]),
+    "probe-text": ("phone", ["probe-text"]),
+    "probe-halt": ("phone", ["probe-halt"]),
+}
+FAULT = r"Kernel fault: synchronous from EL1 esr={} elr=0x\w+ far=0x\w+"
+
+
+def check_all(images):
+    """Everything here, on one version of the interrupt controller."""
+    check_normal(images / "phone")
+    check_normal(images / "phone", "image")
+    check_starts(images / "phone")
+    check_selftest(images / "selftest")
+    check_selftest(images / "selftest", "image")
+    check_layout(images / "selftest")
+    # Text on the picture and no clock, as on the Pixel.
+    check_layout(images / "pixel-like", "pixel-like", clock=False)
+    check_screen(images / "screen")
+    check_silent_starts(images / "screen")
+    check_light(images)
+    check_devices(images / "devices")
+    check_crash(images / "crash")
+    check_hang(images / "hang")
+    check_hang_in_flight(images / "hang-in-flight")
+    check_faults(images / "faults")
+    check_small_disk(images / "small-disk")
+    check_probe("probe-stack", images / "probe-stack", FAULT.format("0x960000\\w\\w"))
+    check_probe("probe-text", images / "probe-text", FAULT.format("0x9600004f"))
+    check_probe("probe-halt", images / "probe-halt", FAULT.format("0x960000\\w\\w"))
+
+
 def main():
-    image = build()
-    check_normal(image)
-    check_selftest(build("selftest", ["trace"]))
-    check_devices(build("devices", ["trace"]))
-    check_crash(build("crash"))
-    check_faults(build("faults", ["trace"]))
-    check_small_disk(build("faults", ["trace", "fault-small-disk"]))
-    fault = r"Kernel fault: synchronous from EL1 esr={} elr=0x\w+ far=0x\w+"
-    check_probe("probe-stack", build(features=["probe-stack"]), fault.format("0x960000\\w\\w"))
-    check_probe("probe-text", build(features=["probe-text"]), fault.format("0x9600004f"))
-    return subprocess.call([sys.executable, ROOT / "e2e/run.py", "--image", image])
+    global GIC
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--gic", type=int, choices=(2, 3), help="only this version, no black-box test")
+    parser.add_argument("--images", type=Path, help="use the images built here by an earlier run")
+    options = parser.parse_args()
+    images = options.images or RESULTS / "images"
+    if not options.images:
+        for name, (variant, features) in IMAGES.items():
+            build(variant, features, output=images / name)
+        # Also where the tester looks for them.
+        shipped = build()
+        crash = build("crash")
+        check_package()
+        made = [*(images / name for name in IMAGES), shipped, crash]
+        for image in (file for elf in made for file in (elf, beside(elf))):
+            check_private(image, image.read_bytes())
+        print(f"PASS no path of this computer in {len(made)} images, each as ELF and Image")
+    if options.gic:
+        GIC = options.gic
+        check_all(images)
+        return 0
+    # Each run is one QEMU at a time.
+    command = [sys.executable, "-u", __file__, "--images", str(images), "--gic"]
+    logs = {version: RESULTS / f"gicv{version}.log" for version in (2, 3)}
+    runs = {}
+    for version, log in logs.items():
+        with log.open("wb") as out:
+            runs[version] = subprocess.Popen(
+                [*command, str(version)], stdout=out, stderr=subprocess.STDOUT
+            )
+    failed = [version for version, child in runs.items() if child.wait()]
+    for version, log in logs.items():
+        print(f"GICv{version}:\n{log.read_text(errors='replace')}", flush=True)
+    if failed:
+        raise SystemExit(f"FAILED with GIC version {failed}")
+    if options.images:
+        return 0
+    return subprocess.call([sys.executable, ROOT / "e2e/run.py", "--image", shipped])
 
 
 if __name__ == "__main__":

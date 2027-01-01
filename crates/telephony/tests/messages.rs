@@ -413,12 +413,17 @@ fn acknowledged_only_when_durable() {
         rig.say(&cmt("Hello"));
         rig.wait(9 * SECOND);
         rig.silent();
+        assert!(rig.store.messages.is_empty());
         rig.store.fault = None;
+        // It is tried again after 7 and 12 s.
         rig.wait(SECOND);
-        rig.expect("AT+CNMI=2,2,0,1,0");
-        rig.say("OK");
-        rig.written.clear();
-        rig.say("+CSQ: 25,0|OK");
+        rig.exchange("AT+CSQ", "+CSQ: 25,0|OK");
+        rig.silent();
+        rig.wait(2 * SECOND);
+        assert_eq!(rig.texts(), ["Hello"]);
+        // The modem had given up, which it says. It is told at once to deliver.
+        rig.exchange("AT+CNMA=1", "+CMS ERROR: 340");
+        rig.exchange("AT+CNMI=2,2,0,1,0", "OK");
         rig.say(&cmt("Hello"));
         rig.exchange("AT+CNMA=1", "OK");
         assert_eq!(rig.texts(), ["Hello"]);
@@ -620,6 +625,7 @@ fn text_over_one_record_is_split_and_the_last_part_waits_for_all() {
     rig.silent();
     rig.store.fault = None;
     rig.say(&all[4]);
+    rig.wait(SECOND);
     rig.exchange("AT+CNMA=1", "OK");
     let joined = rig.texts().concat();
     assert!(joined.starts_with(&text), "every part in its place");

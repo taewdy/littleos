@@ -1,23 +1,29 @@
 //! Raw memory, translation registers and clocks behind `Hardware`.
 
-use crate::virt;
+use crate::{board, console, timer};
 use core::arch::asm;
 use littleos_kernel::frames::FRAME;
 use littleos_kernel::hardware::{Hardware, Physical};
 
-pub(super) struct Virt(());
+/// Lets every earlier load, store and cache operation finish.
+pub(super) fn barrier() {
+    // SAFETY: A barrier only orders accesses.
+    unsafe { asm!("dsb sy", options(nostack, preserves_flags)) };
+}
 
-impl Virt {
+pub(super) struct Machine(());
+
+impl Machine {
     /// Call once, at boot.
     pub(super) fn new() -> Self {
-        Virt(())
+        Machine(())
     }
 }
 
 // Physical memory is identity mapped, or the MMU is off. `Physical` callers pass
 // only frames from the allocator, or the framebuffer. Rust never holds references
 // into those, so these copies cannot alias one.
-impl Physical for Virt {
+impl Physical for Machine {
     fn read(&self, address: u64, out: &mut [u8]) {
         // SAFETY: See above. `out` is a separate live buffer.
         unsafe {
@@ -51,16 +57,16 @@ impl Physical for Virt {
     }
 }
 
-impl Hardware for Virt {
+impl Hardware for Machine {
     fn now(&self) -> u64 {
-        virt::now()
+        timer::now()
     }
-    fn wall_clock(&self) -> u64 {
-        virt::wall_clock()
+    fn wall_clock(&self) -> Option<u64> {
+        board::wall_clock()
     }
     fn log(&mut self, text: &[u8]) {
         if cfg!(feature = "trace") {
-            virt::write(text);
+            console::write(text);
         }
     }
     fn activate(&mut self, root: u64, asid: u16) {

@@ -34,8 +34,13 @@ const PROBES_BEFORE_NO_MODEM: u32 = 5;
 const SETTLE: u64 = SECOND / 5;
 const RESTART_AFTER: u64 = 10 * SECOND;
 const SIGNAL_EVERY: u64 = 10 * SECOND;
-/// Repeats settings and queries whose loss would otherwise go unnoticed.
+/// Repeats a query whose loss would otherwise go unnoticed.
 const REFRESH_EVERY: u64 = 60 * SECOND;
+/// Turns the delivery of SMS on again, in case the modem gave up waiting for an
+/// acknowledgement that nobody here knows of.
+const ROUTE_EVERY: u64 = 10 * SECOND;
+/// If the modem says that it gave up, this long after the last time.
+const ROUTE_AGAIN: u64 = 2 * SECOND;
 /// Short, because the location service cannot take a `Revoke` while it waits.
 const POSITION_LIMIT: u64 = 3 * SECOND;
 const MAX_POSITIONS: usize = 4;
@@ -154,7 +159,8 @@ pub struct Phone {
     signal_at: u64,
     refresh_at: u64,
     registration_due: bool,
-    routing_at: Option<u64>,
+    routing_at: u64,
+    routed_at: u64,
     /// Reply token and time limit.
     positions: VecDeque<(u64, u64)>,
     calls: Calls,
@@ -186,7 +192,8 @@ impl Phone {
             signal_at: 0,
             refresh_at: 0,
             registration_due: false,
-            routing_at: None,
+            routing_at: 0,
+            routed_at: 0,
             positions: VecDeque::new(),
             calls: Calls::default(),
             messages: Messages::default(),
@@ -262,11 +269,13 @@ impl Phone {
         self.settle();
     }
 
-    /// Call when the data service signals `HEALTH_CHANGED`. After a recovery it
-    /// may again hold messages as `Sending` that were finished long ago.
+    /// Call when the data service signals `HEALTH_CHANGED`. It may be ready now
+    /// for what it refused. After a recovery it may again hold messages as
+    /// `Sending` that were finished long ago.
     pub fn data_recovered(&mut self, now: Now) {
         self.now = now;
         self.recover_messages();
+        self.save_again_soon();
         self.settle();
     }
 
@@ -306,7 +315,7 @@ impl Phone {
                 Session::Settling { until } => Some(until),
                 Session::Ready => [
                     self.restart_at,
-                    self.routing_at,
+                    (!self.owes_acknowledgement()).then_some(self.routing_at),
                     Some(self.signal_at),
                     Some(self.refresh_at),
                     self.calls.poll_at,
@@ -570,10 +579,6 @@ impl Phone {
         if time >= self.refresh_at {
             self.refresh_at = time.saturating_add(REFRESH_EVERY);
             self.registration_due = true;
-            self.routing_at.get_or_insert(time);
-        }
-        if self.routing_at.take_if(|at| time >= *at).is_some() {
-            return Some((Purpose::Routing, Command::new(SMS_ROUTING)));
         }
         if core::mem::take(&mut self.registration_due) {
             return Some((Purpose::Registration, Command::query("AT+CREG?", "+CREG")));
@@ -581,6 +586,13 @@ impl Phone {
         if time >= self.signal_at {
             self.signal_at = time.saturating_add(SIGNAL_EVERY);
             return Some((Purpose::Signal, Command::query("AT+CSQ", "+CSQ")));
+        }
+        // While the modem waits, this would do nothing, and what it delivers
+        // next could cross the acknowledgement.
+        if time >= self.routing_at && !self.owes_acknowledgement() {
+            self.routed_at = time;
+            self.routing_at = time.saturating_add(ROUTE_EVERY);
+            return Some((Purpose::Routing, Command::new(SMS_ROUTING)));
         }
         None
     }
@@ -591,7 +603,8 @@ impl Phone {
         self.redelivery_begins();
         self.refresh_at = time.saturating_add(REFRESH_EVERY);
         self.signal_at = time;
-        self.routing_at = None;
+        self.routed_at = time;
+        self.routing_at = time.saturating_add(ROUTE_EVERY);
         let incomplete = !self.sim || !self.sms_ready;
         self.restart_at = incomplete.then(|| time.saturating_add(RESTART_AFTER));
     }
@@ -679,7 +692,14 @@ impl Phone {
                 }
             }
             Purpose::SendPart(id) => self.part_done(id, outcome, &lines),
-            Purpose::Acknowledge => self.acknowledged(ok),
+            Purpose::Acknowledge => {
+                self.acknowledged(ok);
+                if matches!(outcome, Outcome::Refused(_)) {
+                    // It gave up, and delivers nothing until told to.
+                    let again = self.routed_at.saturating_add(ROUTE_AGAIN);
+                    self.routing_at = self.routing_at.min(again);
+                }
+            }
             Purpose::ListCalls(_)
             | Purpose::Dial(_)
             | Purpose::Answer(_)

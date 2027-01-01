@@ -6,7 +6,7 @@ extern crate alloc;
 
 use core::arch::asm;
 use core::hint::black_box;
-use rt::abi::Syscall;
+use rt::abi::{Syscall, manifest::manifest};
 use rt::{Error, Event, FOREVER, MAX_MESSAGE, Program, millis, notify};
 use selftest::*;
 
@@ -95,6 +95,8 @@ fn main() -> i64 {
         "receiver-death" => receiver_death(),
         "token-of-dead-instance" => token_of_dead_instance(),
         "notify-coalesced" => notify_coalesced(),
+        "never-answered" => never_answered(),
+        "slow-but-healthy" => slow_but_healthy(),
         _ => return 1,
     }
     0
@@ -211,11 +213,12 @@ fn timeouts() {
         let took = rt::monotonic() - start;
         expect!(took >= wait && took < wait + millis(500), true);
     }
-    // 2025 to 2100: the wall clock is set and in UTC seconds.
-    expect!(
-        (1_735_689_600..4_102_444_800).contains(&rt::wall_clock()),
-        true
-    );
+    // 2025 to 2100: the wall clock is set and in UTC seconds. A board without one
+    // says so. tests/kernel_boot.py checks which boards do.
+    match rt::wall_clock() {
+        Some(time) => expect!((1_735_689_600..4_102_444_800).contains(&time), true),
+        None => rt::log!("no clock"),
+    }
 }
 
 /// Every register the ABI promises to keep, across a call that blocks.
@@ -297,4 +300,33 @@ fn notify_coalesced() {
     // The absent devices of this machine say so.
     expect!(rt::input_read(&mut []), Err(Error::Unavailable));
     expect!(rt::display().is_err(), true);
+}
+
+/// The kernel ends a program that takes a call and never answers.
+fn never_answered() {
+    let start = rt::monotonic();
+    expect!(
+        rt::call(Program::Phone, &[DEAF], &mut [], FOREVER),
+        Err(Error::PeerGone)
+    );
+    let limit = manifest(Program::Phone).hold_limit;
+    let took = rt::monotonic() - start;
+    expect!(took >= limit && took < limit + millis(2000), true);
+}
+
+/// Phone holds this call for longer than its limit, but only because Data takes
+/// its time. Neither of them may be ended, and init would report it.
+fn slow_but_healthy() {
+    const { assert!(SLOW_CALLS * SLOW_ANSWER > manifest(Program::Phone).hold_limit) };
+    let start = rt::monotonic();
+    let answer = loop {
+        // Init may still be about to start Phone after the last test.
+        match rt::call(Program::Phone, &[CHAIN], &mut [], FOREVER) {
+            Err(Error::PeerGone) => rt::yield_now(),
+            other => break other,
+        }
+        expect!(rt::monotonic() - start < millis(1000), true);
+    };
+    expect!(answer, Ok(0));
+    expect!(rt::monotonic() - start >= SLOW_CALLS * SLOW_ANSWER, true);
 }

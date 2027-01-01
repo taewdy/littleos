@@ -8,6 +8,9 @@ has to be there. Then one bit of that image is flipped and it is booted again.
 Killing QEMU loses guest memory but not writes the host already
 has, so this does not test flushing: crates/store/tests/durability.rs does.
 --full also fills a 16 MiB disk to its limit and times it.
+--large instead starts on large and slow disks and prints the service's longest
+turn, which the kernel limits. The disks are sparse files in $TMPDIR. For a slow
+host, build first and then run it under `taskpolicy -b`.
 """
 
 import argparse
@@ -16,6 +19,7 @@ import re
 import sys
 import tempfile
 import time
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -44,7 +48,8 @@ def boot(image, name, disk=None):
 
 def wait(machine, pattern, seconds):
     def seen(serial):
-        assert b"FAILED" not in serial, serial[-900:]
+        for bad in (b"FAILED", b"user stuck"):
+            assert bad not in serial, serial[-900:]
         return re.search(pattern, serial)
 
     machine.wait(seen, seconds, pattern)
@@ -180,11 +185,175 @@ def check_full(image, disk):
     disk.write_bytes(bytes(16 << 20))
     with boot(image, "data-full", disk) as machine:
         full, slowest = wait(machine, rb"full \d+ slowest \d+ us", 1800)
+        turn, hold = longest(machine)
     print(f"  full at {full} messages, slowest save {slowest / 1000} ms")
+    print(f"  longest turn {turn} ms, hold {hold} ms")
     with boot(image, "data-full", disk) as machine:
         read, _, took = wait(machine, rb"check read \d+ starts \d+ in \d+ us", 1800)
     assert read == full
     print(f"PASS full disk: read {read} messages back in {took / 1e6} s")
+
+
+def longest(machine):
+    """The service's longest turn and hold so far, in milliseconds."""
+
+    def most(kind):
+        found = re.findall(kind + rb": program=1 us=(\d+)", machine.serial())
+        return max(map(int, found), default=0) / 1000
+
+    return most(b"turn"), most(b"hold")
+
+
+def start_large(image, disk, name, pattern, wait_for=600):
+    with boot(image, "data-large", disk) as machine:
+        wait(machine, pattern, wait_for)
+        # What it does once nobody waits counts as well.
+        time.sleep(1)
+        serial = machine.serial()
+        assert b"init:" not in serial, serial[-900:]
+        turn, hold = longest(machine)
+    opened = re.search(rb"check opened in (\d+)", serial)
+    took = f"ready in {int(opened[1]) / 1e6:.2f} s, " if opened else ""
+    away = "clients turned away first, " if b"fault Unavailable" in serial else ""
+    print(f"  {name}: {took}{away}longest turn {turn} ms, hold {hold} ms")
+    assert turn < 500 and hold < 2000, name
+    # Those who were turned away hear about it.
+    assert not (opened and away) or b"check told" in serial, serial[-900:]
+    return serial
+
+
+def create(disk, size):
+    disk.unlink(missing_ok=True)
+    with disk.open("wb") as file:
+        file.truncate(size)
+
+
+READY = rb"check read \d+ starts \d+ in \d+ us"
+
+
+def check_large(image, disk):
+    for size in (64 << 20, 1 << 30, 4 << 30):
+        create(disk, size)
+        start_large(image, disk, f"blank, {size >> 20} MiB", READY)
+        start_large(image, disk, f"formatted, {size >> 20} MiB", READY)
+        assert disk.stat().st_size == size
+    for at in (3 << 30, (4 << 30) - 1):
+        create(disk, 4 << 30)
+        with disk.open("r+b") as file:
+            file.seek(at)
+            file.write(b"x")
+        before = disk.stat()
+        name = f"4096 MiB with one byte at {at / (1 << 30):.2f} GiB"
+        serial = start_large(image, disk, name, rb"check fault Storage")
+        assert b"check opened" not in serial
+        after = disk.stat()
+        assert (after.st_mtime_ns, after.st_blocks) == (before.st_mtime_ns, before.st_blocks)
+        with disk.open("rb") as file:
+            assert not any(file.read(1 << 20)), "written"
+    full, broken = full_disk()
+    for name, content in [
+        ("full journal, then compaction", full),
+        ("full journal, recovery", broken),
+        ("journal of deletions", deletions()),
+        ("false frame headers", false_headers()),
+    ]:
+        create(disk, 64 << 20)
+        with disk.open("r+b") as file:
+            file.write(content)
+        serial = start_large(image, disk, name, READY)
+        assert (b"check recovered" in serial) == (content is broken), name
+    print("PASS large disks: every turn and wait is short, only blank ones formatted")
+
+
+REGION = 16384
+
+
+def sealed(head, body=b""):
+    return head + zlib.crc32(head + body).to_bytes(4, "little") + body
+
+
+class Region:
+    """Writes region 0 as docs/architecture/storage-format.md has it."""
+
+    def __init__(self, snapshot=()):
+        self.data = bytearray()
+        self.count = 0
+        for body in snapshot:
+            self.frame(1, body)
+        header = b"\xffREGION1" + (1).to_bytes(8, "little")
+        self.header = sealed(header + self.count.to_bytes(4, "little"))
+
+    def frame(self, kind, body, claimed=None):
+        size = len(body) if claimed is None else claimed
+        head = b"\xffLJ1" + bytes([kind, 0, 0, 0]) + (1).to_bytes(8, "little")
+        head += self.count.to_bytes(4, "little") + size.to_bytes(4, "little")
+        frame = sealed(head, body)
+        self.data += frame + bytes(-len(frame) % 512)
+        self.count += 1
+
+    def room(self):
+        return REGION - 1 - len(self.data) // 512
+
+    def disk(self):
+        first = b"LittleOS" + (1).to_bytes(4, "little") + REGION.to_bytes(4, "little")
+        return b"".join([sealed(first).ljust(512, b"\0"), self.header.ljust(512, b"\0"), self.data])
+
+
+def message(ident, conversation, size):
+    # Numbers from the ranges reserved for fiction.
+    number = f"+1{200 + conversation // 100}55501{conversation % 100:02}".encode()
+    head = b"\3" + ident.to_bytes(4, "little") + bytes([len(number)]) + number
+    return head + bytes(8) + b"\1" + size.to_bytes(2, "little") + b"x" * size
+
+
+def full_disk():
+    """Every limit reached and no room for a change. Also with one change damaged."""
+    settings = b"\x09\0\1\2\1" + (600).to_bytes(2, "little")
+    records = [settings]
+    for n in range(99):
+        name, number = f"Start {n:02}".encode(), b"0491570110"
+        lengths = bytes([len(name)]), bytes([len(number)])
+        records.append(b"\1" + (n + 1).to_bytes(4, "little") + lengths[0] + name + lengths[1] + number)
+    records += [message(1000 + n, n % 5001, 380) for n in range(10_000)]
+    for n in range(500):
+        number = b"\x0a0491570006"
+        records.append(b"\6" + (20_000 + n).to_bytes(4, "little") + number + b"\2" + bytes(12) + b"\1")
+    bodies = [b""]
+    for record in records:
+        if len(bodies[-1]) + len(record) > 32_000:
+            bodies.append(b"")
+        bodies[-1] += record
+    region = Region(bodies)
+    while region.room():
+        region.frame(2, b"\x08")
+    full = region.disk()
+    broken = bytearray(full)
+    # In the middle of the changes, and the settings are kept.
+    broken[(2 + REGION - 1000) * 512 + 28] ^= 1
+    return full, broken
+
+
+def deletions():
+    """The oldest message goes and a new one comes, over and over."""
+    region = Region()
+    ident = 1
+    for _ in range(100):
+        region.frame(2, b"".join(message(ident + n, n, 20) for n in range(100)))
+        ident += 100
+    while region.room() > 2:
+        gone = b"\5\1\0" + (ident - 10_000).to_bytes(4, "little")
+        region.frame(2, gone + message(ident, ident % 5001, 20))
+        ident += 1
+    return region.disk()
+
+
+def false_headers():
+    """Each sector seems to start a later frame of the largest size."""
+    region = Region()
+    region.count = 1
+    while region.room():
+        region.frame(2, b"", 65_508)
+    return region.disk()
 
 
 def main():
@@ -192,10 +361,16 @@ def main():
     parser.add_argument("--target-dir")
     parser.add_argument("--rounds", type=int, default=12)
     parser.add_argument("--full", action="store_true")
+    parser.add_argument("--large", action="store_true")
+    parser.add_argument("--image", type=Path, help="use this one instead of building")
     options = parser.parse_args()
-    image = build.build("data", ["trace"], options.target_dir)
+    image = options.image or build.build("data", ["trace"], options.target_dir)
+    sys.stdout.reconfigure(line_buffering=True)
+    print(f"image {image}")
     with tempfile.TemporaryDirectory(prefix="los") as scratch:
         disk = Path(scratch) / "disk.img"
+        if options.large:
+            return check_large(image, disk)
         check_unusable(image, disk)
         check_kills(image, disk, options.rounds)
         check_damage(image, disk)

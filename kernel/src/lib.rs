@@ -5,15 +5,23 @@
 #[cfg(test)]
 extern crate std;
 
+pub mod absent;
 pub mod devices;
 pub mod elf;
 pub mod fdt;
 pub mod frames;
+pub mod gicv3;
 pub mod hardware;
 pub mod input;
 pub mod kernel;
+pub mod memory;
 pub mod paging;
+pub mod phone;
+pub mod restart;
+pub mod screen;
 pub mod uart;
+pub mod watch;
+pub mod watchdog;
 
 #[cfg(test)]
 mod fake;

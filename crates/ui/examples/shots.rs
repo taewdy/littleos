@@ -62,6 +62,67 @@ fn renumber(p: &mut Phone) {
 }
 
 const SCENES: &[Scene] = &[
+    ("no-time-home", |p| p.forget_time(true)),
+    ("no-time-lock", |p| {
+        p.keys(&[END, UP]);
+        p.forget_time(true);
+    }),
+    ("no-time-phone", |p| {
+        open(p, 0);
+        p.forget_time(true);
+    }),
+    ("old-calls", |p| {
+        // From an earlier year. Nobody saved the first two.
+        let numbers = ["01055500000", "888888888888888", MINA];
+        for (call, number) in p.services.calls.iter_mut().zip(numbers) {
+            call.number = number.into();
+            call.time -= 370 * 86_400;
+        }
+        p.services.calls.truncate(numbers.len());
+        p.app.notified(notify::CALLS_CHANGED);
+        p.wait(SECOND);
+        open(p, 0);
+    }),
+    ("no-time-messages", |p| {
+        open(p, 1);
+        p.forget_time(true);
+    }),
+    ("no-time-conversation", |p| {
+        talk(p, 2);
+        p.forget_time(true);
+    }),
+    ("no-time-zone", |p| {
+        open(p, 3);
+        let korean = p.services.settings.language == Language::Korean;
+        p.pick(if korean { "시간대" } else { "Time zone" });
+        p.forget_time(true);
+    }),
+    ("no-time-location", |p| {
+        share(p);
+        open(p, 3);
+        let korean = p.services.settings.language == Language::Korean;
+        p.pick(if korean {
+            "위치 공유"
+        } else {
+            "Location sharing"
+        });
+        p.forget_time(true);
+    }),
+    ("no-time-location-failed", |p| {
+        p.services.location_fault = Some(Fault::Invalid);
+        share(p);
+        open(p, 3);
+        let korean = p.services.settings.language == Language::Korean;
+        p.pick(if korean {
+            "위치 공유"
+        } else {
+            "Location sharing"
+        });
+        p.forget_time(true);
+        p.services.sharing.last_tried = Some(UNKNOWN_TIME + 1);
+        p.app.notified(notify::SHARING_CHANGED);
+        p.wait(SECOND);
+    }),
     ("home", |_| {}),
     ("home-sharing", share),
     ("home-full", |p| {
@@ -272,6 +333,61 @@ const SCENES: &[Scene] = &[
         p.services.slow_to_end = true;
         p.key(END);
         p.wait(9 * SECOND);
+    }),
+    ("active-lost", |p| {
+        let since = p.now;
+        ring(
+            p,
+            CallState::Active {
+                number: MINA.into(),
+                since,
+            },
+        );
+        p.wait(5 * SECOND);
+        p.services.down.phone = true;
+        p.wait(8 * SECOND);
+    }),
+    ("active-lost-keypad", |p| {
+        let since = p.now;
+        ring(
+            p,
+            CallState::Active {
+                number: MINA.into(),
+                since,
+            },
+        );
+        p.wait(5 * SECOND);
+        p.services.down.phone = true;
+        p.wait(8 * SECOND);
+        p.keys(&[UP, SELECT]);
+    }),
+    ("ending-lost", |p| {
+        let since = p.now;
+        ring(
+            p,
+            CallState::Active {
+                number: MINA.into(),
+                since,
+            },
+        );
+        p.wait(75 * SECOND);
+        p.services.down.phone = true;
+        p.key(END);
+        p.wait(9 * SECOND);
+    }),
+    ("not-ended", |p| {
+        let since = p.now;
+        ring(
+            p,
+            CallState::Active {
+                number: MINA.into(),
+                since,
+            },
+        );
+        p.wait(75 * SECOND);
+        p.services.down.phone = true;
+        p.key(END);
+        p.wait(62 * SECOND);
     }),
     ("ringing", |p| {
         ring(

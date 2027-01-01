@@ -12,6 +12,7 @@ Release 18 versions. The clauses used here were read on 25 December 2026 in thes
 | TS 27.005 | 18.0.0 (`27005-i00.zip`) | SMS commands, PDU mode | `00e6fbdb7d19af7a9c0c178fc958d2f1a311f75a03ba8f8b2a8678bd180c35ab` |
 | TS 23.040 | 18.0.0 (`23040-i00.zip`) | SMS TPDU, concatenation, reports | `fe5b845611e88a8ec2cb2bb7b827f186c2d513ddea6ca2a807ac3cd1694bc576` |
 | TS 23.038 | 18.0.0 (`23038-i00.zip`) | 7-bit alphabet, data coding scheme | `983056d20781f35dd72ac19ff93c25e6ad0f8ee75ce643bf1ea5c06e84f0c830` |
+| TS 24.011 | 18.0.0 (`24011-i00.zip`), read on 26 December 2026 | How long a modem waits for an acknowledgement | `47a05c34ddbf05530fa7fae7274236fc6dd2840a04b6c4f336da1b66fa7ecbd9` |
 
 The SIM's country comes from the ITU-T lists of mobile country codes ([E.212 list, position on 1 February 2017](https://www.itu.int/dms_pub/itu-t/opb/sp/T-SP-E.212A-2017-PDF-E.pdf), SHA-256 `432fc3cf139ae94644176ad106be0382767a0ca2e978f9d2e688c8051b75c9c9`) and calling codes ([E.164 list, position on 15 December 2016](https://www.itu.int/dms_pub/itu-t/opb/sp/T-SP-E.164D-2016-PDF-E.pdf), SHA-256 `c52a37282b51777656f18b5200de3433b8af5985384037d4c5dd963424955ce2`). Newer editions were not checked.
 
@@ -78,7 +79,7 @@ Five unanswered probes show as no modem. If the port disconnects, that shows at 
 - `AT+CREG?` returns `+CREG: <n>,<stat>`. The unsolicited form is `+CREG: <stat>`. One field is always read as unsolicited. Status 1, 6, 9 is home; 5, 7, 10 roaming; 3 and 8 denied; others searching.
 - Status 6 and 7 mean registered for SMS only. They show as home or roaming because `proto` has no separate state. A call is then refused by the modem and ends as failed.
 - `AT+CSQ` returns `+CSQ: <rssi>,<ber>`. Polled every 10 s and right after registration changes.
-- Every 60 s the phone repeats `AT+CNMI=2,2,0,1,0` and `AT+CREG?`, in case the modem disabled delivery or a line was lost. Bars: rssi 0-1 or 99 = 0, 2-6 = 1, 7-12 = 2, 13-18 = 3, 19-31 = 4. Zero when unregistered.
+- Every 60 s the phone repeats `AT+CREG?`, in case a line was lost. Every 10 s, together with the signal poll, it repeats `AT+CNMI=2,2,0,1,0`, in case the modem disabled delivery (see [SMS](#sms)). Bars: rssi 0-1 or 99 = 0, 2-6 = 1, 7-12 = 2, 13-18 = 3, 19-31 = 4. Zero when unregistered.
 
 ## Calls
 
@@ -163,11 +164,16 @@ modem  <CR><LF>OK<CR><LF>
 - Each part of a long message is acknowledged once that part is durable; withholding it would stop the rest from coming. The stored message grows in place, with `…` for parts still missing. Text over 600 characters continues in further stored messages, and an acknowledgement waits for all that changed. After a restart, or 24 hours, the remaining parts form a message of their own. No text is lost.
 - Delivery reports arrive as `+CDS: <TPDU octets>`, `<CR><LF>`, PDU, and are acknowledged the same way. TP-MR must equal the `<mr>` returned for that part and TP-RA the address dialled, compared with the SIM's country in mind.
 - The modem sends no further `+CMT` or `+CDS` until the previous one is acknowledged (TS 27.005 clause 4.6).
-- If storage fails the phone sends **no** acknowledgement. The modem then disables delivery, as TS 27.005 requires. After 10 s the phone sends `AT+CNMI=2,2,0,1,0` again, and the modem redelivers what was not acknowledged. The simulator must also redeliver after a reconnect.
+- **If storage fails or is not ready, the phone sends no acknowledgement and keeps what it received.** It saves again as soon as the data service reports a change in its health, and otherwise 1, 2 and 4 s after a failure and then every 5 s. A delivery report whose state could not be stored is treated the same way. Once it is durable it is acknowledged, if the modem still waits. What the data service refuses for good, which should not happen, is neither acknowledged nor kept, so that it does not hold up others. Otherwise nothing is given up while the phone service runs; if that restarts, the modem still has the message.
+- **How long the modem waits is not assumed.** TS 27.005 clauses 3.4.4 and 4.6 say only that without an acknowledgement "within required time (network timeout)" it sets `<mt>` and `<ds>` of `+CNMI` to 0, which ends all delivery, and refer to TS 24.011. There, timer TR2M is over 12 s and under 20 s (clause 10.1). The simulator uses 15 s. A `+CNMI` sent before that time is over changes nothing. So:
+  - While an acknowledgement is owed, the phone does not send `AT+CNMI`.
+  - If the modem refuses `AT+CNMA`, it had given up. `AT+CNMI=2,2,0,1,0` follows at once, but not within 2 s of the last one. What the modem then delivers again is recognised, acknowledged and not stored twice.
+  - If the phone does not know that a message is unacknowledged, because its line was damaged or the phone service restarted, the repetition every 10 s restores delivery. That is the longest delay after the modem gave up.
+- The simulator must also redeliver after a reconnect.
 - `AT+CNMA=2` (negative) is sent only for a PDU that cannot be decoded at all: bad hexadecimal, wrong length or not a DELIVER or STATUS-REPORT. The modem may drop or redeliver it.
-- `+CMS ERROR: 340` in answer to `AT+CNMA` means nothing was waiting. It is ignored.
+- `+CMS ERROR: 340` in answer to `AT+CNMA` means nothing was waiting: the modem gave up, as above.
 - An acknowledgement is sent only for the latest delivery. If the same PDU arrives again while its acknowledgement is in flight, no second one is sent, as the modem would take it for the next message.
-- An identical PDU is stored only once if the modem did not confirm the acknowledgement of the first with `OK`, for up to 60 s into the next session, or if it is part of a long message. Otherwise it is another message with the same text and is stored too. If a save succeeded but its answer was lost, or the phone service restarted before the acknowledgement, the redelivered message is stored a second time: a duplicate is preferred to a loss.
+- An identical PDU is stored only once if the modem did not confirm the acknowledgement of the first with `OK`, for up to 60 s into the next session, or if it is part of a long message. Otherwise it is another message with the same text and is stored too. If a save succeeded but its answer was lost, the next attempt stores the message a second time, and so does redelivery if the phone service restarted before the acknowledgement: a duplicate is preferred to a loss.
 
 ## Position
 
@@ -194,7 +200,7 @@ Example: `+LGNSS: 1,-33.856800,151.215300,12,1766620800`
 
 `programs/phone` and `programs/location` only connect the logic to system calls. Each sleeps in `receive` until a message, a notification or its next deadline, so an idle phone wakes about every 10 s for the signal poll.
 
-- Requests and the modem are looked at between any two actions, and everything for the modem goes before questions to `data`. A question blocks the phone service for 5 s at most, or 2 s if there is a call. So a data service that hangs can hold up `Dial` or `Answer` by at most 5 s. While `data` is restarting or has no disk, an SMS is not acknowledged, a send is refused, and call records and message states are kept in memory and retried every 5 s. They are lost if the phone service restarts first. After the data service reports a change in its health, messages it lists as sending that the phone service is not sending are marked failed, because a recovery can bring back an old state.
+- Requests and the modem are looked at between any two actions, and everything for the modem goes before questions to `data`. A question blocks the phone service for 5 s at most, or 2 s if there is a call. So a data service that hangs can hold up `Dial` or `Answer` by at most 5 s. While `data` is opening its disk, restarting or has no disk, an SMS is kept and not acknowledged, a send is refused, and call records and message states are kept in memory and retried every 5 s. They are lost if the phone service restarts first. After the data service reports a change in its health, messages it lists as sending that the phone service is not sending are marked failed, because a recovery can bring back an old state.
 - `location` looks for waiting requests between any two of its calls, so `Revoke` waits for one call at most: 3 s for a position, 10 s if the phone service hangs altogether.
 - `Revoke` is confirmed only after the phone service has cancelled the queue and the data service has stored that sharing is off. Sharing stops at once in any case. If either cannot be reached, `Revoke` answers with a fault and both are tried again every 5 s. The same cancelling happens when a recipient is removed, deleted or gets another number, and when `location` starts. The numbers the person agreed to are kept in memory and compared again before every message.
 - A round is one position sent to all recipients. `last_tried` is stored before its first SMS, so that a crash cannot send again and again. `last_sent` is set when the network accepts the first SMS of the round (`+CMGS`), and `last_fault` when all have settled and somebody did not get theirs. It is cleared when the next round starts.

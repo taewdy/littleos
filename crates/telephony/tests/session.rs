@@ -93,6 +93,9 @@ fn every_registration_status_and_signal() {
     rig.say("+CREG: 1");
     for rssi in 0..=99u8 {
         rig.exchange("AT+CSQ", &format!("+CSQ: {rssi},0|OK"));
+        if rig.written.starts_with("AT+CNMI") {
+            rig.exchange("AT+CNMI=2,2,0,1,0", "OK");
+        }
         let bars = match rssi {
             2..=6 => 1,
             7..=12 => 2,
@@ -102,8 +105,7 @@ fn every_registration_status_and_signal() {
         };
         assert_eq!(network(&mut rig).1, bars, "{rssi}");
         rig.wait(10 * SECOND);
-        if rig.written.starts_with("AT+CNMI") {
-            rig.exchange("AT+CNMI=2,2,0,1,0", "OK");
+        if rig.written.starts_with("AT+CREG?") {
             rig.exchange("AT+CREG?", "+CREG: 1,1|OK");
         }
     }

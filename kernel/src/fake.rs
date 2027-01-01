@@ -30,6 +30,7 @@ pub fn frames(count: usize) -> Frames<'static> {
 pub struct Machine {
     pub ram: Vec<u8>,
     pub time: u64,
+    pub wall: Option<u64>,
     pub root: u64,
     pub asid: u16,
     /// Address space IDs with a root that may have cached translations.
@@ -43,6 +44,7 @@ impl Machine {
         Machine {
             ram: std::vec![0xa5; count * FRAME as usize],
             time: 0,
+            wall: Some(1_800_000_000),
             root: 0,
             asid: 0,
             cached: HashMap::new(),
@@ -119,8 +121,8 @@ impl Hardware for Machine {
     fn now(&self) -> u64 {
         self.time
     }
-    fn wall_clock(&self) -> u64 {
-        1_800_000_000
+    fn wall_clock(&self) -> Option<u64> {
+        self.wall
     }
     fn log(&mut self, text: &[u8]) {
         self.log.extend_from_slice(text);

@@ -35,6 +35,8 @@ fn main() -> i64 {
     };
     let mut slowest = 0;
     for n in first.. {
+        // Ends the turn: the kernel ends programs that never come back here.
+        let _ = rt::receive(&mut buffer, 1);
         let start = rt::monotonic();
         let reply = ask(DataRequest::SaveMessage {
             message: message(n),

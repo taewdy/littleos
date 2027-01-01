@@ -90,9 +90,9 @@ pub fn monotonic() -> u64 {
     invoke(Syscall::Monotonic, [0; 6]).unwrap_or(0)
 }
 
-/// Unix seconds, UTC.
-pub fn wall_clock() -> u64 {
-    invoke(Syscall::WallClock, [0; 6]).unwrap_or(0)
+/// Unix seconds, UTC, if the time is known.
+pub fn wall_clock() -> Option<u64> {
+    invoke(Syscall::WallClock, [0; 6]).ok()
 }
 
 /// Sends a request and waits for the reply, which lands at the start of

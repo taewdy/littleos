@@ -1,25 +1,33 @@
 #![no_std]
 #![no_main]
 
+mod board;
+mod console;
 #[cfg(feature = "crash-test")]
 mod crash;
-mod dma;
 mod entry;
-#[cfg(feature = "fault-devices")]
-mod faults;
+mod gic;
+#[cfg(feature = "first-light")]
+mod light;
 mod machine;
-mod virt;
+#[cfg(feature = "screen")]
+mod picture;
+#[cfg(not(feature = "pixel3a"))]
+mod pl011;
+mod timer;
 
+use console::report;
 use core::cell::UnsafeCell;
-use core::fmt::Write;
+use core::fmt::Display;
 use core::mem::MaybeUninit;
 use core::panic::PanicInfo;
-use littleos_kernel::devices::{Hub, SLOTS};
-use littleos_kernel::frames::{self, FRAME, Frames, words};
-use littleos_kernel::kernel::{Frame, Kernel, Next, PROGRAMS, Trap};
+use core::sync::atomic::{AtomicBool, Ordering};
+use littleos_kernel::fdt;
+use littleos_kernel::frames::{FRAME, Frames, words};
+use littleos_kernel::kernel::{self, Frame, Kernel, Next, PROGRAMS, Trap};
+use littleos_kernel::memory::{self, Problem};
 use littleos_kernel::paging::USER_START;
-use littleos_kernel::{fdt, kernel};
-use machine::Virt;
+use machine::Machine;
 
 macro_rules! program {
     ($name:literal) => {
@@ -36,7 +44,7 @@ static IMAGES: [&[u8]; PROGRAMS] = [
     program!("ui"),
 ];
 
-type System = Kernel<'static, Virt, Hub<dma::Slots>>;
+type System = Kernel<'static, Machine, board::Devices>;
 
 struct Global(UnsafeCell<MaybeUninit<System>>);
 
@@ -46,28 +54,105 @@ unsafe impl Sync for Global {}
 
 static SYSTEM: Global = Global(UnsafeCell::new(MaybeUninit::uninit()));
 
-/// First Rust code, on the kernel stack with the MMU off.
-extern "C" fn kernel_main() {
-    virt::init_console();
-    let ram_end = ram_end();
-    let start = entry::image_end();
-    let layout = frames::layout(start, ram_end).expect("not enough memory");
-    // SAFETY: This range follows the kernel image and lies inside the RAM bank.
-    // Nothing else uses it: it is reserved in the allocator below. It is
-    // page aligned, and zero is a valid value for every element, which
-    // `Frames::new` writes before reading.
-    let bitmap =
-        unsafe { core::slice::from_raw_parts_mut(start as *mut u64, words(layout.frames)) };
-    let mut frames = Frames::new(start, layout.frames, bitmap);
-    frames.reserve(start, start + layout.bitmap);
+const TABLE_FRAMES: usize = (memory::TABLES / FRAME) as usize;
 
-    let mut machine = Virt::new();
-    let root = entry::map_kernel(&mut machine, &mut frames, ram_end).expect("kernel mappings");
+/// The blob at this address, if it can be one.
+fn device_tree(address: Option<u64>) -> Result<&'static [u8], Problem> {
+    let address = address
+        .filter(|at| at.is_multiple_of(8) && *at < USER_START)
+        .ok_or(Problem::NotATree)?;
+    // We read it past the caches, and the boot protocol does not promise that a
+    // loader wrote it back.
+    entry::write_back(address..address + 8);
+    // SAFETY: The loader says a device tree is here, or the board does. Nothing
+    // writes it: it stays out of use for good. If there is no memory, the read
+    // faults, which is reported. The header is checked before more is read.
+    let header = unsafe { core::slice::from_raw_parts(address as *const u8, 8) };
+    let size = fdt::total_size(header).ok_or(Problem::NotATree)?;
+    entry::write_back(address..address + size as u64);
+    // SAFETY: As above. The size is at most 2 MiB.
+    Ok(unsafe { core::slice::from_raw_parts(address as *const u8, size) })
+}
+
+/// The board is not what this kernel needs.
+fn stop(problem: impl Display) -> ! {
+    panic!("cannot start: {problem}")
+}
+
+/// First Rust code, on the kernel stack with the MMU off. `passed` is what the
+/// loader says about the device tree, `level` the exception level it left us at.
+extern "C" fn kernel_main(passed: u64, level: u64) {
+    console::init();
+    // From here on a fault left by the loader, or by us, is reported where it
+    // happens and not only when the first program runs.
+    entry::allow_system_errors();
+    report(format_args!(
+        "EL{level}, kernel at {:#x}",
+        entry::image().start
+    ));
+    // After the first text, so that it is seen if there is nothing to look at.
+    match board::find_watchdog() {
+        Some(limit) => report(format_args!("watchdog runs, limit {limit} ms")),
+        None => report(format_args!("no watchdog runs")),
+    }
+    assert!(level == 1, "started at EL{level}, not EL1");
+    let blob = device_tree(board::device_tree(passed)).unwrap_or_else(|problem| stop(problem));
+    report(format_args!(
+        "device tree at {:#x}, {} bytes",
+        blob.as_ptr() as u64,
+        blob.len()
+    ));
+    let tree = fdt::read(blob).unwrap_or_else(|problem| stop(problem));
+    let controller = gic::find(tree.controller).unwrap_or_else(|problem| stop(problem));
+    report(format_args!(
+        "GIC registers at {:#x} and {:#x}",
+        controller[0].start, controller[1].start
+    ));
+    #[cfg(feature = "screen")]
+    picture::check(tree.picture);
+    let mut map = tree.memory;
+    for bank in map.banks() {
+        report(format_args!("RAM {:#x} to {:#x}", bank.start, bank.end));
+    }
+    for (base, size) in board::RESERVED {
+        map.reserve(base, size)
+            .unwrap_or_else(|problem| stop(problem));
+    }
+    let at = blob.as_ptr() as u64;
+    let start = map
+        .claim(entry::image(), at..at + blob.len() as u64)
+        .and_then(|()| map.start())
+        .unwrap_or_else(|problem| stop(problem));
+    let early = start.bitmap.start..start.tables.end;
+    entry::discard(early.clone());
+
+    let usable: u64 = map.usable().map(|range| range.end - range.start).sum();
+    report(format_args!("RAM usable: {} MiB", usable >> 20));
+
+    // SAFETY: This range lies inside usable RAM, away from the kernel and the
+    // device tree, and is reserved in the allocator below. It is page aligned,
+    // and zero is a valid value for every element, which `Frames::none` writes
+    // before reading.
+    let bitmap = unsafe {
+        core::slice::from_raw_parts_mut(start.bitmap.start as *mut u64, words(start.frames))
+    };
+    let mut frames = Frames::none(start.base, start.frames, bitmap);
+    map.usable()
+        .for_each(|range| frames.add(range.start, range.end));
+    frames.reserve(early.start, early.end);
+
+    let mut machine = Machine::new();
+    // The kernel's own tables live for ever, so they need no place in `frames`.
+    let mut used = [0; words(TABLE_FRAMES)];
+    let mut tables = Frames::new(start.tables.start, TABLE_FRAMES, &mut used);
+    let root =
+        entry::map_kernel(&mut machine, &mut tables, &map, &controller).expect("kernel mappings");
+    entry::discard(early);
+    entry::discard(entry::image());
     entry::enable_mmu(root);
-    virt::init_interrupts();
-    let devices = Hub::discover(dma::Slots, |size| {
-        dma::Shared::new(&mut machine, &mut frames, size)
-    });
+    gic::init();
+    report(format_args!("timer at {} Hz", timer::frequency()));
+    let devices = board::discover(&mut machine, &mut frames);
 
     let mut system = Kernel::new(machine, devices, frames, root, IMAGES);
     system.boot().expect("init did not start");
@@ -77,22 +162,12 @@ extern "C" fn kernel_main() {
     #[cfg(feature = "crash-test")]
     crash::enable();
     #[cfg(feature = "fault-devices")]
-    faults::enable();
-    virt::write(b"Hello, LittleOS kernel!\n");
+    board::faults::enable();
+    console::write(b"Hello, LittleOS kernel!\n");
+    #[cfg(feature = "first-light")]
+    light::start(tree.firmware);
     #[cfg(any(feature = "probe-stack", feature = "probe-text"))]
     entry::probe();
-}
-
-/// End of usable RAM, from the device tree QEMU leaves at the start of RAM.
-fn ram_end() -> u64 {
-    const RAM: u64 = 0x4000_0000;
-    // SAFETY: The board has at least the 2 MiB below the kernel image, or the
-    // loader could not have placed the kernel. Nothing writes there after reset.
-    let area = unsafe { core::slice::from_raw_parts(RAM as *const u8, fdt::MAX_SIZE) };
-    let bank = fdt::bank_containing(area, RAM).expect("no memory bank in the device tree");
-    // The identity map must stay below the user half.
-    let end = (bank.base + bank.size).min(USER_START);
-    end - end % FRAME
 }
 
 /// Handle a trap from EL0. `frame` holds the registers and receives the next ones.
@@ -123,65 +198,108 @@ const TURN: usize = 64;
 fn run(system: &mut System, frame: &mut Frame) {
     loop {
         for _ in 0..TURN {
-            let Some(interrupt) = virt::next_interrupt() else {
+            let Some(interrupt) = gic::next() else {
                 break;
             };
+            timer_seen(interrupt.number());
             serve(system, interrupt.number());
+            #[cfg(feature = "first-light")]
+            let by_timer = interrupt.number() == board::TIMER_INTERRUPT;
             // Dropping `interrupt` ends it. Until then no other one, not even
             // the timer, would end a sleep, so nothing in `serve` may wait.
+            drop(interrupt);
+            #[cfg(feature = "first-light")]
+            light::interrupted(by_timer);
         }
+        #[cfg(feature = "first-light")]
+        let ours = earliest(board::tend(), light::due());
+        #[cfg(not(feature = "first-light"))]
+        let ours = board::tend();
         match system.resume(frame) {
-            Next::Run { until } => return virt::set_alarm(until),
+            Next::Run { until } => return timer::set_alarm(earliest(until, ours)),
             Next::Idle { until } => {
-                virt::set_alarm(until);
-                virt::wait();
+                timer::set_alarm(earliest(until, ours));
+                timer::wait();
             }
         }
     }
 }
 
-fn serve(system: &mut System, number: u32) {
-    if let Some(slot) = number.checked_sub(virt::VIRTIO_INTERRUPT)
-        && (slot as usize) < SLOTS
-    {
-        system.devices.interrupt(slot as usize);
+fn earliest(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        _ => a.or(b),
     }
-    #[cfg(feature = "crash-test")]
-    crash::interrupt(system, number);
-    #[cfg(feature = "fault-devices")]
-    faults::interrupt(number);
 }
 
-struct Console;
-
-impl Write for Console {
-    fn write_str(&mut self, text: &str) -> core::fmt::Result {
-        virt::write(text.as_bytes());
-        Ok(())
+/// Say once that the timer's interrupt comes, and by which number.
+fn timer_seen(number: u32) {
+    static SEEN: AtomicBool = AtomicBool::new(false);
+    if cfg!(feature = "screen") && number == board::TIMER_INTERRUPT && !SEEN.load(Ordering::Relaxed)
+    {
+        SEEN.store(true, Ordering::Relaxed);
+        report(format_args!("timer interrupt {number} came"));
     }
+}
+
+fn serve(system: &mut System, number: u32) {
+    board::interrupt(&mut system.devices, number);
+    #[cfg(any(feature = "crash-test", feature = "fault-devices"))]
+    if number == board::UART_INTERRUPT {
+        while let Some(byte) = pl011::read_byte() {
+            #[cfg(feature = "crash-test")]
+            crash::byte(system, byte);
+            #[cfg(feature = "fault-devices")]
+            board::faults::byte(byte);
+        }
+    }
+}
+
+/// The kernel is reporting why it stops. Plain loads and stores only: before the
+/// MMU is on, others need not work.
+static STOPPING: AtomicBool = AtomicBool::new(false);
+
+/// Before the report. A fault while reporting or stopping goes straight to the
+/// end, without touching again what may have caused it.
+fn stopping() {
+    if STOPPING.load(Ordering::Relaxed) {
+        timer::set_alarm(None);
+        board::stopped()
+    }
+    STOPPING.store(true, Ordering::Relaxed);
+}
+
+/// Stop for good. No interrupt source is left.
+fn halt() -> ! {
+    timer::set_alarm(None);
+    #[cfg(feature = "probe-halt")]
+    entry::fault();
+    gic::stop();
+    board::stopped()
 }
 
 /// An exception the kernel cannot recover from.
 extern "C" fn fatal(vector: usize, esr: u64, elr: u64, far: u64) -> ! {
     const KINDS: [&str; 4] = ["synchronous", "IRQ", "FIQ", "SError"];
     const ORIGINS: [&str; 4] = ["EL1 SP0", "EL1", "EL0", "EL0 AArch32"];
-    let _ = writeln!(
-        Console,
-        "Kernel fault: {} from {} esr={esr:#010x} elr={elr:#x} far={far:#x}",
+    stopping();
+    console::print(format_args!(
+        "Kernel fault: {} from {} esr={esr:#010x} elr={elr:#x} far={far:#x}\n",
         KINDS[vector % 4],
         ORIGINS[vector / 4 % 4],
-    );
-    virt::halt()
+    ));
+    halt()
 }
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
-    let _ = write!(Console, "Kernel panic: {}", info.message());
+    stopping();
+    console::print(format_args!("Kernel panic: {}", info.message()));
     if let Some(place) = info.location() {
-        let _ = write!(Console, " at {}:{}", place.file(), place.line());
+        console::print(format_args!(" at {}:{}", place.file(), place.line()));
     }
-    virt::write(b"\n");
-    virt::halt()
+    console::write(b"\n");
+    halt()
 }
 
 const _: () = assert!(size_of::<Frame>() == 288 && kernel::STACK_TOP.is_multiple_of(16));

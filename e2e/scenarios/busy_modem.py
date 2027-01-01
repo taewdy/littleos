@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from itertools import product
 from pathlib import Path
 
-from person import CLOCK, DURATION, KEYPAD, Person, ready, taps
+from person import CLOCK, DURATION, KEYPAD, Person, ready_to_send, taps
 from words import available, below, plain, read
 
 ACTIONS = ("answer and end", "dial", "dial and cancel")
@@ -54,7 +54,7 @@ def cases(dataset: Path) -> list[Busy]:
 
 
 def scenario(phone, case: Busy, references) -> None:
-    ready(phone)
+    ready_to_send(phone)
     person = Person(phone, KEYPAD)
     {
         "text in flight": text_in_flight,

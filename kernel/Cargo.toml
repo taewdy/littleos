@@ -9,10 +9,22 @@ publish = false
 [workspace]
 
 [features]
+# Google Pixel 3a instead of QEMU virt. Never run on a phone. Use tools/build.py
+# --board pixel3a, which also makes the file a bootloader takes.
+pixel3a = ["screen"]
+# Restart the machine 20 s after the greeting, through its firmware, to show that
+# the kernel ran even if the screen stays dark. Only these two builds call firmware.
+# Always build with tools/build.py: it refuses HVC and SMC in every other image, and
+# a plain `cargo build` skips that check.
+first-light = []
+# The same after 40 s. One build alone proves nothing, see docs/architecture/pixel-kernel.md.
+first-light-40 = ["first-light"]
+# Text on the bootloader's picture. On virt only for tests/kernel_boot.py.
+screen = []
 # Debug text from the Log system call and user fault reports on serial.
 trace = []
-# Serial input 1 to 4 crashes data, phone, location or ui. For black-box
-# restart tests only. tools/build.py keeps it out of the shipped image.
+# Serial input 1 to 4 crashes data, phone, location or ui, and 5 to 8 makes them
+# loop for ever. For black-box restart tests only. tools/build.py keeps it out of the shipped image.
 crash-test = []
 # Serial input makes the disk or display misbehave, see src/faults.rs. Also
 # never in the shipped image.
@@ -21,6 +33,8 @@ fault-small-disk = ["fault-devices"]
 # Deliberate kernel faults after boot, for tests/kernel_boot.py only.
 probe-stack = []
 probe-text = []
+# As probe-stack, then a second fault while the kernel stops.
+probe-halt = ["probe-stack"]
 
 [dependencies]
 littleos-abi = { path = "../crates/abi" }

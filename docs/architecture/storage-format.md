@@ -89,6 +89,20 @@ These bytes are separate from the message codec in `proto`, so either can change
 
 Read errors are reported as errors, never as damage. Opening an undamaged disk writes nothing.
 
+### Work per turn
+
+The kernel ends a program that computes too long without returning to `Receive` (see [virtual-phone.md](virtual-phone.md)). A start that needs longer than that would be cut short after every restart, for ever. The time to read a disk depends on its size and contents, so opening is divided into slices, and the service returns to `Receive` between them.
+
+- A slice ends after about 1 MiB of work. Bytes read from the disk, bytes checksummed and items moved in memory all count. This covers the blank check, replaying, the search for later frames and recovery, including false frame headers, each of which can cost a checksum of 64 KiB. No step inside a slice depends on the size of the disk. Recovery ends with one compaction, which writes at most one region.
+- **A disk is formatted only after every sector of it was read in this run of the service and found blank.** Slices change when this is done, not what is checked. Nothing is written before the last sector has been read. The position is kept in memory only: a service that restarts begins again at sector 0 and never trusts an earlier check. The first sector that is not blank ends the check. Only this service can write to the disk, so a sector cannot change between slices.
+- Checking only the part that version 1 uses would be faster, but is not safe. A disk above 32,769 sectors can hold somebody's data after an empty start.
+
+Requests that arrive while the disk is being opened wait for it, but only until 1 second after opening began. After that they, and all later ones, are answered `Unavailable`, which here means "not ready yet". Nothing was saved then, and an incoming SMS is not acknowledged. When the disk is ready, every client that uses the data is notified as if everything had changed, so that it reads again at once. The second is less than the shortest time that any client waits for data, 1.5 s in the interface.
+
+If a sector cannot be read, waiting requests get `Storage`, and the next request starts again from the beginning.
+
+A blank disk therefore takes longer the larger it is, once: about 8 s for each GiB in QEMU. A journal with many single deletions among 10,000 messages is slow at every start until the next compaction. `programs/data/check.py --large` measures these and the longest turn.
+
 ## Recovery
 
 1. Find every frame in both regions that has a correct checksum. Use the region with the newest change, meaning the change frame of the highest generation. A newer snapshot without changes is an unfinished compaction, or repeats the other region.
