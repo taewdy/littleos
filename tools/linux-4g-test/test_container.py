@@ -32,6 +32,7 @@ class Image(unittest.TestCase):
         (cls.work / "image.cpio").write_bytes(gzip.decompress(check_image.boot_image(path.read_bytes())[1]))
         cls.name = f"littleos-4g-test-{os.getpid()}"
         cls.docker("run", "-d", "--rm", "--name", cls.name, "-v", f"{cls.work}:/work:ro",
+                   "-v", f"{HERE}/out/packages:/packages:ro",
                    "-p", "127.0.0.1:0:22", CONTAINER, "sleep", "600")
         cls.inside("mkdir /i && cd /i && cpio -id < /work/image.cpio && mkdir -p run/test run/log && "
                    "for d in null zero urandom random; do cp -a /dev/$d dev/; done")
@@ -49,6 +50,11 @@ class Image(unittest.TestCase):
     def inside(cls, command):
         """In the container, outside the image."""
         return cls.docker("exec", cls.name, "sh", "-c", command)
+
+    def write(self, name, text):
+        """A file in the image, for everyone to read and run."""
+        subprocess.run(["docker", "exec", "-i", self.name, "sh", "-c", f"cat > /i/{name} && chmod 755 /i/{name}"],
+                       input=text, text=True, check=True)
 
     @classmethod
     def run_image(cls, command):
@@ -129,6 +135,180 @@ class Backup(Image):
         self.inside("echo 1 > /i/sys/class/block/mmcblk0p4/ro")
         self.assertIn("not read-only", result.stderr)
         self.assertEqual(result.stdout, "")
+
+    def test_storage_that_appears_late(self):
+        """The real functions, with a made-up blockdev: the container has no right to lock a real device."""
+        self.write("usr/local/bin/blockdev", '#!/bin/sh\necho "$*" >> /run/locked\n'
+                                             'echo 1 > "/sys/class/block/${2#/dev/}/ro"\n')
+        self.inside("mkdir -p /i/sys/class/block/mmcblk0 /i/sys/bus/mmc && echo 0 > /i/sys/class/block/mmcblk0/ro")
+        script = (". /etc/test/common.sh; . /etc/test/storage.sh; lock_all_storage; keep_storage_locked & "
+                  "sleep 4; mkdir /sys/class/block/mmcblk1; echo 0 > /sys/class/block/mmcblk1/ro; sleep 3; "
+                  "cat /sys/class/block/mmcblk1/ro /sys/bus/mmc/drivers_autoprobe; cat /run/locked; kill %1")
+        result = self.run_image(script)
+        self.inside("rm -r /i/usr/local/bin/blockdev /i/run/locked /i/sys/class/block/mmcblk0 /i/sys/class/block/mmcblk1")
+        self.assertIn("UNEXPECTED: storage appeared late", result.stdout)
+        self.assertEqual(result.stdout.splitlines()[-4:],
+                         ["1", "0", "--setro /dev/mmcblk0", "--setro /dev/mmcblk1"], result.stdout + result.stderr)
+
+
+MODEM = """modem.generic.sim : /org/freedesktop/ModemManager1/SIM/0
+modem.generic.access-technologies.length : 1
+modem.generic.access-technologies.value[1] : lte
+modem.3gpp.registration-state : home
+modem.3gpp.imei : 350000001234569
+"""
+MMCLI = r"""#!/bin/sh
+# A made-up modem. Writes down what it is asked, and by whom.
+echo "$(id -un) $*" >> /tmp/asked
+case "$*" in
+"-m any -K") cat /tmp/modem ;;
+"-i "*) echo "sim.properties.emergency-numbers : --"; echo "sim.properties.imsi : 505990000012345" ;;
+*create-call*) echo "Successfully created new call: /org/freedesktop/ModemManager1/Call/7" ;;
+*create-sms*) echo "Successfully created new SMS: /org/freedesktop/ModemManager1/SMS/3" ;;
+*list-calls) echo "    /org/freedesktop/ModemManager1/Call/8 incoming (ringing-in)" ;;
+"-o "*" -K")
+	n=$(grep -c -- "-o .* -K" /tmp/asked)
+	state=active
+	[ "$n" -gt 1 ] || state=$(cat /tmp/first)
+	[ "$n" -lt 4 ] || state=terminated
+	echo "call.properties.state : $state"
+	echo "call.properties.state-reason : terminated"
+	;;
+esac
+"""
+QMICLI = r"""#!/bin/sh
+case "$*" in
+*file-attributes*) [ -e /tmp/broken ] || printf "\tRecord size: 5\n\tRecord count: 2\n" ;;
+*record-number=1,*) printf "Read result:\n\t11:F2:FF:41:00\n" ;;
+*record-number=2,*) cat /tmp/second ;;
+esac
+"""
+
+
+class Call(Image):
+    image = "call-incomplete.img"
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.inside("mkdir -p /i/tmp /i/proc && chmod 1777 /i/tmp && cp /proc/uptime /i/proc/uptime")
+
+    def made_up_modem(self, number, record="\tFF:FF:FF:FF:FF", first="ringing-out"):
+        self.addCleanup(self.inside, "rm -f /i/usr/local/bin/mmcli /i/usr/local/bin/qmicli /i/tmp/* /i/run/test/*")
+        self.write("usr/local/bin/mmcli", MMCLI)
+        self.write("usr/local/bin/qmicli", QMICLI)
+        self.write("tmp/modem", MODEM)
+        self.write("tmp/second", f"Read result:\n{record}\n")
+        self.write("tmp/first", first)
+        self.write("tmp/asked", "")
+        self.inside("chmod 666 /i/tmp/asked")
+        if number is not None:
+            self.write("run/test/number", number)
+
+    def script(self, command):
+        return self.run_image(f"export PATH=/usr/local/bin:/usr/sbin:/usr/bin; {command}")
+
+    def asked(self):
+        return self.inside("cat /i/tmp/asked").splitlines()
+
+    def test_only_the_caller_may_dial(self):
+        """The real D-Bus, polkit and ModemManager, without a modem."""
+        self.inside("mkdir -p /i/run/dbus; tar xzf /packages/dbus-1*.apk -C /tmp usr/bin/dbus-send 2> /dev/null; "
+                    "cp /tmp/usr/bin/dbus-send /i/tmp/ && chmod 755 /i/tmp/dbus-send")
+        self.script("dbus-daemon --system --nopidfile; sleep 1; /usr/lib/polkit-1/polkitd --no-debug > /run/log/p 2>&1 & "
+                    "sleep 2; ModemManager --log-file=/run/log/mm > /run/log/e 2>&1 & sleep 5")
+        seen = self.script("mmcli -L")
+        self.assertIn("No modems were found", seen.stdout + seen.stderr)
+        target = "org.freedesktop.ModemManager1"
+        allowed = set()
+        for user in ("root", "caller", "polkitd"):
+            for path, method in [("Modem/0", "Modem.Voice.CreateCall"), ("Call/0", "Call.Start"),
+                                 ("Modem/0", "Modem.Messaging.Create"), ("SMS/0", "Sms.Send"), ("Call/0", "Call.Hangup"),
+                                 ("Modem/0", "Modem.Command"), ("Modem/0", "Modem.Modem3gpp.Ussd.Initiate"),
+                                 ("Modem/0", "Modem.Voice.Transfer"), ("Call/0", "Call.Deflect")]:
+                answer = self.script(f"su -s /bin/sh {user} -c '/tmp/dbus-send --system --print-reply --dest={target} "
+                                     f"/org/freedesktop/ModemManager1/{path} {target}.{method}'").stderr
+                self.assertRegex(answer, "AccessDenied|UnknownMethod|UnknownObject")
+                if "AccessDenied" not in answer:
+                    allowed.add((user, method))
+        self.assertEqual(allowed, {("caller", "Modem.Voice.CreateCall"), ("caller", "Call.Start"),
+                                   ("caller", "Modem.Messaging.Create"), ("caller", "Sms.Send"), ("root", "Call.Hangup")})
+
+    def test_a_call(self):
+        self.made_up_modem("+61491570156\n")
+        result = self.script("call")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for words in ("dialling", "ringing-out lte", "active lte", "Ended: terminated"):
+            self.assertIn(words, result.stdout)
+        asked = self.asked()
+        self.assertIn("caller -m any --voice-create-call=number=+61491570156", asked)
+        self.assertIn("caller -o /org/freedesktop/ModemManager1/Call/7 --start", asked)
+        self.assertEqual(asked[-1], "root -m any --voice-hangup-all")
+
+    def test_nothing_else_is_dialled(self):
+        cases = ["000", "112", "911", "106", "+000", "+112", "+61000", "+61112", "000000000", "+000000000", "0491570156",
+                 "", "+", "+61491570156;112", "+61 491570156", "+6149157015x", "+61491570156,number=112", "*#06#",
+                 "+1234567890123456", "112\n+61491570156", "$(mmcli -o x --start)"]
+        for number in [*cases, None]:
+            for command in ("call", "text", "call during-text"):
+                with self.subTest(number=number, command=command):
+                    self.made_up_modem(None if number is None else number + "\n")
+                    result = self.script(command)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertNotRegex("\n".join(self.asked()), "create|start|send")
+
+    def test_emergency_numbers_of_the_sim(self):
+        self.made_up_modem("+611157015\n", record="\t51:07:51:FF:FF")
+        listed = self.script(". /etc/test/modem.sh; emergency_numbers").stdout.split()
+        self.assertEqual(listed, "000 112 911 106 08 110 118 119 999 112 157015".split())
+        # No usual number of this length ends in one. If a SIM has such an entry, it is refused all the same.
+        self.write("run/test/number", "+614157015\n")
+        self.assertIn("REFUSED: an emergency number", self.script("call").stderr)
+        self.assertNotRegex("\n".join(self.asked()), "create|start")
+
+    def test_unreadable_sim_means_no_call(self):
+        self.made_up_modem("+61491570156\n")
+        self.write("tmp/second", "")
+        self.assertIn("nothing is dialled", self.script("call").stderr)
+        self.write("tmp/broken", "")
+        self.assertIn("nothing is dialled", self.script("call").stderr)
+        self.assertIn("nothing is dialled", self.script("text").stderr)
+        self.assertNotRegex("\n".join(self.asked()), "create|start|send")
+
+    def test_an_incoming_call(self):
+        self.made_up_modem(None, first="ringing-in")
+        result = self.script("answer")
+        self.assertIn("active lte", result.stdout, result.stderr)
+        self.assertIn("root -o /org/freedesktop/ModemManager1/Call/8 --accept", self.asked())
+
+    def test_texts(self):
+        self.made_up_modem("+61491570156\n")
+        result = self.script("text long")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("text sent", result.stdout)
+        create = next(line for line in self.asked() if "create-sms" in line)
+        self.assertRegex(create, r"^caller -m any --messaging-create-sms=text='LittleOS.* Part 40 .*',number=\+61491570156$")
+
+    def test_set_number(self):
+        self.made_up_modem(None)
+        result = self.script(r"printf '+61491570156\n+61491570156\n' | set-number")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.inside("cat /i/run/test/number"), "+61491570156\n")
+        self.assertNotEqual(self.script(r"printf '+61491570156\n+61491570157\n' | set-number").returncode, 0)
+
+    def test_status_shows_no_identity(self):
+        self.made_up_modem("+61491570156\n")
+        shown = self.script("status").stdout
+        self.assertIn("lte", shown)
+        self.assertNotRegex(shown, r"\d{6}")
+        identities = self.script("log identities").stdout
+        self.assertIn("350000001234569", identities)
+        self.assertIn("505990000012345", identities)
+
+    def test_the_modem_stays_off_without_its_settings(self):
+        result = self.script("start-modem")
+        self.assertIn("no radio settings", result.stderr)
+        self.assertNotEqual(result.returncode, 0)
 
 
 if __name__ == "__main__":

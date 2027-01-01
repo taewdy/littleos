@@ -1,0 +1,24 @@
+#!/bin/sh
+# For collect_log.py on the Mac only. Both outputs identify the phone.
+. /etc/test/modem.sh
+case ${1:-} in
+identities)
+	cat $number_file 2> /dev/null
+	sim=$(mmcli -m any -K 2> /dev/null | value modem.generic.sim)
+	{
+		mmcli -m any -K
+		[ -z "$sim" ] || mmcli -i "$sim" -K
+	} 2> /dev/null | awk '
+		$1 ~ /(equipment-identifier|device-identifier|own-numbers.value.*|3gpp.imei|imsi|iccid|eid|gid[12])$/ && $3 != "--" {
+			sub(/^[^:]*: /, ""); print }'
+	;;
+all)
+	for file in /run/log/*; do
+		echo "== ${file##*/}"
+		cat "$file"
+	done
+	echo "== kernel"
+	dmesg
+	;;
+*) fail "log identities, or log all" ;;
+esac

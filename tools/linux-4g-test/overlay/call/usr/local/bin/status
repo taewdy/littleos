@@ -1,0 +1,9 @@
+#!/bin/sh
+# Shows the state of the modem, without anything that identifies the phone.
+. /etc/test/modem.sh
+for processor in /sys/class/remoteproc/*; do
+	echo "$(cat "$processor/name"): $(cat "$processor/state")"
+done
+mmcli -m any -K | awk '$1 ~ /^modem\.(generic\.(state|state-failed-reason|access-technologies.*|signal-quality.value)|3gpp\.(registration-state|operator-name))$/'
+qmicli -d $qmi --imsa-get-ims-registration-status
+qmicli -d $qmi --imsa-get-ims-services-status

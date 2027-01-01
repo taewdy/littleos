@@ -1,0 +1,39 @@
+#!/bin/sh
+# Connects the modem's voice to the loudspeaker and microphone.
+# The route follows c1-linux/overlay/usr/local/bin/voice-route of NeoSymbian
+# neohw at 0d163000a0cd (Apache-2.0): the sound settings of the Pixel 3a for a
+# voice call, set one by one.
+. /etc/test/modem.sh
+settings=/usr/share/alsa/ucm2/Google/sargo
+grep -q . /proc/asound/card0/id || fail "no sound card"
+
+# pick START END FILE: "name|value" of each setting between two lines.
+pick() {
+	awk -v start="$1" -v end="$2" '
+		$0 ~ start { on = 1 }
+		on && $0 ~ end { on = 0 }
+		on && /cset "name=/ {
+			line = $0
+			sub(/.*cset "name=\047/, "", line)
+			name = line
+			sub(/\047.*/, "", name)
+			sub(/^[^\047]*\047 /, "", line)
+			sub(/"[[:space:]]*$/, "", line)
+			print name "|" line
+		}' "$3"
+}
+{
+	pick '^BootSequence' '^]' $settings/sargo.conf
+	pick '^FixedBootSequence' '^]' $settings/sargo.conf
+	pick '^SectionVerb' DisableSequence $settings/VoiceCall.conf
+	pick 'SectionDevice."Speakers"' DisableSequence $settings/VoiceCall.conf
+	pick 'SectionDevice."Microphone"' DisableSequence $settings/VoiceCall.conf
+} > /run/test/route
+[ -s /run/test/route ] || fail "no sound settings found"
+bad=0
+while IFS='|' read -r name setting; do
+	amixer -c 0 -q cset name="$name" "$setting" || bad=$((bad + 1))
+done < /run/test/route
+[ -e /run/test/sound ] || q6voiced hw:0,4 > /run/log/q6voiced.log 2>&1 &
+touch /run/test/sound
+echo "$(grep -c . /run/test/route) sound settings, $bad failed"

@@ -13,8 +13,10 @@ import sys
 LIMITS = """Not proved by this check:
 - What the kernel, busybox, ModemManager, qmicli, rmtfs and the modem's own firmware do inside.
 - busybox contains dd, tee and more. Without a link they can still be started as "busybox dd".
-- Root can undo "read-only" in the backup image. In the call image Linux has no storage device,
-  unless the device tree in use is not the one in this image.
+- In the backup image the kernel refuses ordinary writes, but not its own, nor raw commands to the
+  storage chip. Root can undo it. Between the start of Linux and the lock, storage is not protected.
+- In the call image Linux has no storage device, if the phone uses the device tree of this image.
+  The modem and the boot program are other processors or run earlier: no check of Linux covers them.
 - mmcli can dial when it is run as the user "caller". Nobody may do that by hand."""
 
 PSEUDO = {"proc", "sysfs", "devtmpfs", "tmpfs", "configfs", "devpts"}
@@ -24,9 +26,22 @@ mkswap swapon fdisk sfdisk sgdisk parted partprobe blkdiscard fstrim flash_erase
 pivot_root eval base64 uudecode wget curl nc telnetd getty login udhcpd mknod debugfs busybox python3 perl""".split()
 # Nothing with these names may be in the image at all.
 ABSENT = [name for name in BANNED if name != "busybox"] + "strace fsck.ext4 mkfs.ext4 mkfs.vfat sulogin sshd adbd fastbootd gdbus dbus-send busctl".split()
-WRITABLE = ("/run/", "/tmp/", "/dev/null", "/dev/tty0", "$gadget/", "&")
+# Every program an image may have. Our own scripts are in usr/local/bin.
+PROGRAMS = {"backup": set("""busybox sh kmod depmod modprobe dropbear blockdev cat chmod cut date dmesg echo grep head
+hostname id ip kill ln ls mkdir mount printf ps reboot rm sed seq sha256sum sleep touch tr true uname wc""".split())}
+PROGRAMS["call"] = PROGRAMS["backup"] - {"blockdev"} | set("""awk su tail udevadm udevd dbus-daemon ModemManager mmcli
+qmicli qrtr-lookup rmtfs tqftpserv 81voltd q6voiced amixer""".split())
+WRITABLE = re.compile(r"/run/(?!.*\.\.)|/dev/null$|/dev/tty0$|\$gadget/|\$number_file$|&[12]$|"
+                      r"/sys/bus/mmc/drivers_autoprobe$")
 MODEM_NAMES = ("modemmanager", "mmcli", "qmicli", "rmtfs", "tqftpserv", "81voltd", "q6v5", "qrtr", "modem_fs", "ipa.ko")
 CONTROLLER = "mmc@7c4000"
+# What the backup image must do, in this order, before the phone can be reached.
+LOCK = ["start_system", "lock_all_storage", "keep_storage_locked", "start_usb"]
+LOCK_LINES = ["blockdev --setro /dev/mmcblk0", "echo 0 > /sys/bus/mmc/drivers_autoprobe",
+              'lock_storage || lock_storage || stop "storage is not read-only"']
+DIAL = re.compile(r"--(voice-create-call|messaging-create-sms|start|send|command|voice-transfer|deflect|3gpp-ussd\S*)\b")
+# Methods that reach somebody else. D-Bus lets only the user "caller" use them.
+CALLER_ONLY = {"CreateCall", "Start", "Create", "Send"}
 
 
 def boot_image(data):
@@ -131,10 +146,49 @@ def check_script(name, text):
         if line.lstrip().startswith("#"):
             continue
         for target in re.findall(r"(?:\d|&)?>[>|]?\s*([^\s;)]+)", line):
-            if not target.strip("\"'").startswith(WRITABLE):
+            if not WRITABLE.match(target.strip("\"'")):
                 bad(number, f"writes to {target}")
         if "<>" in line:
             bad(number, "opens a file for writing")
+    return problems
+
+
+def check_lock(scripts):
+    """The backup image locks all storage, and keeps it locked, before anyone can log in."""
+    problems = []
+    order = [words[0] for _, words in commands(scripts.get("init", "")) if words[0] in LOCK]
+    if order != LOCK:
+        problems.append("init: storage is not locked before the phone can be reached")
+    lines = [line.strip() for line in scripts.get("etc/test/storage.sh", "").splitlines()]
+    at = [lines.index(line) if line in lines else -1 for line in LOCK_LINES]
+    if -1 in at or at != sorted(at):
+        problems.append("storage.sh: does not lock the disk, stop new devices and check, in this order")
+    return problems
+
+
+def check_dialling(scripts, files):
+    """Only two scripts dial or send, after the check of the number, and root cannot."""
+    problems = []
+    for name, text in scripts.items():
+        code = re.sub(r"(?m)^\s*#.*$", "", text)
+        dials = DIAL.search(code)
+        if dials and name not in ("usr/local/bin/call", "usr/local/bin/text"):
+            problems.append(f"{name}: dials or sends")
+        elif dials and not 0 <= code.find("\nallowed_number\n") < dials.start():
+            problems.append(f"{name}: dials or sends without checking the number")
+        if re.search(r"\bsu\b", code) and name != "etc/test/modem.sh":
+            problems.append(f"{name}: becomes another user")
+    rules = {name: content.decode() for name, (_, content) in files.items()
+             if re.search(r"dbus-1/system(\.d/.*|-local)?\.conf$", name) and b"ModemManager1" in content}
+    if list(rules) != ["etc/dbus-1/system.d/modem-test.conf"]:
+        problems.append("D-Bus: the rules for ModemManager are not ours alone")
+    for text in rules.values():
+        for section, body in re.findall(r"<policy (.*?)>(.*?)</policy>", text, re.S):
+            for allow in re.findall(r"<allow\s+([^>]*)>", body):
+                rule = dict(re.findall(r'(\w+)="([^"]*)"', allow))
+                plain = "own" in rule or rule.get("send_interface", "").startswith("org.freedesktop.DBus.")
+                if not plain and section != 'user="caller"' and rule.get("send_member", "Send") in CALLER_ONLY:
+                    problems.append(f"D-Bus: {section} can dial or send")
     return problems
 
 
@@ -144,7 +198,7 @@ def check(variant, data):
     nodes = device_tree(kernel)
     files = archive(gzip.decompress(ramdisk))
     problems = []
-    names = {path.rsplit("/", 1)[-1] for path in files}
+    names = {path.rsplit("/", 1)[-1] for path, (mode, _) in files.items() if mode & 0o170000 != 0o040000}
 
     controllers = {path: node for path, node in nodes.items() if path.rsplit("/", 1)[-1] == CONTROLLER}
     others = [p for p, n in nodes.items() if re.match(r"(mmc|ufshc|ufs|sdhci)@", p.rsplit("/", 1)[-1])
@@ -159,6 +213,10 @@ def check(variant, data):
     for name in ABSENT:
         if name in names:
             problems.append(f"{name} is in the image")
+    for name in files:
+        folder, _, program = name.rpartition("/")
+        if folder in ("usr/bin", "usr/sbin", "usr/libexec") and program not in PROGRAMS[variant]:
+            problems.append(f"{name}: a program that is not on the list")
     for name, (mode, content) in files.items():
         if mode & 0o170000 in (0o060000, 0o020000):
             problems.append(f"{name}: a device file")
@@ -185,14 +243,18 @@ def check(variant, data):
     if len(servers) != 1 or "-s" not in servers[0] or ("-l", "usb0") not in zip(servers[0], servers[0][1:]):
         problems.append("dropbear does not run once, with keys only and on the cable only")
 
+    scripts = {name: content.decode(errors="replace") for name, (mode, content) in files.items()
+               if mode & 0o170000 == 0o100000 and (name == "init" or name.startswith(("etc/test/", "usr/local/")))}
     private = any("modem_f" in name for name in files)
     if variant == "backup":
+        problems += check_lock(scripts)
         for name in files:
             if any(word in name.lower() for word in MODEM_NAMES) or name.startswith("usr/lib/firmware/"):
                 problems.append(f"{name}: a part of the modem in the backup image")
     else:
-        if not any(words[0] == "rmtfs" for _, words in commands(files.get("init", (0, b""))[1].decode())):
-            problems.append("init does not start rmtfs")
+        if not any(words[0] == "rmtfs" for text in scripts.values() for _, words in commands(text)):
+            problems.append("no script starts rmtfs, so the check of -r means nothing")
+        problems += check_dialling(scripts, files)
         for name in files:
             if re.search(r"/drivers/(block|md|mtd|nvme|scsi|usb/storage)/", name):
                 problems.append(f"{name}: a storage driver")

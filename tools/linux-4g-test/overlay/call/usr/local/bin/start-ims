@@ -1,0 +1,9 @@
+#!/bin/sh
+# Starts 81voltd, which makes the connection for 4G calls when the modem asks.
+. /etc/test/modem.sh
+[ ! -e /run/test/ims ] || fail "already started"
+touch /run/test/ims
+G_MESSAGES_DEBUG=all 81voltd > /run/log/81voltd.log 2>&1 &
+sleep 60
+status
+echo "Connections: $(mmcli -m any -K | value modem.generic.bearers.length)"

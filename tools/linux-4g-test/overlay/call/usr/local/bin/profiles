@@ -1,0 +1,12 @@
+#!/bin/sh
+# profiles: lists the carrier profiles. profiles choose ID: makes one active.
+. /etc/test/modem.sh
+case ${1:-list} in
+list) qmicli -d $qmi --pdc-list-configs=software ;;
+choose)
+	case ${2:-} in '' | *[!0-9A-Fa-f:]*) fail "profiles choose ID, with the ID from the list" ;; esac
+	qmicli -d $qmi --pdc-activate-config="software,$2"
+	echo "Wait a minute, then run status and profiles again."
+	;;
+*) fail "profiles, or profiles choose ID" ;;
+esac

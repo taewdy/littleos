@@ -37,7 +37,7 @@ from=/kernel/usr/lib/modules/$modules
 to=$root/usr/lib/modules/$modules
 
 applets="cat chmod cut date dmesg echo grep head hostname id ip kill ln ls mkdir mount printf ps reboot \
-	rm sed seq sha256sum sleep stat tail touch tr true uname wc"
+	rm sed seq sha256sum sleep touch tr true uname wc"
 if [ "$variant" = backup ]; then
 	add $root busybox busybox-binsh kmod dropbear
 	applets="$applets blockdev"
@@ -52,7 +52,7 @@ if [ "$variant" = backup ]; then
 else
 	add $root busybox busybox-binsh kmod dropbear eudev dbus polkit modemmanager qmi-utils qrtr rmtfs \
 		tqftpserv 81voltd q6voiced alsa-utils alsa-ucm-conf-qcom-sdm670
-	applets="$applets awk su"
+	applets="$applets awk su tail"
 	mkdir -p "$to"
 	cp -a "$from/." "$to/"
 	# Drivers for storage, and file systems.
@@ -70,12 +70,25 @@ else
 fi
 chroot $root /sbin/depmod "$modules"
 
-# Tools that nobody needs here, and some that could do harm.
-rm -rf $root/usr/bin/gdbus $root/usr/bin/dbus-test-tool $root/usr/bin/dbus-monitor $root/usr/bin/dbus-send \
-	$root/usr/bin/dbus-run-session $root/usr/sbin/alsa* $root/usr/bin/als* $root/usr/bin/a[pr][le]* \
-	$root/etc/apk $root/lib/apk $root/usr/lib/apk $root/var/cache $root/usr/share/doc $root/usr/share/man \
-	$root/usr/share/udhcpc $root/etc/udhcpc $root/etc/network $root/etc/logrotate.d \
-	$root/usr/lib/ModemManager/fcc-unlock* $root/etc/ModemManager/fcc-unlock*
+# Only the programs that are used. tqftpserv, for one, brings a script that
+# mounts a partition of the phone. check_image.py has the same list.
+programs="busybox sh kmod depmod modprobe dropbear dropbearkey"
+[ "$variant" = backup ] || programs="$programs udevadm udevd dbus-daemon ModemManager mmcli qmicli qrtr-lookup \
+	rmtfs tqftpserv 81voltd q6voiced amixer"
+for file in $root/usr/bin/* $root/usr/sbin/*; do
+	case " $programs " in *" ${file##*/} "*) ;; *) rm "$file" ;; esac
+done
+rm -rf $root/usr/libexec $root/usr/lib/polkit-1/polkit-agent-helper-1 $root/usr/lib/pam.d $root/usr/lib/security \
+	$root/usr/lib/girepository-1.0 $root/usr/lib/engines-3 $root/usr/lib/apk $root/lib/apk $root/etc/apk \
+	$root/etc/terminfo $root/etc/network $root/etc/udhcpc $root/etc/logrotate.d $root/var/cache \
+	$root/usr/share/udhcpc $root/usr/share/pam $root/usr/share/sounds $root/usr/share/icons $root/usr/share/doc \
+	$root/usr/share/man $root/usr/share/ModemManager/fcc-unlock* $root/usr/lib/ModemManager/fcc-unlock*
+if [ "$variant" = call ]; then
+	# Ours take their place. Nothing starts a service but start-modem.
+	rm $root/usr/share/dbus-1/system.d/org.freedesktop.ModemManager1.conf
+	rm -r $root/usr/share/dbus-1/system-services
+	rm -rf "$to/kernel/drivers/net/wireless" "$to/kernel/drivers/bluetooth"
+fi
 for applet in $applets; do
 	[ -e "$root/bin/$applet" ] || ln -s /bin/busybox "$root/bin/$applet"
 done
@@ -110,6 +123,7 @@ cp /out/keys/host $root/etc/dropbear/host
 chmod 600 $root/etc/dropbear/host
 chroot $root /usr/bin/dropbearkey -y -f /etc/dropbear/host | sed -n 's/^\(ssh-ed25519 [^ ]*\).*/littleos-test \1/p' \
 	> /out/keys/known_hosts
+rm $root/usr/bin/dropbearkey
 
 cp "/kernel/boot/dtbs/$dtb" "/out/$name.dtb"
 if [ "$variant" = call ]; then

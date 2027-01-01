@@ -1,0 +1,3 @@
+#!/bin/sh
+# Ends every call.
+mmcli -m any --voice-hangup-all

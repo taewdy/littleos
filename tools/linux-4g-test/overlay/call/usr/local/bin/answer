@@ -1,0 +1,14 @@
+#!/bin/sh
+# Waits up to five minutes for a call, answers it, and ends it after two minutes.
+. /etc/test/modem.sh
+echo "Call the test phone now."
+for _ in $(seq 300); do
+	for path in $(mmcli -m any --voice-list-calls | sed -n 's/.*\(\/org\/freedesktop\/ModemManager1\/Call\/[0-9]*\).*/\1/p'); do
+		[ "$(mmcli -o "$path" -K | value call.properties.state)" = ringing-in ] || continue
+		mmcli -o "$path" --accept
+		follow "$path"
+		exit
+	done
+	sleep 1
+done
+echo "No call came."
