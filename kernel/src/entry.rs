@@ -43,11 +43,16 @@ _start:
     mrs x20, currentel
     ubfx x20, x20, #2, #2
     cmp x20, #1
-    b.ne 1f
-    // Nothing is shown: where a store would go is up to the loader's tables.
+    // Nothing is shown if the MMU is on: where a store would go is up to the
+    // loader's tables. A start at EL2 is refused later, with a text.
     mrs x1, sctlr_el1
-    tbnz x1, #0, dead
+    b.eq 1f
+    cmp x20, #2
+    b.ne 2f
+    mrs x1, sctlr_el2
 1:
+    tbnz x1, #0, dead
+2:
     adr x1, _start
     sub x1, x1, #2048
     tst x1, #4095
