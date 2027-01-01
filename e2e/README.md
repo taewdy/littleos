@@ -62,9 +62,11 @@ A scenario holds the phone as a person would. [handset.py](handset.py) presses k
 | [incoming_sms](scenarios/incoming_sms.py) | MSG-001, REL-001 | Every digit of long texts is read from the screen, also with power lost between parts |
 | [early_sms](scenarios/early_sms.py) | MSG-001, REL-001 | A text that comes while the phone still opens a new or damaged disk, also a slow one, is shown soon and once. A text sent too early is refused and kept |
 | [threads](scenarios/threads.py) | MSG-001 | Numbers that only look alike stay apart |
+| [unknown_time](scenarios/unknown_time.py) | MSG-001, LOC-001 | A text stamped before 2020 stays unread on top until a later one comes, also after a power cut. A position without a time is sent without one |
 | [contacts](scenarios/contacts.py) | CON-001 | Create, edit, call and delete, with a power cut after each |
 | [home_settings](scenarios/home_settings.py), [themes](scenarios/themes.py) | UI-001 | Clock, signal and counts; every setting and appearance lasts |
 | [location](scenarios/location.py), [revoking](scenarios/revoking.py) | LOC-001 | Only chosen people, only while it is on, nothing after it stopped |
+| [location_interval](scenarios/location_interval.py) | LOC-001 | The next round comes 15 minutes after the first, once, although a contact was added. Takes 17 minutes |
 | [damage](scenarios/damage.py) | REL-001 | One flipped bit on the disk loses at most the record it hit |
 | [power_cuts](scenarios/power_cuts.py) | REL-001 | Losing power around a save never looks like damage |
 | [crash](scenarios/crash.py) | REL-001 | Each service crashes when idle, in a call, sending and sharing |

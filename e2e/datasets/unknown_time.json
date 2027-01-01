@@ -1,0 +1,12 @@
+{
+  "clock": "2026-03-04T05:06:00",
+  "stamped": "2019-12-31T23:59:59+00:00",
+  "others": [["+15550122", "First of 2026"], ["+15550133", "Second of 2026"]],
+  "undated": {
+    "someone new": ["+15550199", "Nobody knows when"],
+    "someone known": ["+15550122", "Nobody knows when"]
+  },
+  "later": ["+15550144", "After all others"],
+  "position": {"latitude": -33.8568, "longitude": 151.2153, "accuracy": 12, "time": 1772600760},
+  "contact": ["Pat", "15550142"]
+}
