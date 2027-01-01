@@ -1,6 +1,6 @@
 //! The order of messages and calls in lists. See "Order" in
 //! `docs/architecture/storage-format.md`.
-use littleos_proto::{CallRecord, Id, Message, Time, UNKNOWN_TIME};
+use littleos_proto::{CallRecord, Id, Message, Time, UNKNOWN_TIME, is_known};
 
 /// Where an item belongs. Later is greater, and no two items are equal.
 pub type Place = (Time, Id);
@@ -29,13 +29,17 @@ impl Dated for CallRecord {
 }
 
 /// Every item with its place. An item without a time counts as being as late as
-/// the latest item before it, so `items` must be all of one kind, in ID order.
-pub fn places<T: Dated>(items: &[T]) -> impl ExactSizeIterator<Item = (Place, &T)> {
+/// the latest known time before it, so the order is only right among these items,
+/// which must be in ID order.
+pub fn places<'a, T: Dated + 'a>(
+    items: impl IntoIterator<Item = &'a T>,
+) -> impl Iterator<Item = (Place, &'a T)> {
     let mut latest = UNKNOWN_TIME;
-    items.iter().map(move |item| {
-        let time = match item.time() {
-            UNKNOWN_TIME => latest,
-            time => time,
+    items.into_iter().map(move |item| {
+        let time = if is_known(item.time()) {
+            item.time()
+        } else {
+            latest
         };
         latest = latest.max(time);
         ((time, item.id()), item)

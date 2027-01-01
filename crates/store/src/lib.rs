@@ -132,10 +132,7 @@ impl<D: Disk> Store<D> {
             }
             DataRequest::ListThreads { offset } => self.list_threads(offset),
             DataRequest::ListMessages { number, offset } => {
-                let home = state.home_country;
-                let mut all: Vec<_> = order::places(&state.messages)
-                    .filter(|(_, m)| number::same(&m.number, &number, home))
-                    .collect();
+                let mut all: Vec<_> = order::places(self.thread(&number)).collect();
                 all.sort_unstable_by_key(|(place, _)| Reverse(*place));
                 DataReply::Messages {
                     total: all.len() as u32,

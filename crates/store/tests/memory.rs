@@ -60,7 +60,7 @@ fn peak_heap_at_every_limit() {
             id: 0,
             number: format!("+614{count:08}"),
             text: "a".repeat(384),
-            time: count as u64,
+            time: KNOWN + count as u64,
             state: MessageState::ReceivedUnread,
         };
         match ask(&mut store, DataRequest::SaveMessage { message }) {

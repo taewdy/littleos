@@ -288,13 +288,20 @@ pub fn with_record(record: &[u8]) -> Sim {
     Sim::from(image)
 }
 
+/// 1 January 2020. Any earlier time means that nobody knew it.
+pub const KNOWN: Time = 1_577_836_800;
+/// Times that count as unknown, up to the last second that does.
+pub const UNKNOWN: [Time; 4] = [0, 1, 946_684_800, KNOWN - 1];
+
 /// Where an item belongs in a list, which shows the highest first. Without a time
-/// it counts as being as late as the latest item with a smaller ID. `all` is every
-/// item of its kind, as IDs and times.
+/// it counts as being as late as the latest item with a smaller ID. `all` is what
+/// the list is about, as IDs and times.
 pub fn place(all: &[(Id, Time)], id: Id, time: Time) -> (Time, Id) {
-    let earlier = all.iter().filter(|(other, _)| *other < id);
-    let latest = earlier.map(|(_, time)| *time).max();
-    (if time == 0 { latest.unwrap_or(0) } else { time }, id)
+    if time >= KNOWN {
+        return (time, id);
+    }
+    let earlier = all.iter().filter(|(other, t)| *other < id && *t >= KNOWN);
+    (earlier.map(|(_, time)| *time).max().unwrap_or(0), id)
 }
 
 /// The intended behaviour with no storage, limits or cleverness.
@@ -397,7 +404,9 @@ impl Model {
         }
         let mut threads = vec![];
         for (key, mut all) in grouped {
-            all.sort_by_key(|m| std::cmp::Reverse(place(&times, m.id, m.time)));
+            // Inside a conversation the others do not matter.
+            let own: Vec<_> = all.iter().map(|m| (m.id, m.time)).collect();
+            all.sort_by_key(|m| std::cmp::Reverse(place(&own, m.id, m.time)));
             // The international form if it was ever used, or else the latest.
             let known = all.iter().any(|m| m.number == key);
             let number = if known { key } else { all[0].number.clone() };
@@ -600,7 +609,10 @@ pub fn change(rng: &mut Rng, model: &Model, long: usize) -> DataRequest {
     use MessageState::*;
     let number = rng.pick(&NUMBERS).to_string();
     // Often unknown, and rarely in the order of saving.
-    let time = rng.below(50).saturating_sub(10) as Time;
+    let time = match rng.below(50) {
+        n if n < 10 => UNKNOWN[n % 4],
+        n => KNOWN + n as Time,
+    };
     let contact_ids = || model.contacts.iter().map(|c| c.id).collect::<Vec<_>>();
     match rng.below(100) {
         0..=11 => {
