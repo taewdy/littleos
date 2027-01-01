@@ -1,0 +1,30 @@
+#!/bin/sh
+# partition size|read|sum NAME
+set -eu
+case $2 in
+modemst1 | modemst2 | fsg | fsc | persist) ;;
+*)
+	echo "not one of the five partitions" >&2
+	exit 1
+	;;
+esac
+found=$(grep -lx "PARTNAME=$2" /sys/class/block/*/uevent)
+[ "$(echo "$found" | wc -l)" = 1 ] || {
+	echo "$2 is there more than once" >&2
+	exit 1
+}
+folder=${found%/uevent}
+read -r locked < "$folder/ro"
+[ "$locked" = 1 ] || {
+	echo "$2 is not read-only" >&2
+	exit 1
+}
+case $1 in
+size)
+	read -r sectors < "$folder/size"
+	echo $((sectors * 512))
+	;;
+read) cat "/dev/${folder##*/}" ;;
+sum) sha256sum < "/dev/${folder##*/}" ;;
+*) exit 1 ;;
+esac
